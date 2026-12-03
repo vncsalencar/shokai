@@ -102,7 +102,7 @@ jobs:
       - name: Third-party licenses
         run: cargo about generate --locked -c packaging/about.toml packaging/about.hbs -o THIRD-PARTY-LICENSES.html
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-extras
           path: |
@@ -181,7 +181,7 @@ jobs:
           cp LICENSE README.md extras/THIRD-PARTY-LICENSES.html dist/
           tar -C dist -cJf "shokai-$VERSION-${{ matrix.name }}.tar.xz" .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: |
