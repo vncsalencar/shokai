@@ -1,0 +1,55 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Shōkai is a personal project maintained in spare time, so a reply may take a while.
+        Please don't paste passwords, connection strings with credentials, or rows from a real database.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Connect to …
+        2. Open …
+        3. …
+  - type: input
+    id: version
+    attributes:
+      label: Shōkai version
+      description: "`shokai --version`, or the release you downloaded"
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [macOS, Windows, Linux]
+    validations:
+      required: true
+  - type: input
+    id: database
+    attributes:
+      label: Database engine and version
+      placeholder: "PostgreSQL 17, MySQL 8.4, SQLite, …"
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options: [The app, The command line, The MCP server]
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log excerpt
+      description: Logs are in the `logs` folder of the config directory (`~/Library/Application Support/dev.shokai.shokai` on macOS, `~/.config/shokai` on Linux). Run with `SHOKAI_LOG=debug` for more. Logs never contain passwords or row values, but check before pasting.
+      render: text

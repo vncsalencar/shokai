@@ -1,0 +1,85 @@
+name: CI
+
+# Runs only when started by hand, from the Actions tab or with
+#   gh workflow run ci.yml -f os=macos
+# Lint and the advisories check always run; the build runs on the chosen OS.
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Build on
+        type: choice
+        default: all
+        options: [all, macos, windows, linux]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      # gpui's X11 and Wayland backends, fonts and Vulkan.
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev \
+            libfreetype-dev libvulkan-dev libdbus-1-dev
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # The command line and the MCP server alone, as `shokai-cli` builds.
+      - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings
+
+  build:
+    name: Build on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: >-
+          ${{ fromJSON(inputs.os == 'all'
+            && '["macos-latest", "windows-latest", "ubuntu-latest"]'
+            || inputs.os == 'macos' && '["macos-latest"]'
+            || inputs.os == 'windows' && '["windows-latest"]'
+            || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev \
+            libfreetype-dev libvulkan-dev libdbus-1-dev
+
+      - run: cargo build --locked
+
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    # The audit reports as a check run.
+    permissions:
+      contents: read
+      checks: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,35 @@
+# Which dependency licenses `cargo about` accepts when it writes
+# THIRD-PARTY-LICENSES.html for the release archives. Every one is permissive
+# or file-level (MPL-2.0); a dependency under anything else fails the build.
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "bzip2-1.0.6",
+    "NCSA",
+    "OpenSSL",
+]
+# Only what ships in the binaries, not build tools and test helpers.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# webpki 0.22 (through mysql) has a license file but no license field.
+[webpki.clarify]
+license = "ISC"
+
+[[webpki.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "5b698ca13897be3afdb7174256fa1574f8c6892b8bea1a66dd6469d3fe27885a"

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Shōkai
+GenericName=Database Client
+Comment=A desktop client for PostgreSQL, MySQL and SQLite
+Exec=shokai %u
+Icon=shokai
+Terminal=false
+Categories=Development;Database;
+MimeType=x-scheme-handler/postgres;x-scheme-handler/postgresql;x-scheme-handler/mysql;application/vnd.sqlite3;
+StartupWMClass=shokai

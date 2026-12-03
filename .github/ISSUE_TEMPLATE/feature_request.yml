@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest something Shōkai could do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Shōkai is a personal project with a deliberately small scope, so not every idea will be picked up. Saying why you need it helps the most.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The task, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+  - type: input
+    id: database
+    attributes:
+      label: Database engine, if it's specific to one
