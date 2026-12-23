@@ -3521,6 +3521,7 @@ uint64_t blood_ui_set_maximized(uint64_t host, uint64_t on) {
     return 1;
 }
 
+void blood_ui_warm(void) {}
 uint64_t blood_ui_start_move(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->window || s->is_panel || !NSApp.currentEvent) return 0;

@@ -111,6 +111,23 @@ pub fn Row.packed(text: [u8], ends: Vec<u32>) -> Row {
     b.finish()
 }
 
+/// Room for a library's rows to be written in, used again for every one.
+struct PackRoom { text: Vec<u8>, ends: Vec<u32> }
+
+fn PackRoom.new(width: u64) -> PackRoom { PackRoom { text: Vec.zeroed_u8(4096), ends: [0u32 for _ in 0..width] } }
+
+/// A row that `f` writes whole: its text, as much as there is room for, and where each value ends,
+/// marked as `Row` keeps them. It says how long the text is, and is asked again when that is longer.
+fn PackRoom.row(mut p: PackRoom, f: (mut [u8], mut [u32]) -> i64) -> Row {
+    let got = f(mut p.text.slice_mut(0, p.text.len()), mut p.ends.slice_mut(0, p.ends.len()))
+    let n: u64 = if got < 0 { 0 } else { got.to_u64() }
+    if n > p.text.len() {
+        p.text = Vec.zeroed_u8(n * 2)
+        let _ = f(mut p.text.slice_mut(0, p.text.len()), mut p.ends.slice_mut(0, p.ends.len()))
+    }
+    Row.packed(p.text.view_range(0, n), p.ends)
+}
+
 /// Roughly what the row takes in memory.
 pub fn Row.byte_len(r: Row) -> u64 { r.text.len() + r.ends.len() * 4 }
 

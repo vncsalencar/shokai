@@ -66,6 +66,7 @@ pub fn run(initial: Option<str>) -> u8 needs { base.C, base.Sys, std.sys.Host, s
     // The window belongs to this thread, and the compiler refuses its service in a closure handed
     // to something that forks, so the threads start here and not in `work.run`.
     let _ = base.C.wake_fd()
+    ui.warm()
     let code: u8 = 0
     let orders: std.sync.Channel<work.Order> = std.sync.Channel.new(0)
     let replies: std.sync.Channel<work.Reply> = std.sync.Channel.new(0)

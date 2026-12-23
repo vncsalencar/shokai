@@ -41,10 +41,10 @@ stdenv.mkDerivation {
     runHook postInstall
   '';
 
-  # wgpu opens the Vulkan loader by name when the first window opens, and does not look on this
-  # binary's rpath for it. Once the binary itself needs the library, that name is already loaded.
+  # Most libraries are only loaded when something needs them, so the fixup, which sees no use of
+  # them, takes their folders off the rpath.
   postFixup = ''
-    patchelf --add-needed libvulkan.so.1 --add-rpath ${lib.makeLibraryPath [ vulkan-loader ]} $out/bin/shokai
+    patchelf --add-rpath ${lib.makeLibraryPath (toolchain.libs ++ [ vulkan-loader ])} $out/bin/shokai
   '';
 
   passthru = { inherit toolchain; };

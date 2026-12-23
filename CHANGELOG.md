@@ -11,7 +11,8 @@ All notable changes to Shōkai are listed here. The format follows [Keep a Chang
 
 ### Changed
 - Shōkai is written in [Blood](https://blood-lang.org) instead of Rust, with Blood's `ui` package in place of gpui. Connections, projects, settings, notebooks, layouts, query history, themes and saved passwords stay where they were, in the same formats.
-- wgpu-native and DuckDB are libraries beside the program now, instead of parts of it.
+- wgpu-native and DuckDB are libraries beside the program now, instead of parts of it. They, OpenSSL and the window's other libraries are loaded when something first needs them, so the command line starts in about half the time and memory, and runs on a server that has none of them.
+- `shokai query` prints a table of many rows in half the time.
 - A notebook file that can't be read is kept beside the new one, as `….json.corrupt-` and the time, instead of being replaced.
 - Shōkai is open source under the MIT license.
 

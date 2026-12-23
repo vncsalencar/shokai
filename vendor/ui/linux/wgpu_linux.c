@@ -26,15 +26,18 @@ static void ui_measure_forget_text(const UiText *t);
 #endif
 
 #if UI_LINUX_HAS_WGPU
-UI_LINUX_DEP_LIB("wgpu_native");
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <webgpu/webgpu.h>
-#include <webgpu/wgpu.h>
+#define UI_LAZY_GPU
+#if UI_LINUX_MEASURE_DIRECT_HB
+#define UI_LAZY_TEXT
+#endif
+#include "lazy_linux.h"
 
 // C23 embeds shaders.wgsl.inc as the NUL-terminated ui_shaders_wgsl array.
 #include "shaders_wgsl.h"
@@ -260,12 +263,21 @@ static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, c
 }
 
 // Standard pipelines blend premultiplied source-over, as metal_mac.m's do.
-static WGPURenderPipeline make_pso(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs) {
-    WGPUBlendState blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-    };
-    return make_pso_with_blend(g, pl, vs, fs, blend);
+typedef struct {
+    UiGpu              *g;
+    WGPURenderPipeline *out;
+    WGPUPipelineLayout  layout;
+    const char         *vs, *fs;
+    int                 blend;  // 0 source over, 1 a plain write, 2 a hole for the vibrancy behind
+} PipelineJob;
+
+static void *run_pipeline_job(void *arg) {
+    PipelineJob *j = arg;
+    WGPUBlendFactor src = j->blend == 2 ? WGPUBlendFactor_Zero : WGPUBlendFactor_One;
+    WGPUBlendFactor dst = j->blend == 1 ? WGPUBlendFactor_Zero : WGPUBlendFactor_OneMinusSrcAlpha;
+    WGPUBlendComponent part = { .operation = WGPUBlendOperation_Add, .srcFactor = src, .dstFactor = dst };
+    *j->out = make_pso_with_blend(j->g, j->layout, j->vs, j->fs, (WGPUBlendState){ .color = part, .alpha = part });
+    return NULL;
 }
 
 static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
@@ -402,24 +414,30 @@ static bool make_pipelines(UiGpu *g) {
     g->image_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
     if (!g->frame_pl || !g->image_pl) return false;
 
-    WGPUBlendState vib_blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+    // Compiling these is most of what a window takes to open, and none waits on another.
+    enum { OVER, WRITE, HOLE };
+    PipelineJob jobs[] = {
+        { g, &g->quad_pso, g->frame_pl, "quad_vs", "quad_fs", OVER },
+        { g, &g->glyph_pso, g->frame_pl, "glyph_vs", "glyph_fs", OVER },
+        { g, &g->still_pso, g->frame_pl, "still_vs", "still_fs", OVER },
+        { g, &g->flat_pso, g->frame_pl, "flat_vs", "flat_fs", OVER },
+        { g, &g->solid_pso, g->frame_pl, "flat_vs", "flat_fs", WRITE },
+        { g, &g->vibrancy_pso, g->frame_pl, "quad_vs", "vibrancy_fs", HOLE },
+        { g, &g->tri_pso, g->frame_pl, "tri_vs", "tri_fs", OVER },
+        { g, &g->stroke_pso, g->frame_pl, "stroke_vs", "stroke_fs", OVER },
+        { g, &g->image_pso, g->image_pl, "image_vs", "image_fs", OVER },
     };
-    g->quad_pso = make_pso(g, g->frame_pl, "quad_vs", "quad_fs");
-    WGPUBlendState write_blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_Zero },
-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_Zero },
-    };
-    g->flat_pso = make_pso(g, g->frame_pl, "flat_vs", "flat_fs");
-    g->solid_pso = make_pso_with_blend(g, g->frame_pl, "flat_vs", "flat_fs", write_blend);
-    g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
-    g->glyph_pso = make_pso(g, g->frame_pl, "glyph_vs", "glyph_fs");
-    g->still_pso = make_pso(g, g->frame_pl, "still_vs", "still_fs");
-    g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
-    g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
-    g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->flat_pso && g->solid_pso && g->glyph_pso && g->still_pso && g->stroke_pso && g->image_pso;
+    enum { JOBS = sizeof(jobs) / sizeof(jobs[0]) };
+    pthread_t threads[JOBS];
+    bool forked[JOBS] = { false };
+    for (int i = 1; i < JOBS; i++) forked[i] = pthread_create(&threads[i], NULL, run_pipeline_job, &jobs[i]) == 0;
+    for (int i = 0; i < JOBS; i++) if (!forked[i]) (void)run_pipeline_job(&jobs[i]);
+    bool ok = true;
+    for (int i = 0; i < JOBS; i++) {
+        if (forked[i]) pthread_join(threads[i], NULL);
+        ok = ok && *jobs[i].out != NULL;
+    }
+    return ok;
 }
 
 static bool make_resources(UiGpu *g) {
@@ -470,6 +488,38 @@ static bool make_resources(UiGpu *g) {
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
+// One instance for every window. Making it loads the graphics driver, which takes a while and needs
+// no window, so `blood_ui_warm` can start on it while the caller does something else.
+static pthread_mutex_t g_instance_lock = PTHREAD_MUTEX_INITIALIZER;
+static WGPUInstance g_instance;
+
+static WGPUInstance shared_instance(void) {
+    if (!ui_lazy_gpu_ready()) return NULL;
+    pthread_mutex_lock(&g_instance_lock);
+    if (!g_instance) {
+        // Only Vulkan is asked for below, so OpenGL's drivers aren't loaded too.
+        WGPUInstanceExtras extras = { .chain = { .sType = (WGPUSType)WGPUSType_InstanceExtras }, .backends = WGPUInstanceBackend_Vulkan };
+        WGPUInstanceDescriptor desc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        desc.nextInChain = &extras.chain;
+        g_instance = wgpuCreateInstance(&desc);
+    }
+    if (g_instance) wgpuInstanceAddRef(g_instance);
+    WGPUInstance got = g_instance;
+    pthread_mutex_unlock(&g_instance_lock);
+    return got;
+}
+
+static void *warm_main(void *arg) {
+    WGPUInstance got = shared_instance();
+    if (got) wgpuInstanceRelease(got);
+    return arg;
+}
+
+void blood_ui_warm(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, warm_main, NULL) == 0) pthread_detach(th);
+}
+
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
@@ -480,8 +530,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
-    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    g->instance = wgpuCreateInstance(&idesc);
+    g->instance = shared_instance();
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -1710,18 +1759,10 @@ typedef struct {
 } MeasureWidthEntry;
 
 #if UI_LINUX_MEASURE_DIRECT_HB
-UI_LINUX_DEP_LIB("harfbuzz");
-UI_LINUX_DEP_LIB("fontconfig");
-UI_LINUX_DEP_LIB("freetype");
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
-#include <fontconfig/fontconfig.h>
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include <hb.h>
-#include <hb-ft.h>
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -1848,6 +1889,7 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
 static bool ui_measure_ensure_init_locked(void) {
     if (g_measure.inited) return !g_measure.failed;
     g_measure.inited = true;
+    if (!ui_lazy_text_ready()) { g_measure.failed = true; return false; }
     g_measure.buf = hb_buffer_create();
     if (!hb_buffer_allocation_successful(g_measure.buf) || FT_Init_FreeType(&g_measure.ft) != 0 || !FcInit()) {
         if (g_measure.buf) { hb_buffer_destroy(g_measure.buf); g_measure.buf = NULL; }

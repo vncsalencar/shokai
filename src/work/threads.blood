@@ -292,7 +292,7 @@ priv fn db.Conn.perform(mut c: db.Conn, move job: Job, ticket: u64, out: std.syn
             let truncated = false
             let last = started
             let result = try c.stream(text, limits.cell_bytes) { move ev =>
-                match ev {
+                match move ev {
                     .Columns(columns) => { sent = 0; size = 0; truncated = false; batch = []; send(out, ticket, .Columns(columns), false); true }
                     .Affected(n) => { send(out, ticket, .Affected(n), false); true }
                     .Row(row) => {

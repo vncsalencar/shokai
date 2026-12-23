@@ -62,9 +62,10 @@ pub struct RowWriter {
 /// A JSON string, as serde writes it: only quotes, backslashes and control characters escaped.
 pub fn push_json(mut out: str, text: str) {
     out.push("\"")
+    let bytes: [u8] = text
     let start: u64 = 0
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
         if b >= 0x20 && b != '"' && b != '\\' { continue }
         if start < i { out.push(text[start..i]) }
         start = i + 1
@@ -87,9 +88,11 @@ pub fn json_text(text: str) -> str { let out = ""; push_json(mut out, text); out
 
 /// Quoted where needed, as RFC 4180 has it; NULL is an empty field.
 priv fn push_csv(mut out: str, v: str) {
-    let plain = !(v.starts_with(" ") || v.ends_with(" "))
-    for i in 0..v.len() {
-        let b: u8 = v.byte(i)
+    let bytes: [u8] = v
+    let n = bytes.len()
+    let plain = n == 0 || (bytes[0] != ' ' && bytes[n - 1] != ' ')
+    for i in 0..n {
+        let b = bytes[i]
         if b == ',' || b == '"' || b == '\n' || b == '\r' { plain = false; break }
     }
     if plain { out.push(v); return }
@@ -100,11 +103,29 @@ priv fn push_csv(mut out: str, v: str) {
 
 /// Tabs and line breaks escaped, as spreadsheets paste them.
 priv fn push_tsv(mut out: str, v: str) {
-    out.push(v.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r"))
+    let bytes: [u8] = v
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != '\\' && b != '\t' && b != '\n' && b != '\r' { continue }
+        if start < i { out.push(v[start..i]) }
+        start = i + 1
+        out.push(match b { '\\' => "\\\\", '\t' => "\\t", '\n' => "\\n", _ => "\\r" })
+    }
+    if start == 0 { out.push(v) } else if start < v.len() { out.push(v[start..]) }
 }
 
 priv fn push_markdown(mut out: str, v: str) {
-    out.push(v.replace("|", "\\|").replace("\n", " ").replace("\r", " "))
+    let bytes: [u8] = v
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != '|' && b != '\n' && b != '\r' { continue }
+        if start < i { out.push(v[start..i]) }
+        start = i + 1
+        out.push(if b == '|' { "\\|" } else { " " })
+    }
+    if start == 0 { out.push(v) } else if start < v.len() { out.push(v[start..]) }
 }
 
 /// Starts writing: a header, for the formats that have one.

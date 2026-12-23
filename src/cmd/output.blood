@@ -101,34 +101,79 @@ fn one_line(value: str) -> str {
     out
 }
 
-/// Rows in a box, as psql prints them.
+/// Whether text is all visible ASCII, so that a byte is a cell and it prints as it is.
+fn is_plain(v: str) -> bool {
+    let odd = false
+    let bytes: [u8] = v
+    for b in bytes { odd = odd || b < 0x20 || b > 0x7e }
+    !odd
+}
+
+const SPACES: str = "                                                                "
+
+fn push_spaces(mut out: str, n: u64) {
+    let left = n
+    while left > SPACES.len() { out.push(SPACES); left -= SPACES.len() }
+    out.push(SPACES[..left])
+}
+
+/// Rows in a box, as psql prints them. Values are read where they are: only one with something in
+/// it that doesn't print is copied.
 fn print_grid(result: db.QueryResult) needs { base.C, std.sys.Host } {
     let max = if std.sys.Stdio.is_tty(1) { MAX_WIDTH } else { 18_446_744_073_709_551_615 }
-    let rows: Vec<Vec<str>> = [result.columns.clone()]
-    for row in result.rows {
-        rows.push([match row.get(i) { .Some(v) => one_line(v), .None => "NULL" } for i in 0..row.len()])
-    }
-    let widths = widths_of(rows, max)
-    let out = ""
-    for r in 0..rows.len() {
+    let n = result.columns.len()
+    provide { std.mem.Arena } {
+        // A column is as wide as its widest cell, up to `max`, but always all of its name.
+        let widths = std.slice.new(n, 0u64)
+        for row in result.rows {
+            for i in 0..n {
+                let w = match row.get(i) { .Some(v) => if is_plain(v) { v.len() } else { cells(one_line(v)) }, .None => 4 }
+                if w > widths[i] { widths[i] = w }
+            }
+        }
+        for i in 0..n {
+            let name = cells(result.columns[i])
+            if widths[i] > max { widths[i] = max }
+            if name > widths[i] { widths[i] = name }
+        }
+        let out = ""
         let line = " "
-        for i in 0..rows[r].len() {
+        for i in 0..n {
             if i > 0 { line.push(" │ ") }
-            push_padded(mut line, rows[r][i], widths[i])
+            push_padded(mut line, result.columns[i], widths[i])
         }
         out.push(line.trim_end())
         out.push("\n")
-        if r == 0 {
-            out.push(std.text.join(["─".repeat(w + 2) for w in widths], "┼"))
+        for i in 0..n {
+            if i > 0 { out.push("┼") }
+            for _ in 0..widths[i] + 2 { out.push("─") }
+        }
+        out.push("\n")
+        for row in result.rows {
+            line.clear()
+            line.push(" ")
+            for i in 0..n {
+                if i > 0 { line.push(" │ ") }
+                match row.get(i) {
+                    .Some(v) => if v.len() <= widths[i] && is_plain(v) {
+                        line.push(v)
+                        push_spaces(mut line, widths[i] - v.len())
+                    } else {
+                        push_padded(mut line, one_line(v), widths[i])
+                    }
+                    .None => { line.push("NULL"); push_spaces(mut line, widths[i] - 4) }
+                }
+            }
+            out.push(line.trim_end())
             out.push("\n")
+            if out.len() > 65_536 {
+                // Nobody reads the rest: `shokai query … | head`.
+                if base.C.stdout_write(out) == 0 { return }
+                out.clear()
+            }
         }
-        if out.len() > 65_536 {
-            // Nobody reads the rest: `shokai query … | head`.
-            if base.C.stdout_write(out) == 0 { return }
-            out.clear()
-        }
+        let _ = base.C.stdout_write(out)
     }
-    let _ = base.C.stdout_write(out)
 }
 
 /// A query's result in the chosen format, then a summary on standard error so piped output stays

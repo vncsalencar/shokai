@@ -2,10 +2,7 @@
 // HKDF with SHA-256 for a key, and AES-128-CBC. Weak by today's measure, but it is the only
 // algorithm the services know, and it keeps passwords from whoever only watches the bus.
 #include "shk.h"
-#include <openssl/bn.h>
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
+#include "tls.h"
 
 enum { WIDTH = 128, KEY = 16 };
 

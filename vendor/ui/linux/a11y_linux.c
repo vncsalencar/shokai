@@ -7,8 +7,8 @@
 #include <errno.h>
 
 #if UI_LINUX_HAS_ATSPI
-UI_LINUX_DEP_LIB("dbus-1");
-#include <dbus/dbus.h>
+#define UI_LAZY_DBUS
+#include "lazy_linux.h"
 #include "../ui_ime.h"
 #include <stdio.h>
 #include <stdlib.h>

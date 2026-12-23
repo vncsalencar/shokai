@@ -2432,6 +2432,7 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
 uint64_t blood_ui_window_state(uint64_t host) { (void)host; return 0uLL; }
 uint64_t blood_ui_set_maximized(uint64_t host, uint64_t on) { (void)host; (void)on; return 0uLL; }
 uint64_t blood_ui_start_move(uint64_t host) { (void)host; return 0uLL; }
+void blood_ui_warm(void) {}
 uint64_t blood_ui_color_scheme(void) { return 0uLL; }
 uint64_t blood_ui_reduce_motion(void) { return 0uLL; }
 int32_t blood_ui_watch_color_scheme(void) { return -1; }

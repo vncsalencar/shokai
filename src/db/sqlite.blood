@@ -39,16 +39,6 @@ priv fn sqlite_name(stmt: u64, i: i32) -> str needs { base.C } {
     base.c_text { mut out => base.C.sqlite_name(stmt, i, mut out) }
 }
 
-/// The row a statement is on, with values cut to `limit`. `buf` and `ends` are only room to work in.
-priv fn sqlite_row(stmt: u64, limit: u64, mut buf: Vec<u8>, mut ends: Vec<u32>) -> Row needs { base.C } {
-    let n = base.C.sqlite_row(stmt, limit.to_i64(), mut buf.slice_mut(0, buf.len()), mut ends.slice_mut(0, ends.len())).to_u64()
-    if n > buf.len() {
-        buf = Vec.zeroed_u8(n * 2)
-        let _ = base.C.sqlite_row(stmt, limit.to_i64(), mut buf.slice_mut(0, buf.len()), mut ends.slice_mut(0, ends.len()))
-    }
-    Row.packed(buf.view_range(0, n), ends)
-}
-
 /// Runs one statement with its parameters bound, handing over its columns, if it has any, and each
 /// row until `emit` says stop. Says whether it had columns.
 priv fn sqlite_run(id: u64, sql: str, binds: Vec<Option<str>>, cell: u64, emit: (move Event) -> bool) -> bool needs { base.C } fails { base.Fault } {
@@ -69,13 +59,13 @@ priv fn sqlite_run(id: u64, sql: str, binds: Vec<Option<str>>, cell: u64, emit: 
         for i in 0..width { names.push(sqlite_name(stmt, i)) }
         let _ = emit(.Columns(move names))
     }
-    let buf: Vec<u8> = Vec.zeroed_u8(4096)
-    let ends: Vec<u32> = [0u32 for _ in 0..width]
+    let limit = (if cell < WHOLE { cell } else { WHOLE }).to_i64()
+    let room = PackRoom.new(width.to_u64())
     loop {
         let got = base.C.sqlite_step(stmt)
         if got < 0 { fail base.c_fault() }
         if got == 0 { return width > 0 }
-        if width > 0 && !emit(.Row(sqlite_row(stmt, if cell < WHOLE { cell } else { WHOLE }, mut buf, mut ends))) { return true }
+        if width > 0 && !emit(.Row(room.row { mut out, mut ends => base.C.sqlite_row(stmt, limit, mut out, mut ends) })) { return true }
     }
 }
 

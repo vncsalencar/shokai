@@ -1,5 +1,6 @@
 #include "shk.h"
 #include <float.h>
+#include <math.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <time.h>
@@ -104,61 +105,152 @@ int32_t shk_utc_offset(uint64_t at) {
     return (int32_t)tm.tm_gmtoff;
 }
 
-// The fewest digits that read back as the same number, as "d.ddde-5". Fifteen are enough to find any
-// shorter form, with noughts after it, except for the tiniest numbers, which hold fewer.
-static void shortest(double v, bool single, char buf[40]) {
-    double size = v < 0 ? -v : v;
-    int from = size < (single ? FLT_MIN : DBL_MIN) ? 0 : single ? 5 : 14;
-    for (int digits = from; digits <= 16; digits++) {
-        snprintf(buf, 40, "%.*e", digits, v);
-        if (single ? strtof(buf, NULL) == (float)v : strtod(buf, NULL) == v) break;
+// A number's digits, the first of them worth 10 to the `exp`.
+typedef struct { char digits[40]; int n, exp; } Decimal;
+typedef unsigned __int128 u128;
+
+// Whether some whole number of steps lies as near to a value as only the same float does, and which:
+// `rest` is how far the value is past `*steps`, in units of which a step has `step` and the distance to
+// the next float `gap`. A power of two has its lower neighbour half as far away.
+static bool reads_back(uint64_t *steps, u128 rest, u128 step, u128 gap, bool even, bool power) {
+    u128 up = step - rest, low = rest * (power ? 4 : 2), high = up * 2;
+    bool down_ok = low < gap || (even && low == gap), up_ok = high < gap || (even && high == gap);
+    if (up_ok && (!down_ok || up <= rest)) ++*steps;
+    return down_ok || up_ok;
+}
+
+// The fewest digits that read back as the same number, and of those the nearest, worked out exactly
+// in whole numbers. False for one too large or too small for them.
+static bool exact(double size, bool single, Decimal *d) {
+    const int bits = single ? 24 : 53;
+    uint64_t raw, found = 0;
+    if (single) {
+        float f = (float)size;
+        uint32_t half;
+        memcpy(&half, &f, sizeof half);
+        raw = half;
+    } else {
+        memcpy(&raw, &size, sizeof raw);
     }
+    int e = (int)(raw >> (bits - 1));
+    if (!e) return false;
+    uint64_t m = (raw & ((1ull << (bits - 1)) - 1)) | 1ull << (bits - 1);
+    e -= (single ? 127 : 1023) + bits - 1;
+    bool even = !(m & 1), power = m == 1ull << (bits - 1);
+    int places = 0;
+    if (e >= 0) {
+        // Whole, and maybe with noughts to spare at the end.
+        if (e > 70) return false;
+        u128 whole = (u128)m << e, step = 1;
+        for (int noughts = 0;; noughts++, step *= 10) {
+            u128 q = whole / step;
+            uint64_t steps = (uint64_t)q;
+            bool fits = q < UINT64_MAX;
+            if (fits && !reads_back(&steps, whole % step, step, (u128)1 << e, even, power)) break;
+            if (fits) { found = steps; places = -noughts; }
+        }
+    } else {
+        // At least as many places as show 17 digits, or 9.
+        int log = (int)((e + bits - 1) * 0.30103 - (e + bits - 1 < 0)), most = (single ? 8 : 16) - log;
+        if (most > 21 || e < -100) return false;
+        static const uint64_t tens[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
+            1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+            1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000};
+        // Whatever reads back with some places does with more, so the fewest are found by halving. Most
+        // numbers have either few or all.
+        int none = -1, some = most > 0 ? most : 0, try = some < 2 ? some : 2;
+        for (;;) {
+            u128 ten = try > 18 ? (u128)tens[18] * tens[try - 18] : tens[try], at = m * ten, one = (u128)1 << -e;
+            uint64_t steps = (uint64_t)(at >> -e);
+            if (reads_back(&steps, at & (one - 1), one, ten, even, power)) { some = try; found = steps; }
+            else if (try == some) return false;
+            else none = try;
+            if (none + 1 < some) try = !found && none == 2 && most > 4 ? most - 2 : (none + some) / 2;
+            else if (!found) try = some;
+            else break;
+        }
+        places = some;
+    }
+    char back[24];
+    int n = 0;
+    for (; found; found /= 10) back[n++] = (char)('0' + found % 10);
+    for (int i = 0; i < n; i++) d->digits[i] = back[n - 1 - i];
+    d->n = n;
+    d->exp = n - 1 - places;
+    return n > 0;
+}
+
+static void shortest(double v, bool single, Decimal *d) {
+    double size = fabs(v);
+    if (size == 0 || !exact(size, single, d)) {
+        // Fifteen digits are enough to find any shorter form, with noughts after it, except for the
+        // tiniest numbers, which hold fewer.
+        char buf[40];
+        int from = size < (single ? FLT_MIN : DBL_MIN) ? 0 : single ? 5 : 14;
+        for (int digits = from; digits <= 16; digits++) {
+            snprintf(buf, sizeof buf, "%.*e", digits, size);
+            if (single ? strtof(buf, NULL) == (float)size : strtod(buf, NULL) == size) break;
+            // A power of two may only read back from the next form up, its neighbour below being nearer.
+            char *last = strchr(buf, 'e') - 1;
+            if (*last == '9' || *last == '.') continue;
+            ++*last;
+            if (single ? strtof(buf, NULL) == (float)size : strtod(buf, NULL) == size) break;
+        }
+        // Halfway between two forms, printf takes the even one and `exact` the one further from nought.
+        char *e = strchr(buf, 'e'), full[80];
+        snprintf(full, sizeof full, "%.60e", size);
+        size_t kept = (size_t)(e - buf);
+        if (kept > 2 && !memcmp(full, buf, kept) && full[kept] == '5' && strspn(full + kept + 1, "0") == 61 - kept) {
+            e[-1]++;
+            if (single ? strtof(buf, NULL) != (float)size : strtod(buf, NULL) != size) e[-1]--;
+        }
+        d->exp = atoi(e + 1);
+        d->n = 0;
+        for (char *p = buf; p < e; p++) if (*p != '.') d->digits[d->n++] = *p;
+    }
+    while (d->n > 1 && d->digits[d->n - 1] == '0') d->n--;
 }
 // Plain digits, however many that takes: 1140, 0.25.
 int64_t shk_fmt_f64(double v, uint8_t *out, size_t cap) {
-    char buf[40], text[400];
+    char text[400];
     if (v != v) return shk_out("NaN", 3, out, cap);
     if (v - v != 0) return shk_out(v < 0 ? "-inf" : "inf", v < 0 ? 4 : 3, out, cap);
-    shortest(v, false, buf);
-    char digits[24], *e = strchr(buf, 'e');
-    int exp = atoi(e + 1), n = 0, at = 0;
-    for (char *p = buf; p < e; p++) if (*p >= '0' && *p <= '9') digits[n++] = *p;
-    while (n > 1 && digits[n - 1] == '0') n--;
-    if (buf[0] == '-') text[at++] = '-';
-    if (exp < 0) { text[at++] = '0'; text[at++] = '.'; }
-    for (int i = exp + 1; i < 0; i++) text[at++] = '0';
-    for (int i = 0; i < n || i <= exp; i++) {
-        if (exp >= 0 && i == exp + 1) text[at++] = '.';
-        text[at++] = i < n ? digits[i] : '0';
+    Decimal d;
+    shortest(v, false, &d);
+    int at = 0;
+    if (signbit(v)) text[at++] = '-';
+    if (d.exp < 0) { text[at++] = '0'; text[at++] = '.'; }
+    for (int i = d.exp + 1; i < 0; i++) text[at++] = '0';
+    for (int i = 0; i < d.n || i <= d.exp; i++) {
+        if (d.exp >= 0 && i == d.exp + 1) text[at++] = '.';
+        text[at++] = i < d.n ? d.digits[i] : '0';
     }
     return shk_out(text, (size_t)at, out, cap);
 }
 int64_t shk_fmt_short(double v, int32_t single, uint8_t *out, size_t cap) {
-    char buf[40], text[48];
+    char text[48];
     if (v != v) return shk_out("NaN", 3, out, cap);
     if (v - v != 0) return shk_out(v < 0 ? "-inf" : "inf", v < 0 ? 4 : 3, out, cap);
-    shortest(v, single != 0, buf);
-    char digits[24], *e = strchr(buf, 'e');
-    int exp = atoi(e + 1), n = 0, at = 0;
-    for (char *p = buf; p < e; p++) if (*p >= '0' && *p <= '9') digits[n++] = *p;
-    while (n > 1 && digits[n - 1] == '0') n--;
-    if (buf[0] == '-') text[at++] = '-';
-    if (exp < -5 || exp > 15) {
-        text[at++] = digits[0];
-        if (n > 1) text[at++] = '.';
-        for (int i = 1; i < n; i++) text[at++] = digits[i];
-        at += snprintf(text + at, sizeof text - (size_t)at, "e%d", exp);
+    Decimal d;
+    shortest(v, single != 0, &d);
+    int at = 0;
+    if (signbit(v)) text[at++] = '-';
+    if (d.exp < -5 || d.exp > 15) {
+        text[at++] = d.digits[0];
+        if (d.n > 1) text[at++] = '.';
+        for (int i = 1; i < d.n; i++) text[at++] = d.digits[i];
+        at += snprintf(text + at, sizeof text - (size_t)at, "e%d", d.exp);
         return shk_out(text, (size_t)at, out, cap);
     }
-    if (exp < 0) { text[at++] = '0'; text[at++] = '.'; }
-    for (int i = exp + 1; i < 0; i++) text[at++] = '0';
-    for (int i = 0; i < n || i <= exp + 1; i++) {
-        if (exp >= 0 && i == exp + 1) {
+    if (d.exp < 0) { text[at++] = '0'; text[at++] = '.'; }
+    for (int i = d.exp + 1; i < 0; i++) text[at++] = '0';
+    for (int i = 0; i < d.n || i <= d.exp + 1; i++) {
+        if (d.exp >= 0 && i == d.exp + 1) {
             text[at++] = '.';
-            if (i >= n) text[at++] = '0';
+            if (i >= d.n) text[at++] = '0';
         }
-        if (i < n) text[at++] = digits[i];
-        else if (i <= exp) text[at++] = '0';
+        if (i < d.n) text[at++] = d.digits[i];
+        else if (i <= d.exp) text[at++] = '0';
     }
     return shk_out(text, (size_t)at, out, cap);
 }

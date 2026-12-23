@@ -129,7 +129,7 @@ BLOOD_CC=clang-19 scripts/build-release.sh
 
 Elsewhere it needs Blood 0.0.19, Clang 19 or newer with lld, wgpu-native 29, DuckDB, and the development packages for Wayland, XCB, xkbcommon, Fontconfig, FreeType, HarfBuzz, D-Bus, OpenSSL and SQLite. `BLOOD_CC` names the Clang to use.
 
-The binary starts only on a CPU with AVX2 (Intel Haswell, AMD Zen or newer), and only where wgpu-native and DuckDB are installed. To make one for other machines, `scripts/package-linux.sh NAME` builds for any x86-64 CPU and packs `NAME.tar.xz` with those two libraries, the desktop entry and the icon. It needs a glibc as new as the one it was built with.
+The binary starts only on a CPU with AVX2 (Intel Haswell, AMD Zen or newer), and its window opens only where wgpu-native is installed. DuckDB, OpenSSL and the window's libraries are loaded when something first needs them, so the command line works without them. To make one for other machines, `scripts/package-linux.sh NAME` builds for any x86-64 CPU and packs `NAME.tar.xz` with those two libraries, the desktop entry and the icon. It needs a glibc as new as the one it was built with.
 
 For a launcher entry, put `packaging/linux/shokai.desktop` and `shokai.png` in `~/.local/share/applications` and `~/.local/share/icons`.
 

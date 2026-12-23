@@ -1223,7 +1223,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                                bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
                 } else if (type == XCB_BUTTON_PRESS && bp->detail >= 4 && bp->detail <= 7) {
                     // 4 and 5 are a wheel notch up and down, 6 and 7 one left and right.
-                    int32_t by = (bp->detail == 4 || bp->detail == 6 ? 24 : -24) * 16;
+                    int32_t by = (bp->detail == 4 || bp->detail == 6 ? UI_WHEEL_NOTCH : -UI_WHEEL_NOTCH) * 16;
                     bool across = bp->detail >= 6;
                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = across ? by : 0, .b = across ? 0 : by, .t_ns = mono_ns() });
                 }

@@ -75,6 +75,8 @@
 #define EV_DOWN   4u
 #define EV_UP     5u
 #define EV_SCROLL 6u
+// How far a notch of the wheel goes, in points: three lines of text.
+#define UI_WHEEL_NOTCH 62
 #define EV_KEY    7u
 #define EV_TEXT   8u
 #define EV_QUIT   10u

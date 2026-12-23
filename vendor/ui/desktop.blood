@@ -61,6 +61,10 @@ pub fn read_color_scheme(fd: i32) -> Option<ui.ColorScheme> needs { ui.WindowHos
     }
 }
 
+/// Starts loading the graphics driver on a thread of its own, for a program that has other things to
+/// do before its first window. Never needed, only quicker.
+pub fn warm() needs { ui.WindowHost } { ui.WindowHost.warm() }
+
 /// An installed font family; `mono` when it has a fixed-width face.
 @derive(Eq, Show)
 pub struct FontFamily {
@@ -71,11 +75,14 @@ pub struct FontFamily {
 /// Every installed family, sorted by name. Any of them can be bound to a face slot from
 /// `ui.engine.FACE_USER` up with `Runner.font` or `Window.font`.
 pub fn font_families() -> Vec<ui.FontFamily> needs { ui.WindowHost } {
-    let none = Vec.zeroed_u8(0u64)
-    let need = ui.WindowHost.font_families(mut none.slice_mut(0u64, 0u64))
-    let bytes = Vec.zeroed_u8(need)
-    let got = ui.WindowHost.font_families(mut bytes.slice_mut(0u64, need))
-    if got < need { bytes.truncate(got) }
+    // Making the list takes milliseconds, so it is asked for once unless it is a very long one.
+    let bytes = Vec.zeroed_u8(65_536u64)
+    let need = ui.WindowHost.font_families(mut bytes.slice_mut(0u64, 65_536u64))
+    if need > bytes.len() {
+        bytes = Vec.zeroed_u8(need)
+        need = ui.WindowHost.font_families(mut bytes.slice_mut(0u64, bytes.len()))
+    }
+    if need < bytes.len() { bytes.truncate(need) }
     let out: Vec<ui.FontFamily> = []
     for line in std.text.lines(std.text.from_utf8_lossy(bytes)) {
         if line.len() < 2u64 { continue }

@@ -37,6 +37,10 @@ and **has never been compiled**. Windows only has stubs, so that it links.
 
 ### Windows and desktop (`desktop.blood`, `linux/desktop_linux.c`, `mac/desktop_mac.m`)
 - `Window.state` and `Window.set_maximized`. Upstream already takes an origin for a new window, on X11 only.
+- `linux/lazy_linux.{h,c}`: wgpu, HarfBuzz, Fontconfig, FreeType and D-Bus are loaded when a window first needs them.
+- A notch of the wheel is 62 points on Linux, not 24 (`shell_linux.h`).
+- `ui.warm`: loads the graphics driver on a thread before the first window. One wgpu instance, Vulkan only, serves
+  every window, and the pipelines are built in parallel (`wgpu_linux.c`).
 - `Window.start_move`: a title bar the app draws moves the window (X11, Wayland, macOS; not Windows).
 - `Runner.focus_in`, `Scene.focus_in`: whether the focus is on a node or inside it.
 - `ui.color_scheme`, `ui.watch_color_scheme`, `ui.read_color_scheme`: the settings portal.

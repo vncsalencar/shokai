@@ -1,19 +1,12 @@
 // Sockets, plain or with TLS. A blocking read can be interrupted from another
 // thread, and picks up where it was afterwards.
 #include "shk.h"
+#include "tls.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
-#include <openssl/err.h>
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <openssl/pem.h>
-#include <openssl/rand.h>
-#include <openssl/rsa.h>
-#include <openssl/ssl.h>
-#include <openssl/x509v3.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -195,6 +188,8 @@ static int connect_one(int family, const struct sockaddr *addr, socklen_t len, i
 // 0 when it failed.
 uint64_t shk_net_connect(const uint8_t *host, size_t host_len, int32_t port,
                          const uint8_t *path, size_t path_len, int32_t timeout_ms) {
+    // Even without TLS, signing in takes its hashes.
+    if (!shk_tls_load()) return 0;
     int fd = -1;
     if (path_len) {
         struct sockaddr_un un = {.sun_family = AF_UNIX};
@@ -452,7 +447,11 @@ int32_t shk_pbkdf2(int32_t alg, const uint8_t *pass, size_t pass_len, const uint
                    int32_t rounds, uint8_t *out, size_t cap) {
     return PKCS5_PBKDF2_HMAC((const char *)pass, (int)pass_len, salt, (int)salt_len, rounds, digest_of(alg), (int)cap, out);
 }
-int32_t shk_random(uint8_t *out, size_t cap) { return RAND_bytes(out, (int)cap); }
+int32_t shk_random(uint8_t *out, size_t cap) {
+    for (size_t at = 0; at < cap; at += 256)
+        if (getentropy(out + at, cap - at < 256 ? cap - at : 256) != 0) return 0;
+    return 1;
+}
 
 // Encrypts with a PEM public key, RSA-OAEP, as MySQL's password exchange does.
 int64_t shk_rsa_oaep(const uint8_t *pem, size_t pem_len, const uint8_t *in, size_t len, uint8_t *out, size_t cap) {

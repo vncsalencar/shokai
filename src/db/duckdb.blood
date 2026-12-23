@@ -74,27 +74,15 @@ priv fn duck_names(query: u64) -> Vec<str> needs { base.C } {
     names
 }
 
-/// The row a result is on.
-priv fn duck_row(query: u64, width: i32, mut b: RowBuilder) -> Row needs { base.C } {
-    for i in 0..width {
-        if base.C.duck_null(query, i) != 0 {
-            b.push_null()
-        } else {
-            b.push(base.c_text { mut out => base.C.duck_text(query, i, mut out) })
-        }
-    }
-    b.finish()
-}
-
 /// Hands over a result's rows as they come, until `emit` says stop.
 priv fn duck_send(query: u64, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
-    let width = base.C.duck_width(query)
-    let b = RowBuilder.new(cell)
+    let limit = (if cell < WHOLE { cell } else { WHOLE }).to_i64()
+    let room = PackRoom.new(base.C.duck_width(query).to_u64())
     loop {
         let got = base.C.duck_next(query)
         if got < 0 { fail base.c_fault() }
         if got == 0 { return }
-        if !emit(.Row(duck_row(query, width, mut b))) { return }
+        if !emit(.Row(room.row { mut out, mut ends => base.C.duck_row(query, limit, mut out, mut ends) })) { return }
     }
 }
 
@@ -241,9 +229,11 @@ pub fn Duckdb.stream(mut d: Duckdb, text: str, cell: u64, emit: (move Event) -> 
         return
     }
     if counts && names == ["Count"] {
-        let got = base.C.duck_next(query)
-        if got < 0 { fail base.c_fault() }
-        let count: u64 = if got == 1 { base.parse_u64(base.c_text { mut out => base.C.duck_text(query, 0, mut out) }) ?? 0 } else { 0 }
+        let count: u64 = 0
+        duck_send(query, WHOLE) { move ev =>
+            if move ev is .Row(row) { count = base.parse_u64(row.text(0)) ?? 0 }
+            false
+        }?
         let _ = emit(.Affected(count))
         return
     }

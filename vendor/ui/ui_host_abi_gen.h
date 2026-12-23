@@ -173,6 +173,7 @@ extern uint64_t blood_ui_unwatch_fd(uint64_t watch);
 extern uint64_t blood_ui_window_state(uint64_t host);
 extern uint64_t blood_ui_set_maximized(uint64_t host, uint64_t on);
 extern uint64_t blood_ui_start_move(uint64_t host);
+extern void blood_ui_warm(void);
 extern uint64_t blood_ui_color_scheme(void);
 extern uint64_t blood_ui_reduce_motion(void);
 extern int32_t blood_ui_watch_color_scheme(void);

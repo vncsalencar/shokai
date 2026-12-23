@@ -8,20 +8,13 @@
 #include "../ui_ime.h"
 #include "../ui_clips.h"
 #if UI_LINUX_HAS_TEXT
-UI_LINUX_DEP_LIB("harfbuzz");
-UI_LINUX_DEP_LIB("fontconfig");
-UI_LINUX_DEP_LIB("freetype");
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <fontconfig/fontconfig.h>
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_TRUETYPE_TABLES_H
-#include <hb.h>
-#include <hb-ft.h>
+#define UI_LAZY_TEXT
+#include "lazy_linux.h"
 
 #define FONT_CACHE   96u
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
@@ -169,6 +162,7 @@ static void drop_font(SizedFont *f) {
 }
 
 UiText *ui_text_create(float scale) {
+    if (!ui_lazy_text_ready()) return NULL;
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
     t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1);

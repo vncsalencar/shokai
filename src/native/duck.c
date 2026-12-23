@@ -4,6 +4,100 @@
 #include <duckdb.h>
 #include <limits.h>
 #include <stdarg.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
+// The library is 79 MB and takes longer to load than all the rest of the program, so it is only
+// loaded when a DuckDB file is first opened. Every function it is used for:
+#define DUCK_FUNCTIONS(X) \
+    X(array_type_child_type) X(bind_null) X(bind_varchar_length) X(close) X(column_count) \
+    X(column_logical_type) X(column_name) X(connect) X(create_config) X(data_chunk_get_size) \
+    X(data_chunk_to_arrow) X(destroy_arrow_options) X(destroy_config) X(destroy_data_chunk) \
+    X(destroy_error_data) X(destroy_extracted) X(destroy_logical_type) X(destroy_prepare) \
+    X(destroy_result) X(disconnect) X(error_data_has_error) X(error_data_message) \
+    X(execute_prepared) X(execute_prepared_streaming) X(extract_statements) \
+    X(extract_statements_error) X(fetch_chunk) X(free) X(get_type_id) X(interrupt) \
+    X(list_type_child_type) X(map_type_key_type) X(map_type_value_type) X(open_ext) \
+    X(prepare_error) X(prepare_extracted_statement) X(query) X(result_error) \
+    X(result_get_arrow_options) X(rows_changed) X(set_config) X(struct_type_child_count) \
+    X(struct_type_child_type) X(to_arrow_schema) X(union_type_member_count) \
+    X(union_type_member_type)
+static struct {
+#define X(name) __typeof__(duckdb_##name) *name;
+    DUCK_FUNCTIONS(X)
+#undef X
+} duck;
+static bool duck_loaded;
+
+// Called with `open_lock` held.
+static int load(void) {
+    if (duck_loaded) return 1;
+#ifdef _WIN32
+    return shk_fail("DuckDB files can't be opened on Windows yet");
+#else
+#ifdef __APPLE__
+    const char *file = "libduckdb.dylib";
+#else
+    const char *file = "libduckdb.so";
+#endif
+    void *lib = dlopen(file, RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return shk_fail("DuckDB couldn't be loaded, so its files can't be opened: %s", dlerror());
+#define X(name) \
+    if (!(duck.name = (__typeof__(duck.name))dlsym(lib, "duckdb_" #name))) \
+        return shk_fail("this DuckDB library is too old: it has no duckdb_" #name);
+    DUCK_FUNCTIONS(X)
+#undef X
+    duck_loaded = true;
+    return 1;
+#endif
+}
+#define duckdb_array_type_child_type duck.array_type_child_type
+#define duckdb_bind_null duck.bind_null
+#define duckdb_bind_varchar_length duck.bind_varchar_length
+#define duckdb_close duck.close
+#define duckdb_column_count duck.column_count
+#define duckdb_column_logical_type duck.column_logical_type
+#define duckdb_column_name duck.column_name
+#define duckdb_connect duck.connect
+#define duckdb_create_config duck.create_config
+#define duckdb_data_chunk_get_size duck.data_chunk_get_size
+#define duckdb_data_chunk_to_arrow duck.data_chunk_to_arrow
+#define duckdb_destroy_arrow_options duck.destroy_arrow_options
+#define duckdb_destroy_config duck.destroy_config
+#define duckdb_destroy_data_chunk duck.destroy_data_chunk
+#define duckdb_destroy_error_data duck.destroy_error_data
+#define duckdb_destroy_extracted duck.destroy_extracted
+#define duckdb_destroy_logical_type duck.destroy_logical_type
+#define duckdb_destroy_prepare duck.destroy_prepare
+#define duckdb_destroy_result duck.destroy_result
+#define duckdb_disconnect duck.disconnect
+#define duckdb_error_data_has_error duck.error_data_has_error
+#define duckdb_error_data_message duck.error_data_message
+#define duckdb_execute_prepared duck.execute_prepared
+#define duckdb_execute_prepared_streaming duck.execute_prepared_streaming
+#define duckdb_extract_statements duck.extract_statements
+#define duckdb_extract_statements_error duck.extract_statements_error
+#define duckdb_fetch_chunk duck.fetch_chunk
+#define duckdb_free duck.free
+#define duckdb_get_type_id duck.get_type_id
+#define duckdb_interrupt duck.interrupt
+#define duckdb_list_type_child_type duck.list_type_child_type
+#define duckdb_map_type_key_type duck.map_type_key_type
+#define duckdb_map_type_value_type duck.map_type_value_type
+#define duckdb_open_ext duck.open_ext
+#define duckdb_prepare_error duck.prepare_error
+#define duckdb_prepare_extracted_statement duck.prepare_extracted_statement
+#define duckdb_query duck.query
+#define duckdb_result_error duck.result_error
+#define duckdb_result_get_arrow_options duck.result_get_arrow_options
+#define duckdb_rows_changed duck.rows_changed
+#define duckdb_set_config duck.set_config
+#define duckdb_struct_type_child_count duck.struct_type_child_count
+#define duckdb_struct_type_child_type duck.struct_type_child_type
+#define duckdb_to_arrow_schema duck.to_arrow_schema
+#define duckdb_union_type_member_count duck.union_type_member_count
+#define duckdb_union_type_member_type duck.union_type_member_type
 
 // Arrow's C data interface, which duckdb.h only names.
 struct ArrowSchema {
@@ -84,7 +178,7 @@ uint64_t shk_duck_open(const uint8_t *path, size_t len, int32_t read_only) {
     char *name = shk_cstr(path, len);
     uint64_t id = 0;
     pthread_mutex_lock(&open_lock);
-    Shared *shared = enter(name, read_only != 0);
+    Shared *shared = load() ? enter(name, read_only != 0) : NULL;
     if (shared) {
         duckdb_connection con = NULL;
         if (duckdb_connect(shared->db, &con) == DuckDBSuccess) {
@@ -140,9 +234,9 @@ typedef struct {
     struct ArrowArray chunk;
     int64_t row;
     int ran, done;
-    char *text; // the value being shown
+    char *text; // the row being shown
     size_t len, cap;
-    int col; // whose value `text` is, or -1
+    int64_t at; // which row of the chunk `text` is, or -1
 } Query;
 
 static int fail_data(duckdb_error_data *error) {
@@ -193,7 +287,7 @@ uint64_t shk_duck_prepare(uint64_t id, const uint8_t *sql, size_t len) {
     Query *q = calloc(1, sizeof *q);
     if (!q) abort();
     q->stmt = stmt;
-    q->col = -1;
+    q->at = -1;
     return shk_put(SHK_DUCK_RESULT, q);
 }
 
@@ -277,7 +371,7 @@ int64_t shk_duck_changes(uint64_t id) {
 int32_t shk_duck_next(uint64_t id) {
     Query *q = shk_get(SHK_DUCK_RESULT, id);
     if (!q || !q->ran || q->done) return 0;
-    q->col = -1;
+    q->at = -1;
     if (q->chunk.release && ++q->row < q->chunk.length) return 1;
     if (q->chunk.release) q->chunk.release(&q->chunk);
     memset(&q->chunk, 0, sizeof q->chunk);
@@ -317,6 +411,18 @@ static void putf(Query *q, const char *fmt, ...) {
     puts_(q, buf);
 }
 
+// A whole number, with noughts before it up to a width. Tables are full of these, and printf takes
+// several times as long.
+static void put_whole(Query *q, uint64_t v, bool minus, int wide) {
+    char digits[24];
+    int at = sizeof digits;
+    do digits[--at] = (char)('0' + v % 10); while (v /= 10);
+    while ((int)sizeof digits - at < wide) digits[--at] = '0';
+    if (minus) digits[--at] = '-';
+    put(q, digits + at, sizeof digits - (size_t)at);
+}
+static void put_int(Query *q, int64_t v) { put_whole(q, v < 0 ? -(uint64_t)v : (uint64_t)v, v < 0, 1); }
+
 static int is_null(const struct ArrowArray *a, int64_t i) {
     const uint8_t *valid = a->n_buffers ? a->buffers[0] : NULL;
     i += a->offset;
@@ -330,7 +436,11 @@ static void put_fraction(Query *q, int64_t nanos) {
     else putf(q, ".%09lld", (long long)nanos);
 }
 static void put_clock(Query *q, int64_t secs, int64_t nanos) {
-    putf(q, "%02d:%02d:%02d", (int)(secs / 3600), (int)(secs / 60 % 60), (int)(secs % 60));
+    put_whole(q, (uint64_t)(secs / 3600), false, 2);
+    puts_(q, ":");
+    put_whole(q, (uint64_t)(secs / 60 % 60), false, 2);
+    puts_(q, ":");
+    put_whole(q, (uint64_t)(secs % 60), false, 2);
     put_fraction(q, nanos);
 }
 static int64_t floor_div(int64_t a, int64_t b) { return a / b - (a % b < 0); }
@@ -343,21 +453,32 @@ static int put_date(Query *q, int64_t days) {
     int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
     int day = (int)(doy - (153 * mp + 2) / 5 + 1), month = (int)(mp < 10 ? mp + 3 : mp - 9);
     int year = (int)(yoe + era * 400 + (month <= 2));
-    putf(q, year >= 0 && year <= 9999 ? "%04d-%02d-%02d" : "%+05d-%02d-%02d", year, month, day);
+    if (year >= 0 && year <= 9999) put_whole(q, (uint64_t)year, false, 4);
+    else putf(q, "%+05d", year);
+    puts_(q, "-");
+    put_whole(q, (uint64_t)month, false, 2);
+    puts_(q, "-");
+    put_whole(q, (uint64_t)day, false, 2);
     return 1;
 }
 
 static void put_decimal(Query *q, __int128 v, int scale) {
-    char digits[48];
-    int n = 0;
+    char text[56];
+    int at = sizeof text, n = 0;
     unsigned __int128 u = v < 0 ? -(unsigned __int128)v : (unsigned __int128)v;
-    do digits[n++] = (char)('0' + (int)(u % 10)); while (u /= 10);
-    while (n <= scale) digits[n++] = '0';
-    if (v < 0) puts_(q, "-");
-    while (n > 0) {
-        if (n == scale) puts_(q, ".");
-        put(q, &digits[--n], 1);
+    // Dividing 128 bits is slow, and few decimals need them.
+    while (u > UINT64_MAX) {
+        if (n && n == scale) text[--at] = '.';
+        text[--at] = (char)('0' + (int)(u % 10));
+        u /= 10;
+        n++;
     }
+    for (uint64_t left = (uint64_t)u; left || n <= scale; left /= 10, n++) {
+        if (n && n == scale) text[--at] = '.';
+        text[--at] = (char)('0' + left % 10);
+    }
+    if (v < 0) text[--at] = '-';
+    put(q, text + at, sizeof text - (size_t)at);
 }
 
 static void put_interval(Query *q, int32_t months, int32_t days, int64_t nanos) {
@@ -423,14 +544,14 @@ static void show(Query *q, const struct ArrowSchema *s, const struct ArrowArray 
     switch (f[0]) {
     case 'n': return;
     case 'b': return puts_(q, ((const uint8_t *)data)[i / 8] >> (i % 8) & 1 ? "true" : "false");
-    case 'c': return putf(q, "%d", ((const int8_t *)data)[i]);
-    case 'C': return putf(q, "%u", ((const uint8_t *)data)[i]);
-    case 's': return putf(q, "%d", ((const int16_t *)data)[i]);
-    case 'S': return putf(q, "%u", ((const uint16_t *)data)[i]);
-    case 'i': return putf(q, "%d", ((const int32_t *)data)[i]);
-    case 'I': return putf(q, "%u", ((const uint32_t *)data)[i]);
-    case 'l': return putf(q, "%lld", (long long)((const int64_t *)data)[i]);
-    case 'L': return putf(q, "%llu", (unsigned long long)((const uint64_t *)data)[i]);
+    case 'c': return put_int(q, ((const int8_t *)data)[i]);
+    case 'C': return put_whole(q, ((const uint8_t *)data)[i], false, 1);
+    case 's': return put_int(q, ((const int16_t *)data)[i]);
+    case 'S': return put_whole(q, ((const uint16_t *)data)[i], false, 1);
+    case 'i': return put_int(q, ((const int32_t *)data)[i]);
+    case 'I': return put_whole(q, ((const uint32_t *)data)[i], false, 1);
+    case 'l': return put_int(q, ((const int64_t *)data)[i]);
+    case 'L': return put_whole(q, ((const uint64_t *)data)[i], false, 1);
     case 'f': case 'g': {
         uint8_t buf[40];
         int64_t n = f[0] == 'f' ? shk_fmt_short(((const float *)data)[i], 1, buf, sizeof buf)
@@ -523,29 +644,38 @@ static void show(Query *q, const struct ArrowSchema *s, const struct ArrowArray 
     }
 }
 
-// A cell of this row as text. Binary ones show their size.
-int64_t shk_duck_text(uint64_t id, int32_t col, uint8_t *out, size_t cap) {
+// Every value of this row as text, one after another; see `shk_sqlite_row`. Binary ones show their size.
+int64_t shk_duck_row(uint64_t id, int64_t limit, uint8_t *out, size_t cap, uint32_t *ends, size_t width) {
     Query *q = shk_get(SHK_DUCK_RESULT, id);
-    if (!q || !q->chunk.release || col < 0 || col >= q->chunk.n_children) return 0;
-    if (q->col != col) {
-        const struct ArrowSchema *s = q->schema.children[col];
-        const struct ArrowArray *a = q->chunk.children[col];
-        const char *f = s->format;
-        int64_t i = q->row + a->offset;
+    if (!q || !q->chunk.release || (int64_t)width > q->chunk.n_children) return -1;
+    const size_t most = 0x3fffffff;
+    if (q->at != q->row) {
         q->len = 0;
-        q->col = col;
-        if (f[0] == 'z') putf(q, "BLOB (%d bytes)", ((const int32_t *)a->buffers[1])[i + 1] - ((const int32_t *)a->buffers[1])[i]);
-        else if (f[0] == 'Z') putf(q, "BLOB (%lld bytes)", (long long)(((const int64_t *)a->buffers[1])[i + 1] - ((const int64_t *)a->buffers[1])[i]));
-        else if (f[0] == 'w') putf(q, "BLOB (%d bytes)", atoi(f + 2));
-        else show(q, s, a, q->row);
+        for (size_t c = 0; c < width; c++) {
+            const struct ArrowSchema *s = q->schema.children[c];
+            const struct ArrowArray *a = q->chunk.children[c];
+            const char *f = s->format;
+            int64_t i = q->row + a->offset;
+            size_t from = q->len;
+            uint32_t flag = 0;
+            if (!(f[0] == '+' && f[1] == 'u') && is_null(a, q->row)) flag = 0x80000000u;
+            else if (f[0] == 'z') putf(q, "BLOB (%d bytes)", ((const int32_t *)a->buffers[1])[i + 1] - ((const int32_t *)a->buffers[1])[i]);
+            else if (f[0] == 'Z') putf(q, "BLOB (%lld bytes)", (long long)(((const int64_t *)a->buffers[1])[i + 1] - ((const int64_t *)a->buffers[1])[i]));
+            else if (f[0] == 'w') putf(q, "BLOB (%d bytes)", atoi(f + 2));
+            else show(q, s, a, q->row);
+            size_t n = q->len - from, room = (size_t)limit < most - from ? (size_t)limit : most - from;
+            if (n > room) {
+                n = room;
+                while (n && ((uint8_t)q->text[from + n] & 0xc0) == 0x80) n--;
+                q->len = from + n;
+                flag = 0x40000000u;
+            }
+            ends[c] = (uint32_t)q->len | flag;
+        }
+        q->at = q->row;
     }
+    // Asked again for want of room, the caller still has the ends.
     return shk_out(q->text, q->len, out, cap);
-}
-int32_t shk_duck_null(uint64_t id, int32_t col) {
-    Query *q = shk_get(SHK_DUCK_RESULT, id);
-    if (!q || !q->chunk.release || col < 0 || col >= q->chunk.n_children) return 1;
-    const char *f = q->schema.children[col]->format;
-    return !(f[0] == '+' && f[1] == 'u') && is_null(q->chunk.children[col], q->row);
 }
 
 void shk_duck_finish(uint64_t id) {

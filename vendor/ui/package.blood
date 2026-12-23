@@ -25,7 +25,7 @@ Package {
         // when their headers exist via `__has_include`. `optional=<lib>` allowlists `.deplibs`
         // entries without forcing `-l<lib>` on headless builds where the headers/libs are absent.
         linux: Link {
-            c_sources: ["linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c", "linux/desktop_linux.c"]
+            c_sources: ["linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c", "linux/desktop_linux.c", "linux/lazy_linux.c"]
             include_dirs: ["linux", "linux/third_party", "mac"]
             c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
             libs: [

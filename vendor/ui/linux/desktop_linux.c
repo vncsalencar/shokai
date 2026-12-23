@@ -4,6 +4,13 @@
 // kdialog. Every wait runs on its own thread and ends in a socket the caller watches.
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
+#if UI_LINUX_HAS_TEXT
+#define UI_LAZY_TEXT
+#endif
+#if UI_LINUX_HAS_ATSPI
+#define UI_LAZY_DBUS
+#endif
+#include "lazy_linux.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -45,14 +52,13 @@ uint64_t blood_ui_read_color_scheme(int32_t fd) {
 }
 
 #if UI_LINUX_HAS_TEXT
-#include <fontconfig/fontconfig.h>
 
 static int cmp_name(const void *a, const void *b) { return strcasecmp(*(char *const *)a + 1, *(char *const *)b + 1); }
 
 // One line per installed family, sorted: 'm' for a fixed-width family or 'p', then its name.
 // Answers the bytes the whole list takes, so a short buffer can be made again.
 uint64_t blood_ui_font_families(uint8_t *out, uint64_t cap) {
-    if (!FcInit()) return 0uLL;
+    if (!ui_lazy_text_ready() || !FcInit()) return 0uLL;
     FcPattern *pat = FcPatternCreate();
     FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_SPACING, (char *)NULL);
     FcFontSet *fs = pat && os ? FcFontList(NULL, pat, os) : NULL;
@@ -190,13 +196,12 @@ static void run_helper(const Ask *a) {
 }
 
 #if UI_LINUX_HAS_ATSPI
-#include <dbus/dbus.h>
 
 #define PORTAL      "org.freedesktop.portal.Desktop"
 #define PORTAL_PATH "/org/freedesktop/portal/desktop"
 
 static DBusConnection *session_bus(void) {
-    if (!dbus_threads_init_default()) return NULL;
+    if (!ui_lazy_dbus_ready() || !dbus_threads_init_default()) return NULL;
     DBusError err;
     dbus_error_init(&err);
     DBusConnection *c = dbus_bus_get_private(DBUS_BUS_SESSION, &err);

@@ -4,7 +4,7 @@
 uint64_t shk_sqlite_open(const uint8_t *path, size_t len, int32_t read_only) {
     char *name = shk_cstr(path, len);
     sqlite3 *db = NULL;
-    int flags = SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX
+    int flags = SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
         | (read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     int r = sqlite3_open_v2(name, &db, flags, NULL);
     free(name);

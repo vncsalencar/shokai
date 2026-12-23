@@ -518,6 +518,7 @@ pub extern service WindowHost {
     fn set_maximized(host: u64, on: u64) -> u64 = "blood_ui_set_maximized"
     /// Lets the window manager move the window with the press under way.
     fn start_move(host: u64) -> u64 = "blood_ui_start_move"
+    fn warm() = "blood_ui_warm"
     /// 0 no preference, 1 dark, 2 light. May wait a second for the desktop portal.
     fn color_scheme() -> u64 = "blood_ui_color_scheme"
     /// Whether the desktop asks for little motion. May wait like `color_scheme`.

@@ -508,11 +508,12 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
                    ptr_mods(s) | ((button - 0x110u) << 16), s->ptr_x, s->ptr_y);
     }
 }
-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+// Wayland scrolls down by positive points; the Mac's deltas run the other way.
+// Wayland says 10 for a notch of a wheel.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    int32_t by = clamp_fp16(-wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4));
+    int32_t by = clamp_fp16(-wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : UI_WHEEL_NOTCH / 10.0));
     bool across = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
     ui_linux_push(s, (HostEvent){
         .kind = EV_SCROLL, .mods = ptr_mods(s) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u),

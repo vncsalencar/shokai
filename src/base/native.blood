@@ -93,8 +93,7 @@ pub shareable extern service C {
     fn duck_width(query: u64) -> i32 = "shk_duck_width";
     fn duck_name(query: u64, col: i32, mut out: [u8]) -> i64 = "shk_duck_name";
     fn duck_next(query: u64) -> i32 = "shk_duck_next";
-    fn duck_null(query: u64, col: i32) -> i32 = "shk_duck_null";
-    fn duck_text(query: u64, col: i32, mut out: [u8]) -> i64 = "shk_duck_text";
+    fn duck_row(query: u64, limit: i64, mut out: [u8], mut ends: [u32]) -> i64 = "shk_duck_row";
     fn duck_changes(query: u64) -> i64 = "shk_duck_changes";
     fn duck_finish(query: u64) = "shk_duck_finish";
 
