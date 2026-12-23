@@ -59,7 +59,7 @@ rustPlatform.buildRustPackage {
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
   };
 
-  # There are no tests yet.
+  # There are no tests.
   doCheck = false;
 
   postInstall = lib.optionalString gui ''

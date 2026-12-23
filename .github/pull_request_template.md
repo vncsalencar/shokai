@@ -4,6 +4,6 @@
 
 ## Tried against
 
-<!-- Which engine and version, on which OS. There are no automated tests yet, so this is what review goes on. -->
+<!-- Which engine and version, on which OS. There are no automated tests, so this is what review goes on. -->
 
 - [ ] `cargo fmt` and `cargo clippy --all-targets -- -D warnings` pass

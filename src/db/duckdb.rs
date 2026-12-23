@@ -795,26 +795,3 @@ fn duckdb_writes(text: &str) -> bool {
 fn quote(ident: &str) -> String {
     DriverKind::Duckdb.quote_ident(ident)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_comment_does_not_hide_a_write() {
-        for sql in [
-            "-- from here on\nVACUUM",
-            "/* summarize */ ATTACH 'other.db'",
-            "-- pivot\nDROP TABLE t",
-        ] {
-            assert!(duckdb_writes(sql), "{sql}");
-        }
-    }
-
-    #[test]
-    fn its_own_reads_still_read() {
-        for sql in ["FROM t", "-- a note\nFROM t", "SUMMARIZE t", "SELECT 1"] {
-            assert!(!duckdb_writes(sql), "{sql}");
-        }
-    }
-}

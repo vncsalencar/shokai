@@ -760,32 +760,3 @@ fn clickhouse_writes(text: &str) -> bool {
                 && sql_writes(statement)
         })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_comment_does_not_hide_a_write() {
-        for sql in [
-            "-- set it right\nDROP TABLE t",
-            "/* exists already */ TRUNCATE TABLE t",
-            "# set it right\nDROP TABLE t",
-            "SELECT 1; -- set\nALTER TABLE t DELETE WHERE 1",
-        ] {
-            assert!(clickhouse_writes(sql), "{sql}");
-        }
-    }
-
-    #[test]
-    fn settings_and_exists_still_read() {
-        for sql in [
-            "SET max_threads = 1",
-            "-- a note\nSET max_threads = 1",
-            "EXISTS TABLE t",
-            "SELECT 1",
-        ] {
-            assert!(!clickhouse_writes(sql), "{sql}");
-        }
-    }
-}

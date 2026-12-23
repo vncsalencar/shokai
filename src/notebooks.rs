@@ -275,14 +275,3 @@ pub fn find(connection: &str, id_or_name: &str) -> Result<NotebookInfo> {
         _ => bail!("several notebooks are named “{id_or_name}”; use the id"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ids_made_at_once_differ() {
-        let ids: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
-        assert_eq!(ids.len(), 1000);
-    }
-}

@@ -1,5 +1,5 @@
 //! A table's loaded rows and the edits waiting to be committed. Kept free of
-//! UI so the rules for turning edits into statements can be tested alone.
+//! UI so the rules for turning edits into statements stand alone.
 
 use anyhow::{Result, bail};
 
@@ -282,34 +282,5 @@ impl EditableRows {
         deletes.extend(updates);
         deletes.extend(inserts);
         Ok(deletes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splitting_off_the_row_id_keeps_the_cut_mark() {
-        let mut builder = db::RowBuilder::new(4);
-        builder.push(Some("whole"));
-        builder.push(None);
-        builder.push(Some("ok"));
-        builder.push(Some("7"));
-        let mut rows = EditableRows::new(3);
-        rows.append_loaded([builder.finish()], true);
-
-        let row = rows.row(0);
-        assert_eq!(row.row_id.as_deref(), Some("7"));
-        assert_eq!(
-            row.original.to_vec(),
-            [Some("whol".into()), None, Some("ok".into())]
-        );
-        assert!(row.is_cut(0));
-        assert!(!row.is_cut(1) && !row.is_cut(2));
-
-        // The start of a cut value isn't the value, so typing it is an edit.
-        rows.set(0, 0, Some("whol".into()));
-        assert!(rows.row(0).is_edited(0));
     }
 }

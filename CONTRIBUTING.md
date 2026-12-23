@@ -48,7 +48,7 @@ cargo build --release
 
 To try a release build as a real app on macOS, `scripts/bundle-macos.sh --open`; a bare release binary opens in a Terminal window, which is expected for any Unix executable.
 
-Then run it against a real database of the engine you changed, and say in the pull request which engine and version you tried. `cargo test` covers the few pure pieces that have tests (the JSON layout, what the value panel stores); everything else is checked by that run, so that note is what review goes on.
+Then run it against a real database of the engine you changed, and say in the pull request which engine and version you tried. There are no automated tests, so that note is what review goes on.
 
 ## Style
 
