@@ -1,0 +1,372 @@
+/// A tab to write and run statements in, with their results under them. Here is what the app calls
+/// and how the tab changes; `run.blood` runs statements and takes their rows in, and `view.blood`
+/// draws.
+namespace query
+
+pub enum Msg {
+    Pen { m: pen.Msg }
+    Grid { m: sheet.Msg }
+    Aside { m: aside.Msg }
+    Run
+    Cancel
+    TogglePanel
+    /// A button that opens a menu, and where it stands.
+    Open { what: Opened, at: ui.Rect }
+    Menu { m: look.MenuMsg }
+    /// The line between the editor and the results, with the pointer's height in the window.
+    Hold { y: f32 }
+    Drag { y: f32 }
+    Drop
+}
+
+/// The menu that is open.
+@derive(Copy, Eq)
+pub enum Opened { Connections, Download, Cell { row: u64, col: u64 } }
+
+/// What an answer from the app's dialogs is for.
+@derive(Copy, Eq)
+enum Waiting { SaveAs, Export { format: store.Format }, Rename }
+
+/// A run on its way: first the connection is asked whether the text writes, then maybe the user.
+enum Going {
+    No
+    Checking { ticket: u64, sql: str }
+    Asking { ask: u64, sql: str }
+    /// On this connection, which is another than the tab's once it was moved meanwhile.
+    Running { ticket: u64, conn: u64 }
+}
+
+/// The least and most height of the editor with its toolbar.
+const EDITOR: (f32, f32) = (80.0, 800.0)
+
+pub struct State {
+    /// The connection it is on, by its id.
+    pub on: str
+    /// Its own connection to that, since statements can leave state on the server.
+    conn: u64
+    tab: logic.QueryTab
+    pen: pen.Pen
+    rows: logic.ResultRows
+    grid: sheet.Sheet
+    /// The value panel beside the grid: what it shows, and the panel itself.
+    value: logic.ValuePanel = logic.ValuePanel {}
+    side: aside.Panel
+    going: Going = .No
+    /// Whether this run has had a result, whose rows are then those in the grid.
+    begun: bool = false
+    waiting: Vec<(u64, Waiting)> = []
+    /// Files being written: the ticket and the path.
+    exports: Vec<(u64, str)> = []
+    menu: Option<look.Menu> = .None
+    opened: Opened = .Download
+    split: f32 = 200.0
+    /// While the line is held: the split's height less the pointer's.
+    held: Option<f32> = .None
+    /// The table text's size that the columns are sized for.
+    sized: f32
+}
+
+pub fn State.title(s: State) -> str { s.tab.title() }
+/// A Lucide name.
+pub fn State.icon(s: State) -> str { "square-terminal" }
+/// Whether it is waiting for the server, which its tab shows.
+pub fn State.busy(s: State) -> bool { s.tab.is_running() }
+/// Whether its file lacks changes made here, which its tab shows with a dot.
+pub fn State.dirty(s: State) -> bool { s.tab.is_dirty(s.pen.e.text) }
+/// Whether closing it would lose something, and what to ask first.
+pub fn State.unsaved(s: State) -> Option<logic.Confirmation> { .None }
+/// The left and right halves of the status bar.
+pub fn State.status(s: State, cx: look.Ctx) -> (str, str) { (s.title(), s.tab.status_line()) }
+/// Its own lines of the tab's menu. The app answers with `Task.Menu`.
+pub fn State.menu(s: State) -> Vec<look.Item> { [look.Item { label: "Rename…" }] }
+
+fn State.kind(s: State, cx: look.Ctx) -> db.DriverKind { if cx.link(s.on) is .Some(i) { cx.links[i].source.kind } else { .Sqlite } }
+
+/// The colours and brackets of what an engine is asked in.
+fn make(on: str, move tab: logic.QueryTab, sql: str, mut cx: look.Ctx) -> State {
+    let kind: db.DriverKind = if cx.link(on) is .Some(i) { cx.links[i].source.kind } else { .Sqlite }
+    let a = cx.settings.appearance
+    let p = pen.Pen.new(logic.Language.of(kind), a.editor_keys, sql)
+    p.placeholder = logic.query_placeholder(kind)
+    State { on: on.clone(), conn: cx.desk.number(), tab, pen: p, rows: logic.ResultRows.new(), grid: sheet.Sheet {}, side: aside.Panel.new(), sized: a.table_font_size }
+}
+
+/// `sql` is run at once when `run`. A restored tab comes from `restore` instead.
+pub fn State.open(on: str, number: u64, name: str, sql: str, run: bool, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> State needs { base.C, base.Sys } {
+    let s = make(on, logic.QueryTab.new(number, if name.is_empty() { .None } else { .Some(name.clone()) }), sql, mut cx)
+    if run { s.run(mut cx) }
+    s
+}
+
+/// What the layout file keeps of it, as the Rust version wrote it, and back.
+pub fn State.info(s: State) -> str { std.json.encode(s.tab.info(s.on, s.pen.e.text)) }
+pub fn State.restore(on: str, info: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Option<State> needs { base.C, base.Sys } {
+    let was = (try std.json.decode<logic.QueryTabInfo>(info)).ok()?
+    .Some(make(on, logic.QueryTab.from_info(was), was.sql, mut cx))
+}
+
+// ---- where things are
+
+fn pen_at(cx: look.Ctx) -> ui.Id { cx.here.child("all").child("top").child("pen").child("sql") }
+/// The node the grid is shown in. Each result has its own, so that it fades in.
+fn State.grid_at(s: State, cx: look.Ctx) -> ui.Id { cx.here.child("all").child("results").child("split").child(s.result_key()).child("rows") }
+fn State.result_key(s: State) -> str { "result-${s.tab.results_begun}" }
+
+fn State.cols(s: State) -> Vec<sheet.Col> {
+    let out: Vec<sheet.Col> = []
+    for i in 0..s.rows.names.len() {
+        let sorted: sheet.Sorted = if s.rows.sorted is .Some((col, how)) && col == i { if how is .Ascending { .Up } else { .Down } } else { .None }
+        out.push(sheet.Col { name: s.rows.names[i].clone(), width: s.rows.widths[i], sorted })
+    }
+    out
+}
+
+// ---- changing
+
+pub fn State.on(mut s: State, move msg: Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match move msg {
+        .Pen { m } => {
+            let c = ui.Cmds.new<pen.Msg>()
+            let told = s.pen.on(move m, cx.link(s.on), mut cx, mut c)
+            look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { m: move m } })
+            s.told(move told, mut cx)
+        }
+        .Grid { m } => {
+            let c = ui.Cmds.new<sheet.Msg>()
+            let told = s.grid.on(move m, s.rows.rows.len(), s.cols(), cx.look, s.grid_at(cx), mut c)
+            look.pass(mut cmds, move c, { move m: sheet.Msg => .Grid { m: move m } })
+            for e in move told { s.grid_told(move e, mut cx, mut cmds) }
+        }
+        .Aside { m } => {
+            let c = ui.Cmds.new<aside.Msg>()
+            let told = s.side.on(mut s.value, move m, s.side_at(cx), mut cx, mut c)
+            look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+            for e in told { s.panel_told(e, mut cx, mut cmds) }
+        }
+        // A press on a button takes the focus from what it is about, so each gives it back.
+        .Run => { s.run(mut cx); s.focus(mut cx, mut cmds) }
+        .Cancel => { s.cancel(mut cx); s.focus(mut cx, mut cmds) }
+        .TogglePanel => { s.toggle_panel(mut cx, mut cmds); s.focus_grid(mut cx, mut cmds) }
+        .Open { what, at } => s.open_menu(what, at.x, at.y + at.h + 3.0, cx)
+        .Menu { m } => {
+            let .Some(menu) = std.mem.replace(mut s.menu, .None) else { return }
+            match menu.on(m) {
+                .Nothing => s.menu = .Some(menu)
+                .Shut => s.menu_done(mut cx, mut cmds)
+                .Item { ix } => { s.picked(ix, mut cx); s.menu_done(mut cx, mut cmds) }
+            }
+        }
+        .Hold { y } => s.held = .Some(s.split - y)
+        .Drag { y } => if s.held is .Some(from) { s.split = std.f32.clamp(from + y, EDITOR.0, EDITOR.1) }
+        .Drop => s.held = .None
+    }
+}
+
+fn State.menu_done(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.opened is .Cell { .. } { s.focus_grid(mut cx, mut cmds) } else { s.focus(mut cx, mut cmds) }
+}
+
+/// What the editor said.
+fn State.told(mut s: State, move events: Vec<pen.Event>, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let on = s.on.clone()
+    for e in move events {
+        match move e {
+            .Changed => cx.wish(.SaveLayout)
+            .Escape | .Focus { .. } => {}
+            .Asked { what } => match what {
+                .Save => { cx.wish(.SaveNow); if s.tab.file is .Some(_) { s.save(mut cx) } }
+                .CloseTab => cx.wish(.CloseTab { tab: cx.tab })
+                .RunQuery => s.run(mut cx)
+                .NewQueryTab => cx.wish(.OpenQuery { on: on.clone(), name: "", sql: "", run: false })
+                .OpenNotebook => cx.wish(.PickNotebook { on: on.clone() })
+                .OpenPreferences => cx.wish(.ShowPreferences)
+            }
+        }
+    }
+}
+
+fn State.grid_told(mut s: State, move e: sheet.Event, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match move e {
+        .Resized { col, width } => s.rows.widths[col] = width
+        .Sort { col } => {
+            let now: logic.GridSort = if s.rows.sorted is .Some((c, how)) && c == col { how } else { .None }
+            s.rows.sort(col, now.next())
+            s.show_selected(cx)
+        }
+        .Menu { row, col, x, y } => s.open_menu(.Cell { row, col }, x, y, cx)
+        .Zoom { by } => {
+            let size = std.f32.clamp(cx.settings.appearance.table_font_size + by, 8.0, 28.0)
+            if size != cx.settings.appearance.table_font_size { cx.settings.appearance.table_font_size = size; cx.wish(.SaveSettings) }
+        }
+        .Selected => s.show_selected(cx)
+        .Open { row, col } | .OpenAside { row, col } => s.inspect(row, col, mut cx, mut cmds)
+        // A result's cells aren't edited, and all its rows are here already.
+        _ => {}
+    }
+}
+
+fn State.open_menu(mut s: State, what: Opened, x: f32, y: f32, cx: look.Ctx) {
+    s.opened = what
+    let items: Vec<look.Item> = []
+    match what {
+        .Connections => {
+            items.push(look.Item { label: "Run queries on", head: true })
+            for l in cx.links { items.push(look.Item { label: logic.query_connection_label(l.source.name, l.source.kind), icon: if l.source.id == s.on { "check" } else { "" } }) }
+        }
+        .Download => {
+            items.push(look.Item { label: "Save as", head: true })
+            for f in SAVE_AS { items.push(look.Item { label: f.label() }) }
+            items.push(look.Item { label: "Copy as", head: true, line: true })
+            for f in COPY_AS { items.push(look.Item { label: f.label() }) }
+        }
+        .Cell { .. } => {
+            items.push(look.Item { label: "Copy value" })
+            for (label, _) in logic.RESULT_COPY { items.push(look.Item { label: label.clone() }) }
+        }
+    }
+    s.menu = .Some(look.Menu { x, y, items })
+}
+
+const SAVE_AS: [store.Format; 5] = [.Csv, .Tsv, .Json, .JsonLines, .Markdown]
+const COPY_AS: [store.Format; 4] = [.Tsv, .Csv, .Json, .Markdown]
+
+/// A line of the open menu was picked. Headings count as lines.
+fn State.picked(mut s: State, ix: u64, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    match s.opened {
+        .Connections => if ix > 0 && ix <= cx.links.len() { let id = cx.links[ix - 1].source.id.clone(); s.move_to(id, mut cx) }
+        .Download => {
+            let saves = SAVE_AS.len()
+            if ix >= 1 && ix <= saves {
+                let format = SAVE_AS[ix - 1]
+                s.ask_file(.Export { format }, "Save the rows", store.suggested_name(s.title(), format), store.export_dir(), mut cx)
+            } else if ix >= saves + 2 {
+                let text = try store.to_text(COPY_AS[ix - saves - 2], s.rows.names, s.rows.rows_as_text(0, s.rows.rows.len()), .None)
+                if text is .Ok(t) { cx.wish(.Copy { text: t.clone() }) }
+            }
+        }
+        .Cell { row, col } => cx.wish(.Copy { text: if ix == 0 { s.rows.cell_text(row, col) } else { s.rows.copy_row(row, logic.RESULT_COPY[ix - 1].1) } })
+    }
+}
+
+/// Runs the tab's queries on another connection from now on, a fresh one of its own. Whatever runs
+/// now finishes where it started.
+fn State.move_to(mut s: State, on: str, mut cx: look.Ctx) {
+    if on == s.on { return }
+    cx.desk.close(s.conn)
+    s.conn = cx.desk.number()
+    s.on = on.clone()
+    s.pen.speak(logic.Language.of(s.kind(cx)))
+    s.pen.placeholder = logic.query_placeholder(s.kind(cx))
+    // The answer would be about the other connection.
+    if s.going is .Checking { .. } | .Asking { .. } { s.going = .No }
+    cx.wish(.SaveLayout)
+}
+
+fn State.ask_file(mut s: State, what: Waiting, title: str, name: str, dir: str, mut cx: look.Ctx) {
+    let ask = cx.number()
+    s.waiting.push((ask, what))
+    cx.wish(.PickFile { ask, dialog: ui.FileDialog { kind: .Save, title: title.clone(), name: name.clone(), dir: dir.clone() } })
+}
+
+/// Writes the text to its file, or asks where when it has none.
+fn State.save(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    if s.tab.file is .Some(path) { let path = path.clone(); s.write(path, mut cx) } else { s.save_as(mut cx) }
+}
+
+fn State.save_as(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    s.ask_file(.SaveAs, "Save the query", s.tab.save_name(), s.tab.save_dir() ?? store.export_dir(), mut cx)
+}
+
+fn State.write(mut s: State, path: str, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let text = s.pen.text()
+    match (try base.write_file(path, text)) {
+        .Ok(_) => { s.tab.bind_file(path, text); cx.wish(.SaveLayout) }
+        .Err(e) => cx.say(.Error, logic.query_save_failed_note(path, e.msg))
+    }
+}
+
+/// Something asked for has arrived, for this tab or another.
+pub fn State.hear(mut s: State, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match a {
+        .Reply(r) => if s.replied(r, mut cx) { return }
+        .Agreed { ask, yes } => if s.going is .Asking { ask: mine, sql } && mine == ask {
+            let sql = sql.clone()
+            s.going = .No
+            s.focus(mut cx, mut cmds)
+            if yes { s.execute(sql, mut cx) }
+            return
+        }
+        .Files { ask, paths } => {
+            let .Some(what) = s.answered(ask) else { return }
+            if paths.is_empty() { return }
+            match what {
+                .SaveAs => s.write(paths[0], mut cx)
+                .Export { format } => s.export(format, paths[0], mut cx)
+                .Rename => {}
+            }
+            return
+        }
+        .Named { ask, name } => {
+            if s.answered(ask) is .Some(_) { s.tab.rename(name); cx.wish(.SaveLayout); s.focus(mut cx, mut cmds) }
+            return
+        }
+        .Do { tab, what } => if tab == cx.tab { s.task(what, mut cx, mut cmds); return }
+        .Pasted { .. } => {}
+    }
+    let c = ui.Cmds.new<pen.Msg>()
+    let told = s.pen.hear(a, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { m: move m } })
+    s.told(move told, mut cx)
+    let c = ui.Cmds.new<aside.Msg>()
+    s.side.hear(mut s.value, a, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+}
+
+/// What the answer with this number is for, if this tab asked.
+fn State.answered(mut s: State, ask: u64) -> Option<Waiting> {
+    let i = s.waiting.find_index { w => w.0 == ask }?
+    let what = s.waiting[i].1
+    let _ = try s.waiting.remove(i)
+    .Some(what)
+}
+
+fn State.task(mut s: State, what: look.Task, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match what {
+        .Run => s.run(mut cx)
+        .Save => s.save(mut cx)
+        .SaveAs => s.save_as(mut cx)
+        .ValuePanel => if !s.rows.is_empty() { s.toggle_panel(mut cx, mut cmds) }
+        .Bind { path, text } => { s.tab.bind_file(path, text); cx.wish(.SaveLayout) }
+        .Menu { .. } => {
+            let ask = cx.number()
+            s.waiting.push((ask, .Rename))
+            cx.wish(.AskName { ask, title: "Rename the tab", current: s.title() })
+        }
+        _ => {}
+    }
+}
+
+/// The tab came to the front: the focus goes to what it is for.
+pub fn State.focus(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let c = ui.Cmds.new<pen.Msg>()
+    s.pen.focus(pen_at(cx), cx, mut c)
+    look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { m: move m } })
+}
+
+/// The settings changed, or the connection's tables were read again.
+pub fn State.refresh(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let a = cx.settings.appearance
+    s.pen.set_keys(a.editor_keys)
+    logic.scale_widths(mut s.rows.widths, s.sized, a.table_font_size)
+    s.sized = a.table_font_size
+    s.show_selected(cx)
+    let c = ui.Cmds.new<pen.Msg>()
+    s.pen.touch(cx, mut c)
+    look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { m: move m } })
+}
+
+/// The tab is going: calls off what it asked for and writes what is pending.
+pub fn State.close(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    if s.going is .Running { ticket, conn } { cx.desk.call_off(conn, ticket) }
+    cx.desk.close(s.conn)
+}

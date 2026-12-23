@@ -1,0 +1,57 @@
+/// Drawing the form that names a project and picks its connections.
+namespace start
+
+fn State.project_form(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    framed(mut v, l, "project", { mut v => s.project_fields(mut v, l) }, { mut v => s.project_foot(mut v, l) })
+}
+
+fn State.project_fields(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    v.text("title", match s.project() { .Some(p) => p.name.clone(), .None => "New project" }, v.style(look.ink(t.foreground, l.rem * 1.25, look.FACE_BOLD)))
+    v.text_box("about", "A project opens several connections in one window. Each connects on its own, every tab remembers which one it uses, and the tabs and layout are kept with the project.",
+        .Fill, .Hug, v.style(look.ink(t.muted_foreground, l.sm())))
+    l.labelled(mut v, "name", "Name", .Fill) { mut v => s.text(mut v, l, "field", PROJECT, "Project name") }
+    v.col("members", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { justify: .SpaceBetween }) { mut v =>
+            v.text("label", "Connections", v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_MEDIUM)))
+            v.text("count", "${s.members.len()} selected", v.style(look.ink(t.muted_foreground, l.xs())))
+        }
+        let edge = v.style(ui.Style { border: .Some(look.tint(t.border)), border_w: 1.0, radius: t.radius, clip_children: true, pad: ui.Insets.all(1.0) })
+        v.col("box", ui.Box { style: edge }) { mut v =>
+            let all = s.kept.sorted()
+            for c in all { s.member(mut v, l, c) }
+            if all.is_empty() {
+                v.row("none", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+                    v.text_box("text", "No saved connections yet. Add one first, then group it here.", .Fill, .Hug, v.style(look.ink(t.muted_foreground, l.sm())))
+                }
+            }
+        }
+    }
+}
+
+fn State.member(s: State, mut v: ui.View<Msg>, l: look.Look, c: store.Saved) {
+    let t = l.t
+    let me = v.scope_id().child("member-${c.id}")
+    let on = s.members.any({ m => m == c.id })
+    let style = v.style(ui.Style { hover_bg: .Some(look.tint(t.background.under(t.muted.opacity(0.5)))), pad: ui.Insets.xy(12.0, 0.0), focus_for: ui.Id.none() })
+    v.row("member-${c.id}", ui.Box { h: .Fixed(l.rem * 2.5 - 1.0), gap: 10.0, align: .Center, style }) { mut v =>
+        v.on_click(.Member { id: c.id.clone() })
+        v.describe(if on { ui.CHECKED } else { 0 }, c.name)
+        l.tick(mut v, "tick", on, me)
+        tag_bar(mut v, l, c.tag, l.rem * 1.375)
+        badge(mut v, l, c.params.kind, 22.0)
+        v.text("name", c.name, v.style(look.ink(t.foreground, l.sm(), look.FACE_MEDIUM)))
+        v.text_box("summary", c.summary(), .Fill, .Fixed(l.xs() * 1.34), v.style(look.ink(t.muted_foreground, l.xs())))
+    }
+    line(mut v, "under-${c.id}", t.border, .Fill, .Fixed(1.0))
+}
+
+fn State.project_foot(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    if s.error is .Some(why) { v.text_box("error", why, .Fill, .Hug, v.style(look.ink(l.t.danger, l.sm()))) }
+    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if s.project() is .Some(_) { l.button(mut v, "delete", look.Button { icon: "trash", kind: .Ghost, small: true, tip: "Delete the project" }, .DeleteProject) }
+        v.space()
+        l.button(mut v, "save", look.Button { label: "Save" }, .SaveProject)
+        l.button(mut v, "open", look.Button { label: "Open", kind: .Primary, off: s.members.is_empty() }, .OpenProject)
+    }
+}

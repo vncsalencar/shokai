@@ -1,0 +1,101 @@
+/// The title bar and the status bar.
+namespace app
+
+pub const TITLE_BAR: f32 = 34.0
+pub fn status_high(l: look.Look) -> f32 { std.f32.floor(l.rem * 26.0 / 22.4 + 0.5) }
+
+/// The part of a window that is left for the docks.
+pub fn dock_area(w: f32, h: f32, l: look.Look) -> ui.Rect { ui.Rect.new(0.0, TITLE_BAR, w, std.f32.max(0.0, h - TITLE_BAR - status_high(l))) }
+
+/// The title bar's surface, which moves the window.
+@inline
+fn title_bar(mut v: ui.View<Msg>, cx: look.Ctx, body: |mut ui.View<Msg>| -> ()) {
+    let l = cx.look
+    let t = l.t
+    let low = t.title_bar
+    // 55 % of the bar over the page: `under` lays one colour on another.
+    let high = t.background.under(t.title_bar.opacity(0.55))
+    let style = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: look.tint(high), to: look.tint(low), vertical: true, rim_alpha: 0.0 })
+        pad: ui.Insets { left: 12.0, right: l.rem * 0.5 }
+    })
+    v.row("title-bar", ui.Box { h: .Fixed(TITLE_BAR), align: .Center, justify: .SpaceBetween, style }) { mut v =>
+        let wide = v.vp().w
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TITLE_BAR - 1.0, wide, 1.0), fill: look.tint(t.title_bar_border) })
+        body(mut v)
+    }
+    v.on_input { move e => bar_input(move e) }
+}
+
+/// What the pointer on a title bar says.
+pub fn bar_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button: .Left, clicks } => .Send(.TitleBar { what: if clicks == 2 { .Double } else { .Press } })
+        .Move => .Send(.TitleBar { what: .Move })
+        .Up { .. } | .Cancel | .Leave => .Send(.TitleBar { what: .Release })
+        _ => .Pass
+    }
+}
+
+/// What the pointer does on the title bar.
+@derive(Copy, Eq)
+pub enum OnBar { Press, Move, Release, Double }
+
+pub fn space_title(mut v: ui.View<Msg>, s: Space, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    title_bar(mut v, cx) { mut v =>
+        v.row("left", ui.Box { w: .Hug, gap: l.rem * 0.25, align: .Center }) { mut v =>
+            l.button(mut v, "side", look.Button { icon: "panel-left", kind: .Ghost, small: true, tip: "Tables  ${logic.shortcut("B")}" }, .Space { m: .Do { act: .ToggleSide } })
+            let chip = v.style(ui.Style { bg: .Some(look.tint(t.muted)), radius: t.radius, pad: ui.Insets.xy(l.rem * 0.5, l.rem * 0.125) })
+            v.row("chip", ui.Box { w: .Hug, h: .Fixed(l.sm() * l.line + l.rem * 0.25), gap: l.rem * 0.5, align: .Center, style: chip }) { mut v =>
+                if cx.links.is_empty() { return }
+                if s.project is .Some(p) {
+                    v.row("dots", ui.Box { w: .Hug, gap: l.rem * 0.125, align: .Center }) { mut v =>
+                        for i in 0..std.num.min(cx.links.len(), 5) { dot(mut v, i, l.dot(cx.links[i].source), l) }
+                    }
+                    v.text("name", p.name, v.style(look.ink(t.foreground, l.sm(), look.FACE_BOLD)))
+                    let n = cx.links.len()
+                    v.text("count", if n == 1 { "1 connection" } else { "$n connections" }, v.style(look.ink(t.muted_foreground, l.sm())))
+                } else {
+                    let k = cx.links[0]
+                    dot(mut v, 0, l.dot(k.source), l)
+                    // One without a name goes by its summary, which is there anyway.
+                    if k.source.name != k.description { v.text("name", k.source.name, v.style(look.ink(t.foreground, l.sm(), look.FACE_BOLD))) }
+                    v.text("engine", k.source.kind.label(), v.style(look.ink(t.muted_foreground, l.sm())))
+                    v.text("what", k.description, v.style(look.ink(t.foreground, l.sm(), look.FACE_MEDIUM)))
+                }
+            }
+        }
+        v.row("right", ui.Box { w: .Hug, gap: l.rem * 0.25, align: .Center }) { mut v =>
+            let all: Vec<(str, str, Act)> = [
+                ("command", "Go to  ${logic.shortcut("P")}", .Palette), ("square-terminal", "New query  ${logic.shortcut("T")}", .NewQuery),
+                ("notebook-pen", "Notebook  ${logic.shortcut("⇧N")}", .OpenNotebook), ("refresh-cw", "Reload tables  ${logic.shortcut("R")}", .Reload),
+            ]
+            for (icon, tip, act) in all { l.button(mut v, icon, look.Button { icon: icon.clone(), kind: .Ghost, tip: tip.clone(), small: true }, .Space { m: .Do { act } }) }
+            l.button(mut v, "settings", look.Button { icon: "settings", kind: .Ghost, small: true, tip: "Preferences  ${logic.shortcut(",")}" }, .Preferences { open: true })
+            l.button(mut v, "leave", look.Button { icon: "unplug", kind: .Ghost, small: true, tip: if s.project is .Some(_) { "Close project" } else { "Disconnect" } }, .Space { m: .Do { act: .Leave } })
+        }
+    }
+}
+
+fn dot(mut v: ui.View<Msg>, i: u64, c: theme.Color, l: look.Look) {
+    let d = l.rem * 0.5
+    let style = v.style(ui.Style { bg: .Some(look.tint(c)), radius: d / 2.0 })
+    v.row_ix(i, ui.Box { w: .Fixed(d), h: .Fixed(d), style }) { mut v => }
+}
+
+pub fn space_status(mut v: ui.View<Msg>, s: Space, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let (left, right) = ("", "Drag tabs to split the view · ${logic.shortcut("P")} to go anywhere")
+    if s.tab_at(s.front) is .Some(i) { let (a, b) = s.tabs[i].status(cx); left = a; right = b }
+    let style = v.style(ui.Style { bg: .Some(look.tint(t.status_bar)), pad: ui.Insets.xy(l.rem * 0.75, 0.0) })
+    v.row("status", ui.Box { h: .Fixed(status_high(l)), gap: l.rem * 0.75, align: .Center, justify: .SpaceBetween, style }) { mut v =>
+        let wide = v.vp().w
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, wide, 1.0), fill: look.tint(t.status_bar_border) })
+        let words = v.style(look.ink(t.muted_foreground, l.xs()))
+        v.text("left", left, words)
+        v.text("right", right, words)
+    }
+}

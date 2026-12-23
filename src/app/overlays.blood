@@ -1,0 +1,117 @@
+/// What stands over the whole window: questions, a name to give, and notifications.
+namespace app
+
+/// `on` is the window that asked for it.
+pub struct Toast {
+    pub on: Win
+    pub id: u64
+    pub text: str
+    /// How long it has left, in milliseconds, as of `since`.
+    pub left: u64 = 5000
+    pub since: u64
+    /// Counts its timers: one that was set before a pause says nothing.
+    pub turn: u64 = 0
+}
+
+/// This many notifications are kept; each stays five seconds.
+const TOASTS_MOST: u64 = 10
+
+/// The name asked for, with its field focused and everything in it selected.
+pub struct Naming { pub ask: u64, pub title: str, pub field: ui.TextField }
+
+pub fn naming_field() -> ui.Id { ui.key("root").child("naming").child("in").child("pane").child("frame").child("name") }
+
+pub fn App.say(mut a: App, text: str, mut cmds: ui.Cmds<Msg>) needs { base.C } {
+    a.toast_count += 1
+    let id = a.toast_count
+    a.toasts.push(Toast { on: a.from, id, text: text.clone(), since: base.C.unique_ms() })
+    if a.toasts.len() > TOASTS_MOST { let _ = try a.toasts.remove(0) }
+    if a.toasts_held { return }
+    cmds.after(std.time.millis(5000), .SayOver { id, turn: 0 })
+}
+
+/// The pointer came over the notifications, or left them: their time stands still meanwhile.
+pub fn App.hold_toasts(mut a: App, on: bool, mut cmds: ui.Cmds<Msg>) needs { base.C } {
+    if on == a.toasts_held { return }
+    a.toasts_held = on
+    let now = base.C.unique_ms()
+    for i in 0..a.toasts.len() {
+        a.toasts[i].turn += 1
+        if on {
+            let gone = if now > a.toasts[i].since { now - a.toasts[i].since } else { 0 }
+            a.toasts[i].left = if a.toasts[i].left > gone { a.toasts[i].left - gone } else { 0 }
+        } else {
+            a.toasts[i].since = now
+            cmds.after(std.time.millis(a.toasts[i].left.to_i64()), .SayOver { id: a.toasts[i].id, turn: a.toasts[i].turn })
+        }
+    }
+}
+
+pub fn App.dialogs_draw(a: App, mut v: ui.View<Msg>) {
+    let l = a.cx.look
+    let t = l.t
+    if a.naming is .Some(n) {
+        l.dialog(mut v, "naming", 420.0, .Named { yes: false }) { mut v =>
+            v.text("title", n.title, v.style(look.ink(t.foreground, l.base(), look.FACE_BOLD)))
+            let style = v.style(ui.Style {
+                bg: .Some(look.tint(t.background)), border: .Some(look.tint(t.ring)), border_w: 1.0, radius: t.radius, pad: ui.Insets { left: 2.0, right: 10.0 }
+                shadow_blur: 4.0, shadow_dy: 0.0, shadow_alpha: 0.3
+            })
+            v.row("frame", ui.Box { h: .Fixed(l.rem * 2.0), gap: 6.0, align: .Center, style }) { mut v =>
+                l.bare_field(mut v, "name", "Name", n.field, l.rem * 1.5, { move change => .Name { change: move change } })
+                l.button(mut v, "save", look.Button { label: "Save  ↵", kind: .Primary, tiny: true }, .Named { yes: true })
+            }
+            v.key(.Enter, ui.Mods {}, .Named { yes: true })
+        }
+    }
+    if a.question is .Some((_, q)) { l.alert(mut v, "question", q, .Agreed { yes: false }, .Agreed { yes: true }) }
+}
+
+pub fn App.toasts_draw(a: App, mut v: ui.View<Msg>, id: Win, l: look.Look) {
+    let mine: Vec<Toast> = [t.clone() for t in a.toasts if t.on == id]
+    if mine.is_empty() { return }
+    let t = l.t
+    let size = v.vp()
+    let wide = std.f32.min(382.0, size.w - 32.0)
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: size.w - wide - 16.0, top: 50.0 } })
+    v.stack("toasts", ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        let font = ui.Font.sized(l.sm(), look.FACE_UI)
+        let row = l.sm() * look.LINE
+        // The newest is in front, at the top. Fanned out, they stand under each other; otherwise
+        // two more look out from under it.
+        let count = mine.len()
+        let highs: Vec<f32> = [look.wrap(mut v, x.text, wide - 34.0, font).len().to_f32() * row + 30.0 for x in mine]
+        let front = highs[count - 1]
+        for i in 0..count {
+            let back = count - 1 - i
+            if back > 2 && !a.toasts_held { continue }
+            let x = mine[i]
+            let down: f32 = 14.0 * back.to_f32()
+            if a.toasts_held { down = 0.0; for k in (i + 1)..count { down += highs[k] + 14.0 } }
+            let thin = if a.toasts_held { 0.0 } else { wide * 0.05 * back.to_f32() }
+            let id = x.id
+            let high = if a.toasts_held { highs[i] } else { front }
+            let top = v.spring("top-$id", down, ui.motion.REFLOW)
+            put(mut v, "toast-$id", ui.Rect.new(thin / 2.0, top, wide - thin, high + 8.0)) { mut v =>
+                let pane = v.style(ui.Style { pad: ui.Insets.xy(17.0, 15.0), fade_enter: true, enter_dy: -96.0, radius: 8.0, ..l.float() })
+                v.col("pane", ui.Box { h: .Fixed(high), style: pane }) { mut v =>
+                    v.describe(ui.EXPANDED, x.text)
+                    l.lines(mut v, "text", x.text, wide - 34.0, t.popover_foreground, l.sm(), look.FACE_UI)
+                }
+                // The pane alone, not the node that puts it there.
+                v.on_input { move e =>
+                    match e.kind {
+                        .Down { button: .Middle, .. } => .Send(.Dismiss { id })
+                        .Move => .Send(.HoldToasts { on: true })
+                        .Leave => .Send(.HoldToasts { on: false })
+                        .Down { .. } | .Up { .. } => .Take
+                        _ => .Pass
+                    }
+                }
+                if a.toasts_held {
+                    put(mut v, "corner", ui.Rect.new(wide - thin - l.rem * 1.25 - 4.0, 4.0, l.rem * 1.25, l.rem * 1.25)) { mut v => l.button(mut v, "close", look.Button { icon: "x", kind: .Ghost, tiny: true }, .Dismiss { id }) }
+                }
+            }
+        }
+    }
+}

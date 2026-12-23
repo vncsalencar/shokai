@@ -1,0 +1,152 @@
+/// The C functions in `native/`, and the helpers that turn their conventions into Blood's: text
+/// comes back through a buffer with its whole length returned, and a failure's reason is asked
+/// for afterwards.
+namespace base
+
+/// Anything that went wrong, as a sentence to show. A caller that knows more about what was being
+/// done puts that in front with `context`.
+@derive(Eq)
+pub struct Fault { pub msg: str }
+
+pub fn Fault.context(f: Fault, what: str) -> Fault { Fault { msg: "$what: ${f.msg}" } }
+
+/// `[u8]` arguments cross as a pointer and a length.
+pub shareable extern service C {
+    fn error(mut out: [u8]) -> i64 = "shk_error";
+    fn file_exists(path: [u8]) -> i32 = "shk_file_exists";
+    fn append(path: [u8], bytes: [u8]) -> i32 = "shk_append";
+    fn write_err(bytes: [u8]) -> i32 = "shk_write_err";
+    fn write_out(bytes: [u8]) -> i32 = "shk_write_out";
+    fn uid() -> u32 = "shk_uid";
+    fn wake_fd() -> i32 = "shk_wake_fd";
+    fn wake() = "shk_wake";
+    fn unique_ms() -> u64 = "shk_unique_ms";
+    fn woke() = "shk_woke";
+    fn exe(mut out: [u8]) -> i64 = "shk_exe";
+    fn asset(name: [u8], mut out: [u8]) -> i64 = "shk_asset";
+    fn env(name: [u8], mut out: [u8]) -> i64 = "shk_env";
+    fn tunnel_open(key: [u8], args: [u8], askpass: [u8], secret: [u8], timeout_ms: i32) -> u64 = "shk_tunnel_open";
+    fn tunnel_port(id: u64) -> i32 = "shk_tunnel_port";
+    fn tunnel_close(id: u64) = "shk_tunnel_close";
+    fn now_us() -> u64 = "shk_now_us";
+    fn unix_time() -> u64 = "shk_unix_time";
+    fn unix_nanos() -> u64 = "shk_unix_nanos";
+    fn utc_offset(at: u64) -> i32 = "shk_utc_offset";
+    fn fmt_f64(v: f64, mut out: [u8]) -> i64 = "shk_fmt_f64";
+    fn fmt_f32(v: f32, mut out: [u8]) -> i64 = "shk_fmt_f32";
+    fn parse_f64(text: [u8], mut out: f64) -> i32 = "shk_parse_f64";
+
+    fn net_connect(host: [u8], port: i32, path: [u8], timeout_ms: i32) -> u64 = "shk_net_connect";
+    fn net_tls(id: u64, mode: i32, tds: i32, name: [u8], ca: [u8], cert: [u8], key: [u8]) -> i32 = "shk_net_tls";
+    fn net_cert_hash(id: u64, mut out: [u8]) -> i64 = "shk_net_cert_hash";
+    fn net_read(id: u64, mut out: [u8]) -> i64 = "shk_net_read";
+    fn net_write(id: u64, bytes: [u8]) -> i32 = "shk_net_write";
+    fn net_timeout(id: u64, ms: i32) = "shk_net_timeout";
+    fn net_interrupt(id: u64) -> i32 = "shk_net_interrupt";
+    fn net_calm(id: u64) = "shk_net_calm";
+    fn net_close(id: u64) = "shk_net_close";
+    fn datagram(host: [u8], port: i32, bytes: [u8], timeout_ms: i32, mut out: [u8]) -> i64 = "shk_datagram";
+    fn hostname(mut out: [u8]) -> i64 = "shk_hostname";
+    fn decode_page(page: i32, bytes: [u8], mut out: [u8]) -> i64 = "shk_decode_page";
+
+    fn digest(alg: i32, bytes: [u8], mut out: [u8]) -> i64 = "shk_digest";
+    fn hmac(alg: i32, key: [u8], bytes: [u8], mut out: [u8]) -> i64 = "shk_hmac";
+    fn pbkdf2(alg: i32, pass: [u8], salt: [u8], rounds: i32, mut out: [u8]) -> i32 = "shk_pbkdf2";
+    fn random(mut out: [u8]) -> i32 = "shk_random";
+    fn rsa_oaep(pem: [u8], bytes: [u8], mut out: [u8]) -> i64 = "shk_rsa_oaep";
+
+    // The Secret Service's encrypted session.
+    fn session_pair(mut secret: [u8], mut open: [u8]) -> i32 = "shk_session_pair";
+    fn session_key(secret: [u8], theirs: [u8], mut key: [u8]) -> i32 = "shk_session_key";
+    fn session_crypt(encrypt: i32, key: [u8], iv: [u8], bytes: [u8], mut out: [u8]) -> i64 = "shk_session_crypt";
+
+    // The Keychain and the Credential Manager. Linux has no such functions, and never calls them.
+    fn vault_get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "shk_vault_get";
+    fn vault_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "shk_vault_set";
+    fn vault_delete(service: [u8], account: [u8]) -> i32 = "shk_vault_delete";
+
+    fn sqlite_open(path: [u8], read_only: i32) -> u64 = "shk_sqlite_open";
+    fn sqlite_close(id: u64) = "shk_sqlite_close";
+    fn sqlite_interrupt(id: u64) -> i32 = "shk_sqlite_interrupt";
+    fn sqlite_exec(id: u64, sql: [u8]) -> i32 = "shk_sqlite_exec";
+    fn sqlite_prepare(id: u64, sql: [u8]) -> u64 = "shk_sqlite_prepare";
+    fn sqlite_bind(stmt: u64, at: i32, null: i32, text: [u8]) -> i32 = "shk_sqlite_bind";
+    fn sqlite_step(stmt: u64) -> i32 = "shk_sqlite_step";
+    fn sqlite_width(stmt: u64) -> i32 = "shk_sqlite_width";
+    fn sqlite_name(stmt: u64, col: i32, mut out: [u8]) -> i64 = "shk_sqlite_name";
+    fn sqlite_type(stmt: u64, col: i32) -> i32 = "shk_sqlite_type";
+    fn sqlite_real(stmt: u64, col: i32) -> f64 = "shk_sqlite_real";
+    fn sqlite_bytes(stmt: u64, col: i32) -> i64 = "shk_sqlite_bytes";
+    fn sqlite_text(stmt: u64, col: i32, mut out: [u8]) -> i64 = "shk_sqlite_text";
+    fn sqlite_changes(id: u64) -> i64 = "shk_sqlite_changes";
+    fn sqlite_finish(stmt: u64) = "shk_sqlite_finish";
+
+    fn term_width() -> i32 = "shk_term_width";
+    fn exit_now(status: i32) = "shk_exit_now";
+    fn stdout_write(bytes: [u8]) -> i32 = "shk_stdout_write";
+    fn file_create(path: [u8]) -> u64 = "shk_file_create";
+    fn file_write(id: u64, bytes: [u8]) -> i32 = "shk_file_write";
+    fn file_close(id: u64) -> i32 = "shk_file_close";
+
+    fn duck_open(path: [u8], read_only: i32) -> u64 = "shk_duck_open";
+    fn duck_close(id: u64) = "shk_duck_close";
+    fn duck_interrupt(id: u64) -> i32 = "shk_duck_interrupt";
+    fn duck_exec(id: u64, sql: [u8]) -> i32 = "shk_duck_exec";
+    fn duck_prepare(id: u64, sql: [u8]) -> u64 = "shk_duck_prepare";
+    fn duck_bind(query: u64, at: i32, null: i32, text: [u8]) -> i32 = "shk_duck_bind";
+    fn duck_run(query: u64, streaming: i32) -> i32 = "shk_duck_run";
+    fn duck_width(query: u64) -> i32 = "shk_duck_width";
+    fn duck_name(query: u64, col: i32, mut out: [u8]) -> i64 = "shk_duck_name";
+    fn duck_next(query: u64) -> i32 = "shk_duck_next";
+    fn duck_null(query: u64, col: i32) -> i32 = "shk_duck_null";
+    fn duck_text(query: u64, col: i32, mut out: [u8]) -> i64 = "shk_duck_text";
+    fn duck_changes(query: u64) -> i64 = "shk_duck_changes";
+    fn duck_finish(query: u64) = "shk_duck_finish";
+
+    fn fmt_short(v: f64, single: i32, mut out: [u8]) -> i64 = "shk_fmt_short";
+    fn flag_new() -> u64 = "shk_flag_new";
+    fn flag_set(id: u64, on: i32) -> i32 = "shk_flag_set";
+    fn flag_get(id: u64) -> i32 = "shk_flag_get";
+    fn flag_free(id: u64) = "shk_flag_free";
+    fn pid() -> i32 = "shk_pid";
+    /// Waits, blocking the thread.
+    fn nap(ms: i32) = "shk_nap";
+    /// Runs a program, its words separated by NULs. Waits for it and returns its exit status, with
+    /// its complaints in `error`, or returns 0 at once. -1 when it can't start.
+    fn run(args: [u8], wait: i32) -> i32 = "shk_run";
+    /// A descriptor that becomes readable when the files of a folder change, or -1.
+    fn watch(dir: [u8]) -> i32 = "shk_watch";
+    /// Takes what it has to say.
+    fn watched(fd: i32) = "shk_watched";
+    fn dns_srv(name: [u8], mut out: [u8]) -> i64 = "shk_dns_srv";
+    fn dns_txt(name: [u8], mut out: [u8]) -> i64 = "shk_dns_txt";
+}
+
+/// Text a C function writes: `f` fills the slice and returns the whole length, and is called
+/// again with room for all of it when the first try was short. Bytes that aren't UTF-8 are
+/// replaced.
+pub fn c_text(f: (mut [u8]) -> i64) -> str {
+    let small: Vec<u8> = Vec.zeroed_u8(512)
+    let n = f(mut small.slice_mut(0, 512)).to_u64()
+    if n <= 512 { return std.text.from_utf8_lossy(small.view_range(0, n)) }
+    let whole: Vec<u8> = Vec.zeroed_u8(n)
+    let got = f(mut whole.slice_mut(0, n)).to_u64()
+    std.text.from_utf8_lossy(whole.view_range(0, if got < n { got } else { n }))
+}
+
+/// Why the last call on this thread failed.
+pub fn c_error() -> str needs { C } { c_text { mut out => C.error(mut out) } }
+
+pub fn c_fault() -> Fault needs { C } { Fault { msg: c_error() } }
+
+/// A number as the shortest text that reads back the same.
+pub fn show_f64(v: f64) -> str needs { C } { c_text { mut out => C.fmt_f64(v, mut out) } }
+pub fn show_f32(v: f32) -> str needs { C } { c_text { mut out => C.fmt_f32(v, mut out) } }
+
+pub fn parse_f64(text: str) -> Option<f64> needs { C } {
+    let v: f64 = 0.0
+    if C.parse_f64(text, mut v) == 1 { .Some(v) } else { .None }
+}
+
+/// A number as JSON writes one: the shortest digits, always with a point or an exponent.
+pub fn show_short(v: f64) -> str needs { C } { c_text { mut out => C.fmt_short(v, 0, mut out) } }

@@ -1,0 +1,262 @@
+/// Help pages, usage lines and the messages about arguments that are wrong. Text is built with
+/// its colours, which are taken out again where they aren't wanted.
+namespace cmd
+
+const BOLD: str = "\u{1b}[1m"
+const RESET: str = "\u{1b}[0m"
+
+fn bold(s: str) -> str { "$BOLD$s$RESET" }
+fn heading(s: str) -> str { "$BOLD\u{1b}[4m$s$RESET" }
+fn good(s: str) -> str { "\u{1b}[32m$s$RESET" }
+fn bad(s: str) -> str { "\u{1b}[33m$s$RESET" }
+
+/// Text without its colours.
+fn plain(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 0x1b { i += 1; continue }
+        out.push(s[from..i])
+        while i < s.len() && s.byte(i) != 'm' { i += 1 }
+        i = if i < s.len() { i + 1 } else { i }
+        from = i
+    }
+    out.push(s[from..])
+    out
+}
+
+/// Whether a stream takes colours, by the conventions programs share.
+fn coloured(fd: i32) -> bool needs { base.C, std.sys.Host } {
+    if base.env("NO_COLOR") is .Some(_) { return false }
+    if base.env("CLICOLOR_FORCE") is .Some(_) { return true }
+    if std.sys.Env.var("CLICOLOR") is .Some(v) && v == "0" { return false }
+    if !std.sys.Stdio.is_tty(fd) { return false }
+    (std.sys.Env.var("TERM") ?? "dumb") != "dumb" || std.sys.Env.var("CLICOLOR") is .Some(_) || std.sys.Env.var("CI") is .Some(_)
+}
+
+// ---- Usage --------------------------------------------------------------------------------------
+
+/// An argument as messages name it: `--file <FILE>`, `[SQL]`, `<CONNECTIONS>...`.
+fn Arg.show(a: Arg, needed: bool, coloured: bool) -> str {
+    if a.is_option() {
+        let name = if coloured { bold("--${a.long}") } else { "--${a.long}" }
+        return if a.takes_value() { "$name <${a.value}>" } else { name }
+    }
+    let name = if needed { "<${a.value}>" } else { "[${a.value}]" }
+    if a.many { "$name..." } else { name }
+}
+
+fn Arg.name(a: Arg) -> str { a.show(a.required, false) }
+
+/// How a command is used. With `used`, only the options named there and everything required.
+/// `path` is the whole command: `shokai connection add`.
+fn usage_line(c: Cmd, path: str, used: Vec<str>) -> str {
+    let words: Vec<str> = [bold(path)]
+    let given = used.len() > 0
+    if !given && (c.args.any { a => a.is_option() && a.id != "help" && a.id != "version" }) { words.push("[OPTIONS]") }
+    let groups: Vec<str> = [u.clone() for u in used if base.after(u, "@") is .Some(_)]
+    for id in used {
+        let .Some(a) = c.arg(id) else { continue }
+        if a.is_option() && !groups.contains("@${a.group}") { words.push(a.show(true, true)) }
+    }
+    for group in groups {
+        let members: Vec<str> = [if a.is_option() { a.show(true, false) } else { a.value.clone() } for a in c.args if "@${a.group}" == group]
+        words.push("<${std.text.join(members, "|")}>")
+    }
+    for a in c.positionals() {
+        if !groups.contains("@${a.group}") { words.push(a.show(a.required || used.contains(a.id), false)) }
+    }
+    let line = "${heading("Usage:")} ${std.text.join(words, " ")}"
+    if c.subs.len() == 0 { return line }
+    // Only the program itself can go without a command.
+    if (c.args.any { a => a.id == "target" }) {
+        if given { line } else { "$line\n       ${bold(path)} <COMMAND>" }
+    } else { "$line <COMMAND>" }
+}
+
+// ---- Help pages ---------------------------------------------------------------------------------
+
+/// Breaks text into lines of at most `width` columns, between words.
+fn wrap(text: str, width: u64) -> str {
+    let out = ""
+    let first_line = true
+    for line in text.split("\n") {
+        if !first_line { out.push("\n") }
+        first_line = false
+        let used: u64 = 0
+        let gap = ""
+        let indent = ""
+        let started = false
+        for word in words(line) {
+            let bare = word.trim_end()
+            let w = std.text.str_width(plain(bare))
+            if w == 0 && !started { indent = word.clone(); out.push(word); used = word.len(); continue }
+            if started && used + w > width {
+                out.push("\n$indent")
+                used = indent.len()
+            } else {
+                out.push(gap)
+            }
+            started = true
+            out.push(bare)
+            gap = word[bare.len()..].clone()
+            used += w + gap.len()
+        }
+    }
+    out.trim_end()
+}
+
+/// A line's words, each with the spaces after it.
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 1..line.len() + 1 {
+        if i == line.len() || (line.byte(i) != ' ' && line.byte(i - 1) == ' ') {
+            out.push(line[start..i].clone())
+            start = i
+        }
+    }
+    out
+}
+
+fn spaces(n: u64) -> str { " ".repeat(n) }
+
+/// One entry of a list in a help page: a name, and what it is.
+struct Entry {
+    /// Without its colours, to measure.
+    name: str
+    shown: str
+    help: str
+    /// What goes in brackets after the help.
+    notes: Vec<str> = []
+    values: Vec<Choice> = []
+}
+
+fn entries(list: Vec<Entry>, width: u64, long: bool) -> str {
+    let widest: u64 = 2
+    for e in list { widest = std.num.max(widest, std.text.str_width(e.name)) }
+    let taken = widest + 4
+    let cramped = width >= taken && taken * 5 > width * 2
+    let below = long || list.any { e =>
+        cramped && std.text.str_width(e.help) + std.text.str_width(std.text.join(e.notes, " ")) > width - taken
+    }
+    let indent: u64 = if below { 10 } else { taken }
+    let room = if width > indent { width - indent } else { 0 }
+    let out = ""
+    for i in 0..list.len() {
+        let e = list[i].clone()
+        if i > 0 { out.push(if long { "\n\n" } else { "\n" }) }
+        out.push("  ${e.shown}")
+        out.push(if below { "\n${spaces(10)}" } else { spaces(widest + 2 - std.text.str_width(e.name)) })
+        let margin = "\n${spaces(indent)}"
+        if !long {
+            let parts: Vec<str> = if e.help == "" { [] } else { [e.help.clone()] }
+            for n in e.notes { parts.push(n.clone()) }
+            out.push(wrap(std.text.join(parts, " "), room).replace("\n", margin))
+            continue
+        }
+        out.push(wrap(e.help, room).replace("\n", margin))
+        if e.values.len() > 0 {
+            if e.help != "" { out.push("\n$margin") }
+            out.push("Possible values:")
+            let longest: u64 = 0
+            for v in e.values { longest = std.num.max(longest, v.name.len()) }
+            for v in e.values {
+                let line = bold(v.name)
+                if v.help != "" { line.push(": ${spaces(longest - v.name.len())}${v.help}") }
+                let left = indent + 2
+                out.push("$margin- ${wrap(line, if width > left { width - left } else { 18_446_744_073_709_551_615 }).replace("\n", "\n${spaces(left)}")}")
+            }
+        }
+        if e.notes.len() > 0 {
+            if e.help != "" || e.values.len() > 0 { out.push("$margin$margin") }
+            out.push(wrap(std.text.join(e.notes, "\n"), room).replace("\n", margin))
+        }
+    }
+    out
+}
+
+fn Arg.entry(a: Arg, long: bool) -> Entry {
+    let notes: Vec<str> = []
+    if a.default != "" { notes.push("[default: ${a.default}]") }
+    let values: Vec<Choice> = []
+    if a.takes is .Choice(list) {
+        if long && a.described() { values = list.clone() } else { notes.push("[possible values: ${std.text.join([c.name.clone() for c in list], ", ")}]") }
+    }
+    let lead = if !a.is_option() { "" } else if a.short == "" { "    " } else { "-${a.short}, " }
+    let shown_lead = if a.short == "" { lead } else { "${bold("-${a.short}")}, " }
+    let help = if long { a.help.replace("see more with '--help'", "see a summary with '-h'") } else { a.help }
+    Entry { name: "$lead${a.name()}", shown: "$shown_lead${a.show(a.required, true)}", help, notes, values }
+}
+
+/// A command's help page. `long` spreads it out, for commands whose values have descriptions.
+fn help_page(c: Cmd, path: str, long: bool, width: u64) -> str {
+    let long = long && c.args.any { a => a.described() }
+    let out = "${wrap(c.about, width)}\n\n${usage_line(c, path, [])}"
+    if c.subs.len() > 0 {
+        let list: Vec<Entry> = [Entry { name: s.name.clone(), shown: bold(s.name), help: s.about.clone(), notes: if s.alias == "" { [] } else { ["[alias: ${s.alias}]"] } } for s in c.subs]
+        out.push("\n\n${heading("Commands:")}\n${entries(list, width, false)}")
+    }
+    let positionals: Vec<Entry> = [a.entry(long) for a in c.args if !a.is_option()]
+    if positionals.len() > 0 { out.push("\n\n${heading("Arguments:")}\n${entries(positionals, width, long)}") }
+    let options: Vec<Entry> = [a.entry(long) for a in c.args if a.is_option()]
+    if options.len() > 0 { out.push("\n\n${heading("Options:")}\n${entries(options, width, long)}") }
+    out.push("\n")
+    if c.after != "" { out.push("\n${wrap(c.after, width)}\n") }
+    out
+}
+
+/// The width help is laid out for.
+fn help_width() -> u64 needs { base.C, std.sys.Host } {
+    let columns = base.C.term_width()
+    if columns > 0 { columns.to_u64() } else { base.parse_u64(base.env("COLUMNS") ?? "") ?? 100 }
+}
+
+// ---- Similar names ------------------------------------------------------------------------------
+
+/// How alike two words are, from 0 to 1, by Jaro's measure: letters that match within a window,
+/// less for those out of order.
+fn likeness(a: str, b: str) -> f64 {
+    let a = [c for c in a.chars()]
+    let b = [c for c in b.chars()]
+    if a.len() == 0 && b.len() == 0 { return 1.0 }
+    if a.len() == 0 || b.len() == 0 { return 0.0 }
+    let longest = std.num.max(a.len(), b.len()) / 2
+    let window = if longest > 0 { longest - 1 } else { 0 }
+    let a_hit = [false for _ in a]
+    let b_hit = [false for _ in b]
+    let hits: u64 = 0
+    for i in 0..a.len() {
+        let j = if i > window { i - window } else { 0 }
+        while j < b.len() && j <= i + window {
+            if !b_hit[j] && a[i] == b[j] { a_hit[i] = true; b_hit[j] = true; hits += 1; break }
+            j += 1
+        }
+    }
+    if hits == 0 { return 0.0 }
+    let swaps: u64 = 0
+    let j: u64 = 0
+    for i in 0..a.len() {
+        if !a_hit[i] { continue }
+        while !b_hit[j] { j += 1 }
+        if a[i] != b[j] { swaps += 1 }
+        j += 1
+    }
+    let m = hits.to_f64()
+    (m / a.len().to_f64() + m / b.len().to_f64() + (m - (swaps / 2).to_f64()) / m) / 3.0
+}
+
+/// The names much like `word`, the most alike last.
+fn similar(word: str, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let scores: Vec<f64> = []
+    for name in names {
+        let score = likeness(word, name)
+        if score <= 0.7 { continue }
+        let at = scores.find_index { s => s > score } ?? scores.len()
+        scores.insert(at, score) ?? {}
+        out.insert(at, name.clone()) ?? {}
+    }
+    out
+}

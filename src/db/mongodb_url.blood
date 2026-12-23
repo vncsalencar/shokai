@@ -1,0 +1,503 @@
+/// `mongodb://` and `mongodb+srv://` connection strings: reading them into the form's fields, and
+/// what their options ask of the driver.
+namespace db
+
+/// Options the app reads itself.
+priv const OWN_OPTIONS: [str; 3] = ["connect_timeout", "init", "srv"]
+
+/// TLS settings fill the form's fields; other options are kept as options.
+pub fn parse_mongodb(text: str) -> Option<ConnectParams> needs { base.C, base.Sys } fails { base.Fault } {
+    if base.after(text, "mongodb+srv://") is .Some(rest) { return .Some(parse_mongodb_uri(rest, true)?) }
+    if base.after(text, "mongodb://") is .Some(rest) { return .Some(parse_mongodb_uri(rest, false)?) }
+    .None
+}
+
+priv fn parse_mongodb_uri(rest: str, srv: bool) -> ConnectParams fails { base.Fault } {
+    let parts = split_url(rest)?
+    let p = ConnectParams.new(.Mongodb)
+    parts.apply(mut p)
+    // A socket is written as its percent-encoded path in place of a host.
+    if p.host.ends_with(".sock") {
+        p.socket = p.host.clone()
+        p.host = "localhost"
+        p.port = .None
+    }
+    if srv {
+        // SRV records name the hosts and ports, and imply TLS.
+        p.port = .None
+        p.ssl = .VerifyFull
+        p.set_option("srv", "true")
+    }
+    // Whether to use TLS comes first, so the options that loosen its checks apply wherever they
+    // are written.
+    if parts.param(["tls", "ssl"]) is .Some(tls) { p.ssl = if base.same_ignoring_case(tls, "true") { .VerifyFull } else { .Disable } }
+    for q in parts.query {
+        let on = base.same_ignoring_case(q.value, "true")
+        match std.text.ascii_lower_str(q.key) {
+            "tls" | "ssl" | "connect_timeout" | "connecttimeout" | "timeout" => {}
+            "tlsinsecure" | "tlsallowinvalidcertificates" => if on { p.ssl = .Require }
+            "tlsallowinvalidhostnames" => if on && p.ssl is .VerifyFull { p.ssl = .VerifyCa }
+            "tlscafile" => p.tls.ca = q.value.clone()
+            // MongoDB reads the certificate and its key from one file.
+            "tlscertificatekeyfile" => {
+                p.tls.cert = q.value.clone()
+                p.tls.key = q.value.clone()
+            }
+            "connecttimeoutms" => if count_of(q.value.trim()) is .Some(ms) {
+                let seconds = ms / 1000 + (if ms % 1000 > 0 { 1 } else { 0 })
+                p.set_option("connect_timeout", "${if seconds == 0 { 1 } else { seconds }}")
+            }
+            _ => p.set_option(q.key, q.value)
+        }
+    }
+    // Certificate files given to a plain URL mean TLS.
+    if p.ssl is .Disable && !p.tls.is_empty() { p.ssl = .VerifyFull }
+    p
+}
+
+/// A whole number, which may have a plus in front.
+priv fn count_of(text: str) -> Option<u64> { base.parse_u64(base.after(text, "+") ?? text.clone()) }
+
+/// A server's address: a host in lower case with its port, or a socket's path.
+@derive(Eq)
+pub struct MongoHost { pub name: str, pub port: u16 = 27017, pub path: str = "" }
+
+pub fn MongoHost.show(h: MongoHost) -> str {
+    if h.path != "" { h.path.clone() } else { "${h.name}:${h.port}" }
+}
+
+/// An address as a replica set or an SRV record gives it.
+pub fn MongoHost.read(text: str) -> MongoHost fails { base.Fault } {
+    if text.ends_with(".sock") { return MongoHost { name: "", path: percent_decode(text) } }
+    let (name, port) = split_host_port(text)?
+    if name == "" { fail base.Fault { msg: "invalid server address $text: the hostname cannot be empty" } }
+    if port is .Some(0) { fail base.Fault { msg: "invalid server address $text: the port must be an integer between 1 and 65535, got 0" } }
+    MongoHost { name: std.text.lower(name), port: port ?? 27017 }
+}
+
+@derive(Copy, Eq)
+pub enum ReadMode { Primary, PrimaryPreferred, Secondary, SecondaryPreferred, Nearest }
+
+/// As commands name it.
+pub fn ReadMode.id(m: ReadMode) -> str {
+    match m {
+        .Primary => "primary"
+        .PrimaryPreferred => "primaryPreferred"
+        .Secondary => "secondary"
+        .SecondaryPreferred => "secondaryPreferred"
+        .Nearest => "nearest"
+    }
+}
+
+/// Which servers of a set may answer reads.
+pub struct ReadPreference {
+    pub mode: ReadMode = .Primary
+    /// Sets of tags; the first that some server has all of decides. Empty when any server will do.
+    pub tags: Vec<BsonDoc> = []
+    /// How many seconds a secondary may be behind, or 0 for any.
+    pub staleness: u64 = 0
+}
+
+pub fn ReadPreference.document(r: ReadPreference) -> BsonDoc {
+    let d = bson1("mode", .Str(r.mode.id()))
+    if r.tags.len() > 0 { d.set("tags", .Array([.Doc(t.clone()) for t in r.tags])) }
+    if r.staleness > 0 { d.set("maxStalenessSeconds", .Int64(r.staleness.to_i64())) }
+    d
+}
+
+/// What a connection string asks for.
+pub struct MongoOptions {
+    /// Where to start looking for servers; for `srv`, the name to look up.
+    pub hosts: Vec<MongoHost> = []
+    pub srv: bool = false
+    pub srv_service: str = "mongodb"
+    pub srv_max: u64 = 0
+    pub user: str = ""
+    pub password: str = ""
+    /// The database that knows the user; empty until chosen.
+    pub source: str = ""
+    pub mechanism: str = ""
+    pub database: str = ""
+    pub app: str = "shokai"
+    pub set_name: str = ""
+    pub direct: bool = false
+    pub balanced: Option<bool> = .None
+    pub read: ReadPreference = ReadPreference {}
+    pub read_concern: str = ""
+    /// The `writeConcern` of writes, empty for the server's own.
+    pub write_concern: BsonDoc = BsonDoc {}
+    pub retry_writes: bool = true
+    pub retry_reads: bool = true
+    /// How much slower than the nearest a server may be, in milliseconds.
+    pub threshold: u64 = 15
+    pub heartbeat: u64 = 10_000
+}
+
+priv fn option_fault(msg: str) -> base.Fault { base.Fault { msg: msg.clone() } }
+priv fn flag_option(key: str, value: str) -> bool fails { base.Fault } {
+    if value != "true" && value != "false" { fail option_fault("connection string `$key` option must be a boolean") }
+    value == "true"
+}
+priv fn count_option(key: str, value: str) -> u64 fails { base.Fault } {
+    match count_of(value) { .Some(n) => n, .None => fail option_fault("connection string `$key` option must be a non-negative integer") }
+}
+priv fn small_option(key: str, value: str) -> u64 fails { base.Fault } {
+    if count_of(value) is .Some(n) && n <= 0xffff_ffff { return n }
+    fail option_fault("connection string `$key` argument must be a positive integer")
+}
+
+/// Reads and checks the options, as the connection string they came from would be.
+pub fn mongo_options(p: ConnectParams) -> MongoOptions fails { base.Fault } {
+    let o = MongoOptions { srv: p.option("srv") == .Some("true"), user: p.user.clone(), password: p.password.clone(), database: p.database.clone() }
+    let tunneled = p.tls_host != ""
+    if o.srv && tunneled {
+        fail option_fault("an SSH tunnel can't follow mongodb+srv:// lookups; connect to one of the hosts it names instead")
+    }
+    if p.socket != "" {
+        if o.srv { fail option_fault("unix sockets cannot be used with 'mongodb+srv'") }
+        o.hosts.push(MongoHost { name: "", path: p.socket.clone() })
+    } else {
+        for h in p.host.split(",") {
+            if h.trim() == "" { continue }
+            let one = MongoHost.read(h.trim())?
+            if one.path == "" && split_host_port(h.trim())?.1 is .None { one.port = p.port ?? 27017 }
+            if one.port == 0 { fail option_fault("invalid server address ${one.show()}: the port must be an integer between 1 and 65535, got 0") }
+            o.hosts.push(one)
+        }
+        if o.hosts.len() == 0 { o.hosts.push(MongoHost { name: "localhost" }) }
+        if o.srv && o.hosts.len() > 1 { fail option_fault("exactly one host must be specified with 'mongodb+srv'") }
+    }
+    for i in 0..o.database.len() {
+        let c = o.database.byte(i)
+        if c == '/' || c == '\\' || c == ' ' || c == '"' || c == '$' { fail option_fault("illegal character in database name: ${std.text.from_scalar(c.to_u32())}") }
+    }
+    o.read_options(p, tunneled)?
+    if o.balanced == .Some(true) { o.check_balanced()? }
+    o
+}
+
+priv fn MongoOptions.check_balanced(o: MongoOptions) fails { base.Fault } {
+    if o.hosts.len() > 1 { fail option_fault("cannot specify multiple seeds with loadBalanced=true") }
+    if o.set_name != "" { fail option_fault("cannot specify replicaSet with loadBalanced=true") }
+    if o.direct { fail option_fault("cannot specify directConnection=true with loadBalanced=true") }
+}
+
+priv fn MongoOptions.read_options(mut o: MongoOptions, p: ConnectParams, tunneled: bool) fails { base.Fault } {
+    let seen: Vec<str> = []
+    let source: Option<str> = .None
+    let mode: Option<ReadMode> = .None
+    let service = false
+    let max_hosts: Option<u64> = .None
+    let staleness: Option<u64> = .None
+    let tls: Option<bool> = .None
+    let socket_timeout = false
+    let zlib = false
+    let properties: Vec<str> = []
+    for s in p.options {
+        if base.among(s.key, OWN_OPTIONS) { continue }
+        // A tunnel reaches one server; replica set members would be looked for by names the
+        // tunnel doesn't serve.
+        if tunneled && base.same_ignoring_case(s.key, "directConnection") { continue }
+        let key = std.text.lower(s.key)
+        let value = s.value
+        if seen.contains(key) && key != "readpreferencetags" { fail option_fault("repeated options are not allowed in the connection string") }
+        seen.push(key.clone())
+        match key {
+            "appname" => o.app = value.clone()
+            "authmechanism" => o.mechanism = mongo_mechanism(value)?
+            "authsource" => source = .Some(value.clone())
+            "authmechanismproperties" => for one in value.split(",") {
+                let .Some((name, _)) = base.cut(one, ":") else {
+                    fail option_fault("each entry in authMechanismProperties must be a colon-separated key-value pair, got $one")
+                }
+                if base.among(name, ["ALLOWED_HOSTS", "OIDC_CALLBACK", "OIDC_HUMAN_CALLBACK"]) { fail option_fault("$name must only be specified through client options") }
+                properties.push(name.clone())
+            }
+            "directconnection" => o.direct = flag_option(key, value)?
+            "loadbalanced" => o.balanced = .Some(flag_option(key, value)?)
+            "heartbeatfrequencyms" => o.heartbeat = count_option(key, value)?
+            "localthresholdms" => o.threshold = count_option(key, value)?
+            "maxidletimems" | "serverselectiontimeoutms" | "waitqueuetimeoutms" | "connecttimeoutms" => { count_option(key, value)?; {} }
+            "sockettimeoutms" => { count_option(key, value)?; socket_timeout = true }
+            "maxstalenessseconds" => {
+                let .Some(n) = base.parse_i64(base.after(value, "+") ?? value.clone()) else {
+                    fail option_fault("invalid maxStalenessSeconds value: ${if value == "" { "cannot parse integer from empty string" } else { "invalid digit found in string" }}")
+                }
+                if n < -1 { fail option_fault("maxStalenessSeconds must be -1 or positive, instead got $n") }
+                if n >= 0 { staleness = .Some(n.to_u64()) }
+            }
+            "maxpoolsize" | "maxconnecting" => if small_option(key, value)? == 0 {
+                fail option_fault("cannot specify ${if key == "maxpoolsize" { "maxPoolSize" } else { "maxConnecting" }}=0")
+            }
+            "minpoolsize" | "maxadaptiveretries" => { small_option(key, value)?; {} }
+            "enableoverloadretargeting" => { flag_option(key, value)?; {} }
+            "srvmaxhosts" => max_hosts = .Some(small_option(key, value)?)
+            "srvservicename" => { service = true; o.srv_service = value.clone() }
+            "readconcernlevel" => o.read_concern = value.clone()
+            "readpreference" => mode = .Some(match std.text.lower(value) {
+                "primary" => ReadMode.Primary
+                "primarypreferred" => .PrimaryPreferred
+                "secondary" => .Secondary
+                "secondarypreferred" => .SecondaryPreferred
+                "nearest" => .Nearest
+                other => fail option_fault("'$other' is not a valid read preference")
+            })
+            "readpreferencetags" => {
+                let tags = BsonDoc {}
+                if value != "" {
+                    for tag in value.split(",") {
+                        let .Some((name, rest)) = base.cut(tag, ":") else {
+                            fail option_fault("'$value' is not a valid read preference tag (which must be of the form 'key:value'")
+                        }
+                        tags.set(name, .Str((base.cut(rest, ":") ?? (rest.clone(), "")).0))
+                    }
+                }
+                o.read.tags.push(tags)
+            }
+            "replicaset" => o.set_name = value.clone()
+            "retrywrites" => o.retry_writes = flag_option(key, value)?
+            "retryreads" => o.retry_reads = flag_option(key, value)?
+            "servermonitoringmode" => {
+                let how = std.text.lower(value)
+                if !base.among(how, ["stream", "poll", "auto"]) { fail option_fault("${json_text(how)} is not a valid server monitoring mode") }
+            }
+            "tls" | "ssl" => {
+                let on = flag_option(key, value)?
+                if tls == .Some(true) && !on { fail option_fault("cannot set {key}={tls} if other TLS options are set") }
+                if tls == .Some(false) && on { fail option_fault("cannot set {key}={tls} if TLS is disabled") }
+                tls = .Some(on)
+            }
+            "tlsinsecure" | "tlsallowinvalidcertificates" => {
+                flag_option(key, value)?
+                if tls == .Some(false) { fail option_fault("cannot set $key when TLS is disabled") }
+                tls = .Some(true)
+            }
+            "tlscafile" | "tlscertificatekeyfile" => {
+                if tls == .Some(false) { fail option_fault("'${if key == "tlscafile" { "tlsCAFile" } else { "tlsCertificateKeyFile" }}' can't be set if tls=false") }
+                tls = .Some(true)
+            }
+            "tlscertificatekeyfilepassword" => fail option_fault("the cert-key-password feature must be enabled to specify tlsCertificateKeyFilePassword in the URI")
+            "uuidrepresentation" => if !base.among(std.text.lower(value), ["csharplegacy", "javalegacy", "pythonlegacy"]) {
+                fail option_fault("connection string `uuidRepresentation` option can be one of `csharpLegacy`, `javaLegacy`, or `pythonLegacy`. Received invalid `$value`")
+            }
+            "w" => o.write_concern.set("w", match base.parse_i64(base.after(value, "+") ?? value.clone()) {
+                .Some(n) => {
+                    if n < 0 && n >= -2_147_483_648 { fail option_fault("connection string `w` option cannot be a negative integer") }
+                    if n < 0 || n > 2_147_483_647 { Bson.Str(value.clone()) } else { .Int32(n.to_i32()) }
+                }
+                .None => .Str(value.clone())
+            })
+            "journal" => o.write_concern.set("j", .Bool(flag_option(key, value)?))
+            "wtimeoutms" => o.write_concern.set("wtimeout", .Int64(count_option(key, value)?.to_i64()))
+            "zlibcompressionlevel" => {
+                let .Some(n) = base.parse_i64(base.after(value, "+") ?? value.clone()) else { fail option_fault("connection string `$key` argument must be an integer") }
+                if n < -1 { fail option_fault("'zlibCompressionLevel' cannot be less than -1") }
+                if n > 9 { fail option_fault("'zlibCompressionLevel' cannot be greater than 9") }
+                zlib = true
+            }
+            "proxyhost" | "proxyport" | "proxyusername" | "proxypassword" => fail option_fault("cannot specify $key if socks5-proxy feature is not enabled")
+            _ => fail unknown_option(key)
+        }
+    }
+    if seen.contains("tlsinsecure") && seen.contains("tlsallowinvalidcertificates") {
+        fail option_fault("cannot set both tlsinsecure and tlsallowinvalidcertificates in the connection string")
+    }
+    if tunneled { o.direct = true }
+    o.read.mode = mode ?? .Primary
+    for (given, what, short) in [
+        (o.read.tags.len() > 0, "read preference tags", "read preference tags"),
+        (staleness is .Some(_), "max staleness", "max staleness"),
+    ] {
+        if !given { continue }
+        if mode is .None { fail option_fault("cannot set $short without also setting read preference mode") }
+        if o.read.mode is .Primary { fail option_fault("$what can only be specified when a non-primary mode is specified") }
+    }
+    if o.direct && o.srv { fail option_fault("cannot use SRV-style URI with directConnection=true") }
+    if zlib { fail option_fault("zlibCompressionLevel may not be specified without the zlib-compression feature flag enabled") }
+    if !o.srv {
+        if service { fail option_fault("srvServiceName cannot be specified with a non-SRV URI") }
+        if max_hosts is .Some(_) { fail option_fault("srvMaxHosts cannot be specified with a non-SRV URI") }
+    }
+    o.srv_max = max_hosts ?? 0
+    o.check_srv_max()?
+    if source == .Some("") { fail option_fault("empty authSource provided") }
+    o.choose_source(source, properties)?
+    if socket_timeout { fail option_fault("socketTimeoutMS is not supported") }
+    if o.direct && o.hosts.len() > 1 { fail option_fault("cannot specify multiple seeds with directConnection=true") }
+    if o.write_concern.get("w") is .Some(.Int32(0)) && o.write_concern.get("j") is .Some(.Bool(true)) { fail option_fault("write concern cannot have w=0 and j=true") }
+    if staleness is .Some(n) {
+        let least = if o.heartbeat / 1000 + 10 > 90 { o.heartbeat / 1000 + 10 } else { 90 }
+        if n < least { fail option_fault("invalid max_staleness value: must be at least $least seconds") }
+        o.read.staleness = n
+    }
+    if o.heartbeat < 500 { fail option_fault("'heartbeat_freq' must be at least 500ms, but ${o.heartbeat}ms was given") }
+}
+
+priv fn MongoOptions.check_srv_max(o: MongoOptions) fails { base.Fault } {
+    if o.srv_max == 0 { return }
+    if o.set_name != "" { fail option_fault("srvMaxHosts and replicaSet cannot both be present") }
+    if o.balanced == .Some(true) { fail option_fault("srvMaxHosts and loadBalanced=true cannot both be present") }
+}
+
+priv fn mongo_mechanism(name: str) -> str fails { base.Fault } {
+    match name {
+        "SCRAM-SHA-1" | "SCRAM-SHA-256" | "MONGODB-CR" | "MONGODB-X509" | "PLAIN" | "MONGODB-OIDC" => name.clone()
+        "GSSAPI" => fail option_fault("GSSAPI auth is only supported with the gssapi-auth feature flag")
+        "MONGODB-AWS" => fail option_fault("MONGODB-AWS auth is only supported with the aws-auth feature flag and the tokio runtime")
+        _ => fail option_fault("invalid mechanism string: $name")
+    }
+}
+
+/// Checks the login's parts against its mechanism, and settles which database knows the user.
+priv fn MongoOptions.choose_source(mut o: MongoOptions, source: Option<str>, properties: Vec<str>) fails { base.Fault } {
+    // The default is left to `default_source`, which a TXT record comes before.
+    if source is .Some(name) { o.source = name.clone() }
+    match o.mechanism {
+        "SCRAM-SHA-1" | "SCRAM-SHA-256" => if o.user == "" { fail option_fault("No username provided for SCRAM authentication") }
+        "MONGODB-X509" => {
+            if o.password != "" { fail option_fault("A password cannot be specified with MONGODB-X509") }
+            if o.source != "" && o.source != "$$external" { fail option_fault("only $$external may be specified as an auth source for MONGODB-X509") }
+        }
+        "PLAIN" => {
+            if o.user == "" { fail option_fault("No username provided for PLAIN authentication") }
+            if o.password == "" { fail option_fault("No password provided for PLAIN authentication") }
+        }
+        "MONGODB-OIDC" => for name in properties {
+            if !base.among(name, ["ENVIRONMENT", "TOKEN_RESOURCE"]) { fail option_fault("'$name' is not a valid property for MONGODB-OIDC authentication") }
+        }
+        _ => {}
+    }
+}
+
+/// The database that knows the user, when neither the options nor a TXT record name one.
+pub fn MongoOptions.default_source(o: MongoOptions) -> str {
+    if base.among(o.mechanism, ["MONGODB-X509", "MONGODB-OIDC"]) { return "$$external" }
+    if o.database != "" { return o.database.clone() }
+    if o.mechanism == "PLAIN" { "$$external" } else { "admin" }
+}
+
+/// Options a mistyped one may be meant as.
+priv const KNOWN_OPTIONS: [str; 42] = [
+    "appname", "authmechanism", "authsource", "authmechanismproperties", "compressors", "connecttimeoutms",
+    "directconnection", "heartbeatfrequencyms", "journal", "localthresholdms", "maxidletimems",
+    "maxstalenessseconds", "maxpoolsize", "minpoolsize", "maxconnecting", "proxyhost", "proxyport",
+    "proxyusername", "proxypassword", "readconcernlevel", "readpreference", "readpreferencetags", "replicaset",
+    "retrywrites", "retryreads", "servermonitoringmode", "serverselectiontimeoutms", "sockettimeoutms", "tls",
+    "ssl", "tlsinsecure", "tlsallowinvalidcertificates", "tlscafile", "tlscertificatekeyfile",
+    "uuidRepresentation", "w", "waitqueuetimeoutms", "wtimeoutms", "zlibcompressionlevel", "srvservicename",
+    "adaptiveretries", "maxadaptiveretries",
+]
+
+priv fn unknown_option(key: str) -> base.Fault {
+    let best = 0.0f64
+    let name = ""
+    for k in KNOWN_OPTIONS {
+        let near = likeness(k, key)
+        if near > best { best = near; name = k.clone() }
+    }
+    option_fault(if best >= 0.84 { "$key is an invalid option. An option with a similar name exists: $name" } else { "$key is an invalid option" })
+}
+
+/// The Jaro-Winkler similarity of two names, from 0 to 1.
+priv fn likeness(a: str, b: str) -> f64 {
+    let x: Vec<u8> = []
+    x.push_str(a)
+    let y: Vec<u8> = []
+    y.push_str(b)
+    if x.len() == 0 || y.len() == 0 { return if x.len() == y.len() { 1.0 } else { 0.0 } }
+    let longest = if x.len() > y.len() { x.len() } else { y.len() }
+    let reach: u64 = if longest / 2 > 1 { longest / 2 - 1 } else { 0 }
+    let taken: Vec<bool> = [false for _ in 0..y.len()]
+    let matched: Vec<u8> = []
+    for i in 0..x.len() {
+        let from = if i > reach { i - reach } else { 0 }
+        for j in from..y.len() {
+            if j > i + reach { break }
+            if taken[j] || x[i] != y[j] { continue }
+            taken[j] = true
+            matched.push(x[i])
+            break
+        }
+    }
+    if matched.len() == 0 { return 0.0 }
+    let moved: u64 = 0
+    let at: u64 = 0
+    for j in 0..y.len() {
+        if !taken[j] { continue }
+        if y[j] != matched[at] { moved += 1 }
+        at += 1
+    }
+    let m = matched.len().to_f64()
+    let jaro = (m / x.len().to_f64() + m / y.len().to_f64() + (m - (moved / 2).to_f64()) / m) / 3.0
+    if jaro <= 0.7 { return jaro }
+    let same: u64 = 0
+    while same < 4 && same < x.len() && same < y.len() && x[same] == y[same] { same += 1 }
+    jaro + 0.1 * same.to_f64() * (1.0 - jaro)
+}
+
+/// Fills in the hosts a `mongodb+srv` name stands for, and what its TXT record says. `srv` and
+/// `txt` are the answers, as the native layer writes them: lines of `target`, a tab and the port,
+/// and a line for each TXT record.
+pub fn MongoOptions.apply_srv(mut o: MongoOptions, srv: str, txt: str) fails { base.Fault } {
+    let asked = o.hosts[0].name.clone()
+    let labels = asked.split(".")
+    let domain = if labels.len() >= 3 { base.tail(asked, labels[0].len() + 1) } else { asked.clone() }
+    let hosts: Vec<MongoHost> = []
+    for line in srv.split("\n") {
+        let .Some((target, port)) = base.cut(line, "\t") else { continue }
+        let host = std.text.ascii_lower_str(if target.ends_with(".") { base.part(target, 0, target.len() - 1) } else { target.clone() })
+        let (_, parent) = base.cut(host, ".") ?? (host.clone(), "")
+        if parent != domain && !parent.ends_with(".$domain") {
+            fail base.Fault { msg: "SRV lookup for $asked returned result $host, which does not match domain name $domain" }
+        }
+        hosts.push(MongoHost { name: host, port: (base.parse_u64(port) ?? 27017).to_u16() })
+    }
+    if hosts.len() == 0 { fail base.Fault { msg: "SRV lookup for $asked returned no records" } }
+    let records: Vec<str> = [r.clone() for r in txt.split("\n")]
+    // Each record's line ends in a line break.
+    if records.len() > 0 && records[records.len() - 1] == "" { records.truncate(records.len() - 1) }
+    if records.len() > 1 { fail base.Fault { msg: "TXT lookup for $asked returned more than one record, but more than one are not allowed with 'mongodb+srv'" } }
+    for record in records {
+        for pair in record.split("&") {
+            let sides = pair.split("=")
+            if sides.len() != 2 { fail base.Fault { msg: "TXT record string '$pair' is not a value `key=value` option pair" } }
+            let value = sides[1].clone()
+            match std.text.lower(sides[0]) {
+                "authsource" => if o.source == "" { o.source = value }
+                "replicaset" => if o.set_name == "" { o.set_name = value }
+                "loadbalanced" => {
+                    if value != "true" && value != "false" {
+                        fail base.Fault { msg: "TXT record option 'loadbalanced=$value' was returned, only 'true' and 'false' are allowed values." }
+                    }
+                    if o.balanced is .None { o.balanced = .Some(value == "true") }
+                }
+                other => fail base.Fault { msg: "TXT record option '$other' was returned, but only 'authSource', 'replicaSet', and 'loadBalanced' are allowed" }
+            }
+        }
+    }
+    o.check_srv_max()?
+    o.hosts = hosts
+    if o.balanced == .Some(true) { o.check_balanced()? }
+}
+
+priv fn looked_up(answer: str, name: str) -> str fails { base.Fault } {
+    if base.after(answer, "\u{1}") is .Some(why) { fail base.Fault { msg: "couldn't look up $name: $why" } }
+    answer.clone()
+}
+
+/// Looks the hosts of a `mongodb+srv` name up.
+pub fn MongoOptions.look_up(mut o: MongoOptions) needs { base.C } fails { base.Fault } {
+    let host = o.hosts[0].name.clone()
+    let name = "_${o.srv_service}._tcp.$host"
+    let srv = looked_up(base.c_text { mut out => base.C.dns_srv(name, mut out) }, name)?
+    let txt = looked_up(base.c_text { mut out => base.C.dns_txt(host, mut out) }, host)?
+    o.apply_srv(srv, txt)?
+    // `srvMaxHosts` picks that many at random.
+    while o.srv_max > 0 && o.hosts.len() > o.srv_max {
+        let pick = base.random(4)?
+        let at = (pick[0].to_u64() | pick[1].to_u64() << 8 | pick[2].to_u64() << 16) % o.hosts.len()
+        let kept: Vec<MongoHost> = []
+        for i in 0..o.hosts.len() { if i != at { kept.push(o.hosts[i].clone()) } }
+        o.hosts = kept
+    }
+}

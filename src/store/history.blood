@@ -1,0 +1,74 @@
+/// Every query run, per connection, so yesterday's query is a search away. Kept as JSON Lines
+/// under the config folder: appending is one write, and a file cut short by a crash loses one
+/// line at most.
+namespace store
+
+/// Entries kept per connection; older ones go when a file grows past it.
+priv const KEEP: u64 = 2000
+
+@derive(Eq, std.Json)
+pub struct Entry {
+    pub sql: str
+    /// Seconds since the Unix epoch.
+    pub at: u64
+    pub elapsed_ms: u64 = 0
+    @std.Json(omit_empty: true) pub rows: Option<u64> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// The first line, shortened, for a list.
+pub fn Entry.summary(e: Entry) -> str {
+    let (line, whole) = headline(e.sql, 100)
+    if whole { line } else { "$line…" }
+}
+
+priv fn history_path(source: str) -> Option<str> needs { base.C, base.Sys } {
+    let safe = ""
+    for c in source.chars() { if base.is_word(c) || c == '-' { safe.push_char(c) } else { safe.push("_") } }
+    let dir = base.config_dir()?
+    .Some("$dir/history/$safe.jsonl")
+}
+
+/// Adds a run. Blocks on the disk; call it off the UI thread.
+pub fn remember(source: str, e: Entry) needs { base.C, base.Sys } {
+    let .Some(path) = history_path(source) else { return }
+    if (try add_line(source, path, e)) is .Err(why) { base.log(.Warn, "couldn't record the query in the history: ${why.msg}") }
+}
+
+priv fn add_line(source: str, path: str, e: Entry) needs { base.C, base.Sys } fails { base.Fault } {
+    base.make_dir(base.parent(path))?
+    if base.C.append(path, "${std.json.encode(e)}\n") == 0 { fail base.c_fault() }
+    // Trim now and then, not on every run: a file well past the size kept is cut back to it.
+    let size = match (try std.sys.Fs.stat(path)) { .Ok(st) => st.len, .Err(_) => 0 }
+    if size <= KEEP * 400 { return }
+    let all = history(source)
+    if all.len() <= KEEP { return }
+    let text = ""
+    for i in all.len() - KEEP..all.len() { text.push("${std.json.encode(all[i])}\n") }
+    base.write_file(path, text)?
+}
+
+/// A connection's runs, oldest first. Lines that don't read are skipped.
+pub fn history(source: str) -> Vec<Entry> needs { base.C, base.Sys } {
+    let out: Vec<Entry> = []
+    let .Some(path) = history_path(source) else { return out }
+    let .Some(text) = base.read_text(path) else { return out }
+    for line in text.lines() { if (try std.json.decode<Entry>(line)) is .Ok(e) { out.push(e.clone()) } }
+    out
+}
+
+/// Newest first, each query once: running the same query again moves it up rather than listing it
+/// twice.
+pub fn recent(source: str, limit: u64) -> Vec<Entry> needs { base.C, base.Sys } {
+    let all = history(source)
+    let seen: std.Map<str, bool> = std.Map.new()
+    let out: Vec<Entry> = []
+    let i = all.len()
+    while i > 0 && out.len() < limit {
+        i -= 1
+        if seen.contains_str(all[i].sql) { continue }
+        seen.insert(all[i].sql.clone(), true)
+        out.push(all[i].clone())
+    }
+    out
+}

@@ -1,0 +1,448 @@
+/// Saved connections and projects, kept as JSON in the config directory. Passwords are never
+/// written here; see `secrets.blood`.
+namespace store
+
+/// A colour label, so a production server never looks like a local one.
+@derive(Copy, Eq)
+pub enum Tag { None, Local, Development, Staging, Production }
+
+pub const TAGS: [Tag; 5] = [Tag.None, Tag.Local, Tag.Development, Tag.Staging, Tag.Production]
+
+pub fn Tag.label(t: Tag) -> str {
+    match t {
+        .None => "None"
+        .Local => "Local"
+        .Development => "Development"
+        .Staging => "Staging"
+        .Production => "Production"
+    }
+}
+
+/// The name it is saved under.
+pub fn Tag.id(t: Tag) -> str { std.text.ascii_lower_str(t.label()) }
+
+pub fn Tag.from_id(id: str) -> Option<Tag> {
+    for t in TAGS { if t.id() == std.text.ascii_lower_str(id) { return .Some(t) } }
+    .None
+}
+
+/// How carefully a connection is treated: nothing asked, writes confirmed, or writes refused.
+@derive(Copy, Eq)
+pub enum Safety {
+    /// Confirm writes on a connection tagged Production; nothing otherwise.
+    ByTag
+    Off
+    /// Ask before running statements that write, and before committing edits.
+    Confirm
+    /// Refuse writes: the server is asked to, and the grid can't be edited.
+    ReadOnly
+}
+
+pub const SAFETIES: [Safety; 4] = [Safety.ByTag, Safety.Off, Safety.Confirm, Safety.ReadOnly]
+
+pub fn Safety.label(s: Safety) -> str {
+    match s { .ByTag => "By tag", .Off => "Off", .Confirm => "Confirm writes", .ReadOnly => "Read-only" }
+}
+
+pub fn Safety.id(s: Safety) -> str {
+    match s { .ByTag => "by-tag", .Off => "off", .Confirm => "confirm", .ReadOnly => "read-only" }
+}
+
+pub fn Safety.from_id(id: str) -> Option<Safety> {
+    for s in SAFETIES { if s.id() == std.text.ascii_lower_str(id) { return .Some(s) } }
+    .None
+}
+
+/// What `ByTag` comes to for a tag.
+pub fn Safety.resolve(s: Safety, tag: Tag) -> Safety {
+    if !(s is .ByTag) { s } else if tag is .Production { .Confirm } else { .Off }
+}
+
+/// A connection as the user saved it, without its passwords: `params` has them empty.
+@derive(Eq)
+pub struct Saved {
+    pub id: str
+    pub name: str
+    pub tag: Tag = .None
+    pub params: db.ConnectParams
+    pub safety: Safety = .ByTag
+    /// Whether the password is kept in the credential store.
+    pub save_password: bool = false
+    /// Seconds since the Unix epoch.
+    pub last_used: Option<u64> = .None
+}
+
+/// A named set of saved connections, opened together in one window, with its own tabs and
+/// layout. Connections are referred to by id; one that has been deleted is skipped.
+@derive(Eq, std.Json)
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub connections: Vec<str> = []
+    /// Seconds since the Unix epoch.
+    pub last_used: Option<u64> = .None
+}
+
+/// The key a project's layout and window state are kept under.
+pub fn Project.layout_key(p: Project) -> str { "project-${p.id}" }
+
+// ---- The file -----------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct TlsRecord {
+    @std.Json(omit_empty: true) ca: str = ""
+    @std.Json(omit_empty: true) cert: str = ""
+    @std.Json(omit_empty: true) key: str = ""
+}
+
+@derive(std.Json)
+priv struct SshRecord {
+    host: str
+    port: Option<u16> = .None
+    @std.Json(omit_empty: true) user: str = ""
+    @std.Json(omit_empty: true) key_path: str = ""
+}
+
+@derive(std.Json)
+priv struct Record {
+    id: str
+    name: str
+    tag: str = "none"
+    driver: str
+    host: str = ""
+    port: Option<u16> = .None
+    user: str = ""
+    database: str = ""
+    ssl: str = "prefer"
+    path: str = ""
+    @std.Json(omit_empty: true) socket: str = ""
+    @std.Json(omit_empty: true) tls: Option<TlsRecord> = .None
+    /// The tunnel, without its secret, which is in the credential store.
+    @std.Json(omit_empty: true) ssh: Option<SshRecord> = .None
+    @std.Json(omit_empty: true) options: std.Map<str, str> = std.Map.new()
+    @std.Json(omit_empty: true) safety: Option<str> = .None
+    save_password: bool = false
+    last_used: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct File {
+    connections: Vec<Record> = []
+    @std.Json(omit_empty: true) projects: Vec<Project> = []
+}
+
+priv fn Record.from(c: Saved) -> Record {
+    let p = c.params
+    let options: std.Map<str, str> = std.Map.new()
+    for o in p.options { options.insert(o.key.clone(), o.value.clone()) }
+    Record {
+        id: c.id.clone()
+        name: c.name.clone()
+        tag: c.tag.id()
+        driver: p.kind.info().id
+        host: p.host.clone()
+        port: p.port
+        user: p.user.clone()
+        database: p.database.clone()
+        ssl: p.ssl.id()
+        path: p.path.clone()
+        socket: p.socket.clone()
+        tls: if p.tls.is_empty() { .None } else { .Some(TlsRecord { ca: p.tls.ca.clone(), cert: p.tls.cert.clone(), key: p.tls.key.clone() }) }
+        ssh: match p.ssh {
+            .Some(s) if s.host.trim() != "" => .Some(SshRecord { host: s.host.clone(), port: s.port, user: s.user.clone(), key_path: s.key_path.clone() })
+            _ => .None
+        }
+        options
+        safety: if c.safety is .ByTag { .None } else { .Some(c.safety.id()) }
+        save_password: c.save_password
+        last_used: c.last_used
+    }
+}
+
+priv fn Record.read(r: Record) -> Saved fails { base.Fault } {
+    let .Some(kind) = db.DriverKind.from_id(r.driver) else { fail base.Fault { msg: "unknown driver: ${r.driver}" } }
+    let .Some(tag) = Tag.from_id(r.tag) else { fail base.Fault { msg: "unknown tag: ${r.tag}" } }
+    let .Some(ssl) = db.SslMode.from_name(r.ssl) else { fail base.Fault { msg: "unknown TLS mode: ${r.ssl}" } }
+    let .Some(safety) = Safety.from_id(r.safety ?? "by-tag") else { fail base.Fault { msg: "unknown safety setting" } }
+    let p = db.ConnectParams.new(kind)
+    p.host = r.host.clone()
+    p.port = r.port
+    p.user = r.user.clone()
+    p.database = r.database.clone()
+    p.ssl = ssl
+    p.path = r.path.clone()
+    p.socket = r.socket.clone()
+    if r.tls is .Some(t) { p.tls = db.TlsFiles { ca: t.ca.clone(), cert: t.cert.clone(), key: t.key.clone() } }
+    if r.ssh is .Some(s) { p.ssh = .Some(db.SshTunnel { host: s.host.clone(), port: s.port, user: s.user.clone(), key_path: s.key_path.clone() }) }
+    for key in r.options.keys() { p.set_option(key, r.options.lookup_str(key) ?? "") }
+    p.read_only = safety.resolve(tag) is .ReadOnly
+    Saved { id: r.id.clone(), name: r.name.clone(), tag, params: p, safety, save_password: r.save_password, last_used: r.last_used }
+}
+
+/// What is wrong with a JSON document, in words.
+pub fn json_fault(b: std.json.Bad) -> base.Fault {
+    let at = match b.field { .Some(field) => "$field: ", .None => "" }
+    base.Fault { msg: "${at}expected ${b.expected} at byte ${b.at}" }
+}
+
+priv struct Contents { connections: Vec<Saved> = [], projects: Vec<Project> = [] }
+
+priv fn read_contents(text: str) -> Contents fails { base.Fault } {
+    let file = match (try std.json.decode<File>(text)) { .Ok(f) => f.clone(), .Err(b) => fail json_fault(b) }
+    let out = Contents { projects: file.projects.clone() }
+    for r in file.connections { out.connections.push(r.read()?) }
+    out
+}
+
+/// The connection as the file keeps it, as JSON on one line.
+pub fn Saved.json(c: Saved) -> str { std.json.encode(Record.from(c)) }
+
+// ---- One connection -----------------------------------------------------------------------------
+
+/// Unique enough for one user's connection list: the time in nanoseconds, in hex, and two random
+/// bytes.
+pub fn new_id() -> str needs { base.C } {
+    let salt: Vec<u8> = [0, 0]
+    if (try base.random(2)) is .Ok(bytes) { salt = bytes.clone() }
+    let out: Vec<u8> = []
+    out.push_hex(base.C.unix_nanos(), 16, std.enc.Case.Lower)
+    let hex = std.text.from_utf8_lossy(out)
+    while hex.starts_with("0") { hex = base.tail(hex, 1) }
+    "$hex${std.text.to_hex(salt)}"
+}
+
+pub fn Saved.new(name: str, tag: Tag, params: db.ConnectParams, save_password: bool) -> Saved needs { base.C } {
+    let c = Saved { id: new_id(), name: name.clone(), tag, params: db.ConnectParams.new(params.kind), save_password }
+    c.set_params(params)
+    c
+}
+
+/// Takes everything but the passwords.
+pub fn Saved.set_params(mut c: Saved, params: db.ConnectParams) {
+    c.params = params.clone()
+    c.params.password = ""
+    c.params.tls_host = ""
+    if c.params.ssh is .Some(s) {
+        c.params.ssh = if s.host.trim() == "" { .None } else { .Some(db.SshTunnel { secret: "", ..s.clone() }) }
+    }
+    c.params.read_only = c.care() is .ReadOnly
+}
+
+/// What the safety setting comes to with the connection's tag.
+pub fn Saved.care(c: Saved) -> Safety { c.safety.resolve(c.tag) }
+
+/// Everything needed to connect except the passwords.
+pub fn Saved.connect_params(c: Saved) -> db.ConnectParams {
+    db.ConnectParams { read_only: c.care() is .ReadOnly, ..c.params.clone() }
+}
+
+/// The key the SSH password or passphrase is kept under.
+pub fn Saved.ssh_secret_id(c: Saved) -> str { "${c.id}#ssh" }
+
+pub fn Saved.has_ssh(c: Saved) -> bool { match c.params.ssh { .Some(s) => s.host.trim() != "", .None => false } }
+
+/// `shop @ localhost`, or the file name, for the list.
+pub fn Saved.summary(c: Saved) -> str {
+    let p = c.params
+    let info = p.kind.info()
+    if info.file { return base.file_name(p.path) }
+    let host = p.host.clone()
+    if p.socket != "" {
+        host = "socket"
+    } else if p.port is .Some(port) && p.port != info.default_port {
+        host = "${p.host}:$port"
+    }
+    if p.ssh is .Some(s) && s.host != "" { host = "$host via ${s.host}" }
+    if p.database == "" { host } else { "${p.database} @ $host" }
+}
+
+/// A copy under a new id, for "Duplicate".
+pub fn Saved.duplicate(c: Saved) -> Saved needs { base.C } {
+    Saved { id: new_id(), name: "${c.name} copy", last_used: .None, ..c.clone() }
+}
+
+/// A name for a connection saved without one.
+pub fn default_name(p: db.ConnectParams) -> str {
+    if p.kind.is_file() {
+        let stem = base.file_stem(p.path)
+        return if stem == "" { p.kind.label() } else { stem }
+    }
+    if p.database == "" { p.host.clone() } else { "${p.database} @ ${p.host}" }
+}
+
+// ---- The list -----------------------------------------------------------------------------------
+
+pub struct Store {
+    priv path: str = ""
+    pub connections: Vec<Saved> = []
+    pub projects: Vec<Project> = []
+    /// Set when the file could not be read; the list then starts empty.
+    pub warning: Option<str> = .None
+}
+
+/// An empty list that is saved nowhere.
+pub fn Store.none() -> Store { Store {} }
+
+pub fn Store.load() -> Store needs { base.C, base.Sys } {
+    let .Some(dir) = base.config_dir() else {
+        return Store { warning: .Some("No config directory was found; connections won't be saved.") }
+    }
+    Store.load_from(dir)
+}
+
+/// Reads the store in `dir`. A missing file is an empty list. A file that cannot be parsed is
+/// moved aside, so the next save doesn't destroy it.
+pub fn Store.load_from(dir: str) -> Store needs { base.C, base.Sys } {
+    let s = Store { path: "$dir/connections.json" }
+    match base.read_file(s.path) {
+        .Missing => {}
+        .Failed(why) => s.warning = .Some("Couldn't read $why")
+        .Text(text) => match (try read_contents(text)) {
+            .Ok(c) => {
+                s.connections = c.connections.clone()
+                s.projects = c.projects.clone()
+            }
+            .Err(e) => {
+                let backup = "${s.path}.corrupt-${base.C.unix_time()}"
+                s.warning = .Some(if (try std.sys.Fs.rename(s.path, backup)) is .Ok(_) {
+                    "Saved connections couldn't be read (${e.msg}). The file was moved to $backup."
+                } else {
+                    "Saved connections couldn't be read: ${e.msg}"
+                })
+            }
+        }
+    }
+    s
+}
+
+/// Takes in what another process wrote since this store was read, so a change made here never
+/// undoes one made there. A file that can't be read or parsed leaves the list as it is.
+pub fn Store.refresh(mut s: Store) needs { base.C, base.Sys } {
+    let .Some(text) = base.read_text(s.path) else { return }
+    if (try read_contents(text)) is .Ok(c) {
+        s.connections = c.connections.clone()
+        s.projects = c.projects.clone()
+    }
+}
+
+/// When the file was last written, to notice changes made by the command line, the MCP server or
+/// another window.
+pub fn Store.modified(s: Store) -> i64 needs { base.C, base.Sys } { base.modified(s.path) }
+
+priv fn Store.save(s: Store) needs { base.C, base.Sys } fails { base.Fault } {
+    if s.path == "" { fail base.Fault { msg: "there is no config directory to save in" } }
+    let file = File { connections: [Record.from(c) for c in s.connections], projects: s.projects.clone() }
+    base.write_file(s.path, std.json.encode_pretty(file))?
+}
+
+/// Most recently used first, then by name.
+priv fn by_use(a: Option<u64>, a_name: str, b: Option<u64>, b_name: str) -> Ordering {
+    let x = match a { .Some(t) => t + 1, .None => 0 }
+    let y = match b { .Some(t) => t + 1, .None => 0 }
+    if x != y { y.cmp(x) } else { std.text.cmp(std.text.lower(a_name), std.text.lower(b_name)) }
+}
+
+pub fn Store.sorted(s: Store) -> Vec<Saved> {
+    let list = s.connections.clone()
+    list.sort_by({ (a: Saved, b: Saved) -> Ordering => by_use(a.last_used, a.name, b.last_used, b.name) })
+    list
+}
+
+pub fn Store.sorted_projects(s: Store) -> Vec<Project> {
+    let list = s.projects.clone()
+    list.sort_by({ (a: Project, b: Project) -> Ordering => by_use(a.last_used, a.name, b.last_used, b.name) })
+    list
+}
+
+pub fn Store.get(s: Store, id: str) -> Option<Saved> {
+    for c in s.connections { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+pub fn Store.project(s: Store, id: str) -> Option<Project> {
+    for p in s.projects { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// A project's connections that still exist, in its order.
+pub fn Store.members(s: Store, p: Project) -> Vec<Saved> {
+    let out: Vec<Saved> = []
+    for id in p.connections { if s.get(id) is .Some(c) { out.push(c.clone()) } }
+    out
+}
+
+/// Adds the connection, or replaces the one with the same id, and saves.
+pub fn Store.put(mut s: Store, c: Saved) needs { base.C, base.Sys } fails { base.Fault } {
+    s.refresh()
+    match (s.connections.find_index { x => x.id == c.id }) {
+        .Some(i) => s.connections[i] = c.clone()
+        .None => s.connections.push(c.clone())
+    }
+    s.save()?
+}
+
+/// Deletes a connection, and takes it out of the projects it was in.
+pub fn Store.remove(mut s: Store, id: str) needs { base.C, base.Sys } fails { base.Fault } {
+    s.refresh()
+    s.connections.retain { c => c.id != id }
+    let projects: Vec<Project> = []
+    for p in s.projects { projects.push(Project { connections: [c.clone() for c in p.connections if c != id], ..p.clone() }) }
+    s.projects = projects
+    s.save()?
+}
+
+pub fn Store.put_project(mut s: Store, p: Project) needs { base.C, base.Sys } fails { base.Fault } {
+    s.refresh()
+    match (s.projects.find_index { x => x.id == p.id }) {
+        .Some(i) => s.projects[i] = p.clone()
+        .None => s.projects.push(p.clone())
+    }
+    s.save()?
+}
+
+/// Deletes a project and its saved layout. Its connections stay.
+pub fn Store.remove_project(mut s: Store, id: str) needs { base.C, base.Sys } fails { base.Fault } {
+    s.refresh()
+    s.projects.retain { p => p.id != id }
+    s.save()?
+    let layouts = "${base.parent(s.path)}/layouts"
+    base.remove_file("$layouts/project-$id.json")
+    base.remove_file("$layouts/project-$id.state.json")
+}
+
+/// Notes that a connection was used just now.
+pub fn Store.touch(mut s: Store, id: str) needs { base.C, base.Sys } fails { base.Fault } {
+    s.refresh()
+    for i in 0..s.connections.len() { if s.connections[i].id == id { s.connections[i].last_used = .Some(base.C.unix_time()) } }
+    s.save()?
+}
+
+pub fn Store.touch_project(mut s: Store, id: str) needs { base.C, base.Sys } fails { base.Fault } {
+    s.refresh()
+    for i in 0..s.projects.len() { if s.projects[i].id == id { s.projects[i].last_used = .Some(base.C.unix_time()) } }
+    s.save()?
+}
+
+priv fn pick(what: str, wanted: str, ids: Vec<str>) -> str fails { base.Fault } {
+    if ids.len() == 1 { return ids[0].clone() }
+    if ids.len() == 0 { fail base.Fault { msg: "no $what is named or has the id “$wanted”" } }
+    let plural = if what == "project" { "projects" } else { "connections" }
+    fail base.Fault { msg: "${ids.len()} $plural are named “$wanted”; use an id: ${std.text.join(ids, ", ")}" }
+}
+
+/// A connection by id, or by name ignoring case. A name two connections share is an error that
+/// lists their ids.
+pub fn Store.find(s: Store, wanted: str) -> Saved fails { base.Fault } {
+    if s.get(wanted) is .Some(c) { return c.clone() }
+    let name = std.text.lower(wanted)
+    let id = pick("saved connection", wanted, [c.id.clone() for c in s.connections if std.text.lower(c.name) == name])?
+    s.get(id) ?? Saved { id, name: "", params: db.ConnectParams.new(.Sqlite) }
+}
+
+/// A project by id, or by name ignoring case.
+pub fn Store.find_project(s: Store, wanted: str) -> Project fails { base.Fault } {
+    if s.project(wanted) is .Some(p) { return p.clone() }
+    let name = std.text.lower(wanted)
+    let id = pick("project", wanted, [p.id.clone() for p in s.projects if std.text.lower(p.name) == name])?
+    s.project(id) ?? Project { id, name: "" }
+}

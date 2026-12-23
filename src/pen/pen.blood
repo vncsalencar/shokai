@@ -1,0 +1,345 @@
+/// The text editor of queries, notebook cells, definitions and the value panel: `code.Editor` with
+/// colours, completion, Vim and Helix keys, and find and replace. `keys.blood` changes it,
+/// `find.blood` finds, and here it is drawn.
+namespace pen
+
+pub enum Msg {
+    Act { act: code.Act }
+    Tick
+    /// The scrollbar has shown for long enough.
+    BarOver
+    Take { ix: u64 }
+    OfferScroll { dy: f32 }
+    Find { m: FindMsg }
+    /// The line under the text that the modal keys open.
+    Entry { change: ui.FieldChange }
+    EntryDone { yes: bool }
+    Menu { item: MenuItem }
+    MenuStep { down: bool }
+    MenuShut
+    Nothing
+}
+
+@derive(Copy, Eq)
+pub enum MenuItem { Cut, Copy, Paste, SelectAll, Chosen }
+
+/// What the editor tells the screen it is in.
+pub enum Event {
+    /// The text is another one: save it, or check it.
+    Changed
+    /// A `:` command of the modal keys, or a key bound to it.
+    Asked { what: logic.EditorAction }
+    Escape
+    Focus { on: bool }
+}
+
+pub struct Pen {
+    pub e: code.Editor
+    pub placeholder: str = ""
+    pub seen: code.Seen
+    pub colours: logic.Highlighter
+    pub modal: logic.Editor
+    /// Free space over and under the text.
+    pub pad: f32 = 8.0
+    pub numbers: bool = true
+    pub folding: bool = true
+    /// Shift+Enter and Alt+Enter reach the screen's own `View.key`.
+    pub leave_enter: bool = false
+    /// The node that has the keys, which `Cmds.focus` takes. Known once something happened to it.
+    pub me: ui.Id
+    pub finding: Finding = Finding {}
+    folds: Vec<code.Fold> = []
+    /// The completion list, the item chosen, and the first one in sight.
+    offer: Option<logic.Completion> = .None
+    offer_on: u64 = 0
+    offer_top: u64 = 0
+    /// Tables whose columns were asked for: the ticket, the connection's id and the table.
+    asked: Vec<(u64, str, db.Relation)> = []
+    entry: ui.TextField = ui.TextField {}
+    /// The right-click menu's place, and the item the arrows are on.
+    menu: Option<(f32, f32)> = .None
+    menu_on: Option<u64> = .None
+    /// The caret blinks while a timer runs; `touched` keeps it lit through the next turn.
+    lit: bool = true
+    ticking: bool = false
+    touched: bool = false
+    bar: bool = false
+    bar_ticking: bool = false
+    scrolled: bool = false
+    pasting: u64 = 0
+    /// The caret is where the modal keys put it, so they needn't be told.
+    modal_led: bool = false
+    /// The text changed and the screen wasn't told yet.
+    unsaid: bool = false
+    /// What of a trackpad's movement hasn't made a whole step of zoom yet.
+    zoom_rest: f32 = 0.0
+}
+
+pub fn Pen.new(language: logic.Language, keys: str, text: str) -> Pen {
+    let e = code.Editor.new(text)
+    e.wrap = true
+    let (pairs, comment) = match language {
+        .Sql(_) => ("()[]{}\"\"''", "--")
+        .Json => ("{}[]\"\"", "//")
+        .Mongo => ("()[]{}\"\"''", "//")
+        .Redis => ("\"\"''", "#")
+        .Plain => ("", "#")
+    }
+    e.pairs = pairs.clone()
+    e.comment = comment.clone()
+    let p = Pen {
+        e, seen: code.NOWHERE, me: ui.Id.root()
+        colours: logic.Highlighter.new(language, text), modal: logic.Editor.new(logic.EditorKeys.from_id(keys), text)
+    }
+    p.fold()
+    p
+}
+
+pub fn Pen.text(p: Pen) -> str { p.e.text.clone() }
+/// The selected text, empty when there is none.
+pub fn Pen.selected(p: Pen) -> str { p.e.picked() }
+/// Another text altogether, with a history of its own. Tells no `Changed`.
+pub fn Pen.set_text(mut p: Pen, text: str) {
+    p.e.set_text(text)
+    p.colours.reset(text)
+    p.modal.set_text(text)
+    p.offer = .None
+    p.fold()
+    p.finding.search(p.e)
+}
+/// Puts text in as an edit that can be undone.
+pub fn Pen.replace_all(mut p: Pen, text: str) {
+    let _ = p.e.one_cursor()
+    p.e.replace(0, p.e.text.len(), text, false)
+    let _ = p.follow()
+}
+
+/// Another language, for a tab that moved to another connection.
+pub fn Pen.speak(mut p: Pen, language: logic.Language) {
+    p.colours = logic.Highlighter.new(language, p.e.text)
+}
+
+/// Follows the settings: `keys` as `appearance.editor_keys` has them. Call it from `refresh`.
+pub fn Pen.set_keys(mut p: Pen, keys: str) {
+    let keys = logic.EditorKeys.from_id(keys)
+    if p.modal.keys == keys { return }
+    p.modal.set_keys(keys)
+    p.show_modal()
+}
+
+/// The height that shows all of the text, for an editor that grows with it.
+pub fn Pen.tall(p: Pen, cx: look.Ctx) -> f32 {
+    let extra = if p.finding.open { find_height(p.finding, cx.look) } else { 0.0 }
+    p.e.tall(cx.look.code().line) + p.pad * 2.0 + extra + (if p.modal.prompt is .Some(_) { entry_height(cx.look) } else { 0.0 })
+}
+
+/// The lines that can fold: what is in brackets, and in SQL each statement, over three lines or more.
+fn Pen.fold(mut p: Pen) {
+    p.folds = []
+    if !p.folding || p.e.line_count() < 3 || p.e.text.len() > 1_000_000 { return }
+    let text = p.e.text
+    let sql = p.colours.language is .Sql(_)
+    let open: Vec<u64> = []
+    let found: Vec<code.Fold> = []
+    let line: u64 = 0
+    // The lines the statement began on and last had something on.
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = std.text.byte(text, i)
+        if c == '\n' { line += 1; i += 1; continue }
+        if c <= ' ' { i += 1; continue }
+        if sql && c == '-' && i + 1 < n && std.text.byte(text, i + 1) == '-' { i = std.text.find_byte_in(text, i, n, '\n'); continue }
+        if c == ';' && open.is_empty() {
+            if first is .Some(a) && last >= a + 2 { found.push(code.Fold { first: a, last }) }
+            first = .None
+            i += 1
+            continue
+        }
+        if first is .None { first = .Some(line) }
+        last = line
+        if c == '"' || c == '\'' || c == '`' {
+            i += 1
+            while i < n && std.text.byte(text, i) != c {
+                if std.text.byte(text, i) == '\n' { line += 1 }
+                i += if std.text.byte(text, i) == '\\' && !sql { 2 } else { 1 }
+            }
+            last = line
+        } else if c == '(' || c == '[' || c == '{' { open.push(line) } else if c == ')' || c == ']' || c == '}' {
+            if (try open.pop()) is .Ok(a) && line >= a + 2 { found.push(code.Fold { first: a, last: line }) }
+        }
+        i += 1
+    }
+    if sql && first is .Some(a) && last >= a + 2 { found.push(code.Fold { first: a, last }) }
+    // Of those that start on a line, the longest.
+    found.sort_by_key { f => (f.first << 32) + (0xffffffff - f.last) }
+    let had: Option<u64> = .None
+    for f in found { if had != .Some(f.first) { p.folds.push(f); had = .Some(f.first) } }
+}
+
+// ---- drawing
+
+fn entry_height(l: look.Look) -> f32 { l.sm() * 2.3 }
+
+/// Draws the editor. `key` names the node that takes the keys: `cmds.focus(cx.here.child(key))`.
+pub fn show(mut v: ui.View<Msg>, key: str, box: ui.Box, p: Pen, cx: look.Ctx) {
+    let l = cx.look
+    let c = l.code()
+    c.numbers = p.numbers
+    let seen = code.NOWHERE
+    let frame = v.style(ui.Style { bg: .Some(look.tint(l.t.editor)), clip_children: true })
+    v.col(key, ui.Box { style: frame, ..box }) { mut v =>
+        if p.finding.open { v.scope("find", { move m: FindMsg => .Find { m: move m } }) { mut v => p.finding.bar(mut v, l, p.e.read_only) } }
+        v.stack("body", ui.Box.fill()) { mut v =>
+            v.col("room", ui.Box.fill()) { mut v =>
+                v.col("page", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, p.pad) }) }) { mut v =>
+                    seen = code.seen(mut v, "text", p.e, c)
+                    code.paint(mut v, "text", ui.Box.fill(), p.e, c, seen, p.extras(seen, cx))
+                }
+                if p.modal.prompt is .Some(prompt) { p.prompt(mut v, prompt.sign(), l) }
+            }
+            if p.modal.label() is .Some(label) { p.badge(mut v, label, l) }
+        }
+    }
+    let modal = p.modal.readonly()
+    code.listen(mut v, key, p.e, seen, p.folds, code.Keys { all: modal, leave_enter: p.leave_enter }, { move act => .Act { act: move act } })
+}
+
+fn Pen.extras(p: Pen, seen: code.Seen, cx: look.Ctx) -> code.Extras {
+    let t = cx.look.t
+    let (from, to) = p.e.sight(seen)
+    let inks: Vec<code.Ink> = []
+    // A line of a minified document is as long as the document.
+    if to - from < 100_000 {
+        for k in p.colours.spans(p.e.text, from, to) {
+            let name = k.token.theme_name()
+            if name.is_empty() { continue }
+            let ink = t.ink(name)
+            inks.push(code.Ink { from: k.from, to: k.to, color: look.tint(ink.color), bold: ink.bold })
+        }
+    }
+    let block = p.modal.shape() is .Block
+    let shape: code.Shape = if !cx.active { .Hidden } else if block { .Block } else if p.lit { .Bar } else { .Hidden }
+    code.Extras {
+        inks, marks: p.finding.marks(t, from, to), shape, block_at: if block { .Some(p.modal.cursor()) } else { .None }
+        bold: look.FACE_CODE_BOLD, placeholder: p.placeholder.clone(), foldable: [f for f in p.folds], bar: p.bar
+    }
+}
+
+/// The mode, over the text at the bottom right.
+fn Pen.badge(p: Pen, mut v: ui.View<Msg>, label: str, l: look.Look) {
+    let color = match p.modal.mode { .Normal => l.t.primary, .Insert => l.t.success, _ => l.t.warning }
+    v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End, style: v.style(ui.Style { pad: ui.Insets { right: 8.0, bottom: 4.0 } }) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(look.tint(color.opacity(0.18))), radius: l.t.radius, pad: ui.Insets.xy(6.0, 2.0) })
+        v.row("badge", ui.Box { w: .Hug, h: .Fixed(l.xs() * 1.3 + 4.0), align: .Center, style }) { mut v =>
+            v.text("label", label, v.style(look.ink(color, l.xs(), look.FACE_BOLD)))
+        }
+    }
+}
+
+/// The line `/`, `?` and `:` open.
+fn Pen.prompt(p: Pen, mut v: ui.View<Msg>, sign: str, l: look.Look) {
+    v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(l.t.border)) }) })
+    let row = v.style(ui.Style { bg: .Some(look.tint(l.t.muted.opacity(0.4))), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("prompt", ui.Box { h: .Fixed(entry_height(l) - 1.0), gap: 16.0, align: .Center, style: row }) { mut v =>
+        v.text("sign", sign, v.style(look.ink(l.t.muted_foreground, l.sm(), look.FACE_CODE)))
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0), focus_for: ui.Id.none(), caret_ink: .Some(look.tint(l.t.caret)), ..look.ink(if p.entry.value.is_empty() { l.t.muted_foreground } else { l.t.foreground }, l.sm()) })
+        v.text_field("entry", "Search", p.entry, ui.FieldSpec { h: .Fixed(l.sm() * 1.4), style }, { move change => .Entry { change: move change } })
+        v.on_key(.Enter, ui.Mods {}, .EntryDone { yes: true })
+        v.on_key(.Escape, ui.Mods {}, .EntryDone { yes: false })
+    }
+    v.on_input { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Take } else { .Pass } }
+}
+
+/// What stands over the page: the completion list and the right-click menu. Drawn by the screen's
+/// own `over`, in a scope of its own where a screen has several editors.
+pub fn over(mut v: ui.View<Msg>, p: Pen, cx: look.Ctx) {
+    if p.offer is .Some(list) { p.offers(mut v, list, cx.look) }
+    if p.menu is .Some((x, y)) { p.menu_draw(mut v, x, y, cx) }
+}
+
+/// The height of a line of the list, and the most of it that shows.
+fn offer_line(l: look.Look) -> f32 { l.xs() + 16.0 }
+const OFFER_TALL: f32 = 240.0
+
+fn Pen.offers(p: Pen, mut v: ui.View<Msg>, list: logic.Completion, l: look.Look) {
+    if list.items.is_empty() || p.seen.h <= 0.0 { return }
+    let t = l.t
+    let line = offer_line(l)
+    let cell = p.seen.cell / l.code_size * l.xs()
+    let longest: u64 = 0
+    for it in list.items {
+        let n = std.text.str_width(it.label) + (if it.detail is .Some(d) { std.text.str_width(d) } else { 0 })
+        if n > longest { longest = n }
+    }
+    let w = std.f32.max(120.0, std.f32.min(longest.to_f32() * cell + 28.0, 320.0))
+    let h = std.f32.min(list.items.len().to_f32() * line + 8.0, OFFER_TALL)
+    let at = p.e.caret_box(p.seen, p.e.caret)
+    let size = v.vp()
+    let left = std.f32.max(4.0, std.f32.min(p.seen.x + at.x - 9.0, size.w - w - 4.0))
+    let under = p.seen.y + at.y + at.h - 1.0
+    // Over the line when there is no room under it.
+    let top = if under + h > size.h && p.seen.y + at.y - h - 4.0 > 0.0 { p.seen.y + at.y - h - 4.0 } else { under }
+    // It must leave the keys and the pointer to the editor, so it isn't a `popup`.
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top } })
+    v.col("complete", ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        let pane = v.style(ui.Style {
+            bg: .Some(look.tint(t.popover)), border: .Some(look.tint(t.border)), border_w: 1.0, radius: t.radius, pad: ui.Insets.all(4.0), clip_children: true
+            shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: if t.shadow { 0.2 } else { 0.0 }
+        })
+        v.col("pane", ui.Box { w: .Fixed(w), h: .Fixed(h), style: pane }) { mut v =>
+            for i in p.offer_top..std.num.min(list.items.len(), p.offer_top + (h / line).to_u64() + 1) {
+                let it = list.items[i]
+                let on = i == p.offer_on
+                let style = v.style(ui.Style {
+                    radius: t.radius / 2.0, pad: ui.Insets.xy(4.0, 0.0), bg: if on { .Some(look.tint(t.accent)) } else { .None }
+                    hover_bg: .Some(look.tint(if on { t.accent } else { t.accent.opacity(0.8) }))
+                })
+                v.row_ix(i, ui.Box { h: .Fixed(line), align: .Center, style }) { mut v =>
+                    v.on_click(.Take { ix: i })
+                    let cut = std.text.floor_char_boundary(it.label, std.num.min(list.needle.len(), it.label.len()))
+                    if cut > 0 { v.text("typed", it.label[0..cut], v.style(look.ink(t.blue, l.xs(), look.FACE_CODE))) }
+                    if cut < it.label.len() { v.text("rest", it.label[cut..], v.style(look.ink(if on { t.accent_foreground } else { t.popover_foreground }, l.xs(), look.FACE_CODE))) }
+                    if it.detail is .Some(d) {
+                        v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+                        v.text("detail", d, v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_TABLE_ITALIC)))
+                    }
+                }
+            }
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.OfferScroll { dy }), .Down { .. } => .Take, _ => .Pass } }
+    }
+}
+
+/// The right-click menu, in order, and whether each can be done now.
+fn Pen.menu_items(p: Pen) -> Vec<(MenuItem, str, str, bool)> {
+    let some = !p.e.picked().is_empty()
+    [
+        (.Cut, "Cut", "X", some && !p.e.read_only), (.Copy, "Copy", "C", some)
+        (.Paste, "Paste", "V", !p.e.read_only), (.SelectAll, "Select All", "A", true)
+    ]
+}
+
+fn Pen.menu_draw(p: Pen, mut v: ui.View<Msg>, x: f32, y: f32, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let line = l.sm() * 1.86
+    l.popup(mut v, "menu", x, y, 180.0, line * 4.0 + 19.0, .MenuShut) { mut v =>
+        let items = p.menu_items()
+        for i in 0..items.len() {
+            if i == 3 { v.col("rule", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.0) }) }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(t.border)) }) }) } }
+            let (item, label, key, can) = items[i]
+            if can { l.choice(mut v, i, label, cx.keys(key), p.menu_on == .Some(i), .Menu { item }) } else {
+                v.row_ix(i, ui.Box { h: .Fixed(line), align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), opacity: 0.5 }) }) { mut v =>
+                    v.text("label", label, v.style(look.ink(t.popover_foreground, l.sm())))
+                    v.text("hint", cx.keys(key), v.style(look.ink(t.muted_foreground, l.xs())))
+                }
+            }
+        }
+        v.key(.Down, ui.Mods {}, .MenuStep { down: true })
+        v.key(.Up, ui.Mods {}, .MenuStep { down: false })
+        v.key(.Enter, ui.Mods {}, .Menu { item: .Chosen })
+    }
+}

@@ -1,0 +1,112 @@
+/// The filter bar over a table's rows, from `workspace/filter_bar.rs`: conditions of a column, a
+/// comparison and a value, all of which apply, or a condition written in the engine's own
+/// language. The menus and inputs are drawn elsewhere; they write to `conditions` and `raw_text`.
+namespace logic
+
+/// What the table is told after a change in the bar.
+@derive(Eq)
+pub enum FilterEvent {
+    /// Load the rows that meet these.
+    Apply { filters: Vec<db.Filter>, condition: Option<str> }
+    /// Hide the bar.
+    Close
+}
+
+@derive(Eq)
+pub struct FilterCondition { pub column: str, pub op: db.FilterOp, pub value: str }
+
+/// Which input should have the keyboard.
+@derive(Copy, Eq)
+pub enum FilterFocus { Condition(u64), Raw }
+
+pub struct FilterBar {
+    pub kind: db.DriverKind
+    /// The table's columns, once its first page has them.
+    pub columns: Vec<str> = []
+    pub conditions: Vec<FilterCondition> = []
+    /// Writing the condition by hand, instead of picking.
+    pub raw: bool = false
+    pub raw_text: str = ""
+    /// Set when an input should be focused; the screen clears it once it has done so.
+    pub focus: Option<FilterFocus> = .None
+    /// What applies now.
+    pub applied: Vec<db.Filter> = []
+    pub applied_condition: Option<str> = .None
+}
+
+pub fn FilterBar.new(kind: db.DriverKind) -> FilterBar { FilterBar { kind } }
+
+/// What the field for a condition by hand suggests.
+pub fn FilterBar.placeholder(b: FilterBar) -> str {
+    if b.kind.is_sql() { "A condition, as after WHERE: status = 'open' AND total > 100" }
+    else if b.kind is .Redis { "A key pattern: user:*" }
+    else { "A filter document: { \"status\": \"open\" }" }
+}
+
+/// The label of the button that switches to a condition by hand.
+pub fn FilterBar.raw_label(b: FilterBar) -> str { if b.kind.is_sql() { "SQL" } else { "Raw" } }
+
+pub fn filter_hint() -> str { "${shortcut("F")} filters · Esc clears" }
+
+pub fn FilterBar.is_active(b: FilterBar) -> bool { b.applied.len() > 0 || b.applied_condition is .Some(_) }
+
+/// Adds a condition and focuses its value. Without a column, it is the table's first.
+pub fn FilterBar.add(mut b: FilterBar, column: Option<str>, op: db.FilterOp, value: str) {
+    let first = if b.columns.len() > 0 { b.columns[0].clone() } else { "" }
+    b.raw = false
+    b.conditions.push(FilterCondition { column: column.clone() ?? first, op, value: value.clone() })
+    b.focus = .Some(.Condition(b.conditions.len() - 1))
+}
+
+/// Opens with one empty condition, or focuses the first.
+pub fn FilterBar.open(mut b: FilterBar) {
+    if b.raw { b.focus = .Some(.Raw) }
+    else if b.conditions.len() > 0 { b.focus = .Some(.Condition(0)) }
+    else { b.add(.None, .Contains, "") }
+}
+
+pub fn FilterBar.toggle_raw(mut b: FilterBar) {
+    b.raw = !b.raw
+    if b.raw { b.focus = .Some(.Raw) }
+}
+
+/// Replaces the conditions and applies them: a reference to another table's row.
+pub fn FilterBar.set_and_apply(mut b: FilterBar, filters: Vec<db.Filter>) -> FilterEvent {
+    b.conditions.clear()
+    for f in filters { b.add(.Some(f.column.clone()), f.op, f.value) }
+    b.apply()
+}
+
+/// The conditions that mean something: a comparison without a value doesn't yet, except being
+/// equal to nothing.
+pub fn FilterBar.filters(b: FilterBar) -> Vec<db.Filter> {
+    [
+        db.Filter { column: c.column.clone(), op: c.op, value: c.value.clone() }
+        for c in b.conditions if c.column != "" && !(c.op.takes_value() && c.value == "" && !(c.op is .Eq))
+    ]
+}
+
+/// Enter, or the Apply button.
+pub fn FilterBar.apply(mut b: FilterBar) -> FilterEvent {
+    let text = b.raw_text.trim()
+    b.applied = if b.raw { [] } else { b.filters() }
+    b.applied_condition = if b.raw && text != "" { .Some(text) } else { .None }
+    .Apply { filters: b.applied.clone(), condition: b.applied_condition.clone() }
+}
+
+/// Escape, or the Clear button. The table reloads only if something applied. Text written by
+/// hand stays, to come back to.
+pub fn FilterBar.clear(mut b: FilterBar) -> Vec<FilterEvent> {
+    let was_active = b.is_active()
+    b.conditions.clear()
+    b.applied = []
+    b.applied_condition = .None
+    if was_active { [.Apply { filters: [], condition: .None }, .Close] } else { [.Close] }
+}
+
+/// Takes a condition out and applies the rest; the last one closes the bar.
+pub fn FilterBar.remove(mut b: FilterBar, i: u64) -> Vec<FilterEvent> {
+    if i < b.conditions.len() { let _ = b.conditions.try_remove(i) }
+    if b.conditions.len() == 0 && !b.raw { return b.clear() }
+    [b.apply()]
+}

@@ -1,0 +1,237 @@
+/// The command line: saved connections and projects, queries, and the MCP server, without opening
+/// a window. Everything reads and writes the same `connections.json` and credential store as the
+/// app, so a connection added here shows up on the connections screen, and the other way round.
+///
+/// The namespace is `cmd` and not `cli`, which is a part of the standard library.
+///
+/// This file says which commands and options there are; `parse.blood` reads arguments by it and
+/// `help.blood` prints it. All three keep to how clap, which the Rust version used, does things:
+/// scripts and habits depend on it.
+namespace cmd
+
+pub const VERSION: str = "0.1.0"
+
+/// What an argument takes.
+@derive(Eq)
+pub enum Takes {
+    Text
+    /// Nothing: it is there or it isn't.
+    Nothing
+    Help
+    Version
+    /// A path, which can't be empty.
+    File
+    /// A whole number, from 0.
+    Count
+    Port
+    Engine
+    Tls
+    Choice(Vec<Choice>)
+}
+
+@derive(Eq)
+pub struct Choice { pub name: str, pub help: str = "" }
+
+/// An argument: an option when it has a `long` name, or else one by position.
+pub struct Arg {
+    pub id: str
+    pub long: str = ""
+    pub short: str = ""
+    /// How its value is called in help.
+    pub value: str = ""
+    pub help: str = ""
+    pub takes: Takes = .Text
+    pub required: bool = false
+    /// Can be given more than once, or, by position, takes all that follow.
+    pub many: bool = false
+    /// Takes a value that starts with a dash.
+    pub hyphen: bool = false
+    pub default: str = ""
+    pub conflicts: str = ""
+    /// Arguments of one group are listed together when a flag of theirs is given a value.
+    pub group: str = ""
+}
+
+pub struct Cmd {
+    pub name: str
+    pub alias: str = ""
+    pub about: str = ""
+    pub after: str = ""
+    pub args: Vec<Arg> = []
+    pub subs: Vec<Cmd> = []
+}
+
+const AFTER_HELP: str = """
+With no command, or with a TARGET, the app opens. A TARGET is a URL
+(postgres://user:pass@host:5432/db, mysql://…, redis://…) or the path of a
+SQLite or DuckDB file; it connects on launch without being saved.
+
+A CONNECTION argument is the name or id of a saved connection. Commands that
+only read also take a URL or a file path, used once and not saved.
+
+Environment:
+  SHOKAI_CONFIG_DIR  Where connections and settings are kept
+  SHOKAI_PASSWORD    The password for a connection that has none saved
+  SHOKAI_SSH         The ssh program for SSH tunnels (default: the system's)
+  SHOKAI_LOG         Log filter, e.g. debug (logs go to <config dir>/logs)
+"""
+
+fn positional(id: str, value: str, help: str) -> Arg { Arg { id: id.clone(), value: value.clone(), help: help.clone(), required: true } }
+fn option(id: str, value: str, help: str) -> Arg { Arg { id: id.clone(), long: id.clone(), value: value.clone(), help: help.clone() } }
+fn flag(id: str, help: str) -> Arg { Arg { id: id.clone(), long: id.clone(), help: help.clone(), takes: .Nothing } }
+
+const TARGET: str = "A saved connection's name or id, or a URL or file path"
+
+fn target() -> Arg { Arg { group: "target", ..positional("connection", "CONNECTION", TARGET) } }
+fn json() -> Arg { Arg { group: "json", ..flag("json", "Print JSON") } }
+fn choices(names: Vec<str>) -> Takes { .Choice([Choice { name: n.clone() } for n in names]) }
+
+/// What a connection is saved with; `add` and `edit` share these.
+fn fields() -> Vec<Arg> {
+    let list: Vec<Arg> = [
+        Arg { takes: .Engine, ..option("driver", "DRIVER", "The engine, when there is no URL to tell") },
+        option("host", "HOST", ""),
+        Arg { takes: .Port, ..option("port", "PORT", "") },
+        option("user", "USER", ""),
+        option("database", "DATABASE", ""),
+        option("file", "FILE", "The database file, for SQLite and DuckDB"),
+        option("socket", "SOCKET", "A Unix socket to connect through instead of host and port"),
+        Arg { takes: .Tls, ..option("ssl", "SSL", "disable, prefer, require, verify-ca or verify-full") },
+        option("tls-ca", "TLS_CA", "A CA certificate (PEM) to verify the server with"),
+        option("tls-cert", "TLS_CERT", "A client certificate (PEM)"),
+        option("tls-key", "TLS_KEY", "The client certificate's key (PEM)"),
+        option("ssh-host", "SSH_HOST", "An SSH host, or an alias from ~/.ssh/config, to tunnel through"),
+        Arg { takes: .Port, ..option("ssh-port", "SSH_PORT", "") },
+        option("ssh-user", "SSH_USER", ""),
+        option("ssh-key", "SSH_KEY", "A private key for the tunnel"),
+        Arg { many: true, ..option("option", "KEY=VALUE", "A driver option, key=value; an empty value removes it. Repeatable") },
+        Arg { takes: choices(["none", "local", "development", "staging", "production"]), ..option("tag", "TAG", "none, local, development, staging or production") },
+        Arg { takes: choices(["by-tag", "off", "confirm", "read-only"]), ..option("safety", "SAFETY", "by-tag, off, confirm or read-only") },
+        flag("password-stdin", "Read the password from the first line of standard input"),
+        flag("no-save-password", "Don't keep the password in the system credential store"),
+    ]
+    [Arg { group: "fields", ..a.clone() } for a in list]
+}
+
+fn joined(first: Vec<Arg>, middle: Vec<Arg>, last: Arg) -> Vec<Arg> {
+    let out = first.clone()
+    for a in middle { out.push(a.clone()) }
+    out.push(last.clone())
+    out
+}
+
+fn connection_commands() -> Vec<Cmd> {
+    [
+        Cmd { name: "list", alias: "ls", about: "List saved connections", args: [json()] },
+        Cmd { name: "show", about: "Show a saved connection's settings", args: [positional("connection", "CONNECTION", ""), json()] },
+        Cmd {
+            name: "add", about: "Save a new connection"
+            args: joined([
+                Arg { id: "url", value: "URL", help: "A URL or file path to fill the settings from" },
+                option("name", "NAME", "The name shown in the list (default: database @ host, or the file's name)"),
+            ], fields(), flag("test", "Connect before saving, and save only if that works"))
+        },
+        Cmd {
+            name: "edit", about: "Change a saved connection"
+            args: joined([
+                positional("connection", "CONNECTION", ""),
+                option("url", "URL", "Replace the settings with a URL's; flags still apply on top"),
+                option("name", "NAME", "A new name"),
+            ], fields(), Arg { conflicts: "no-save-password", ..flag("save-password", "Keep the password in the system credential store again") })
+        },
+        Cmd { name: "remove", alias: "rm", about: "Delete a saved connection, its saved password, and its place in projects", args: [positional("connection", "CONNECTION", "")] },
+        Cmd { name: "test", about: "Connect, and report the server and how long it took", args: [target()] },
+    ]
+}
+
+fn project_commands() -> Vec<Cmd> {
+    let project = positional("project", "PROJECT", "")
+    let members = Arg { many: true, ..positional("connections", "CONNECTIONS", "") }
+    [
+        Cmd { name: "list", alias: "ls", about: "List projects", args: [json()] },
+        Cmd { name: "show", about: "Show a project and its connections", args: [project.clone(), json()] },
+        Cmd {
+            name: "create", about: "Create a project from saved connections"
+            args: [positional("name", "NAME", ""), Arg { help: "Saved connections, by name or id, in the order they open", ..members.clone() }]
+        },
+        Cmd { name: "add", about: "Add connections to a project", args: [project.clone(), members.clone()] },
+        Cmd { name: "remove", about: "Take connections out of a project; they stay saved", args: [project.clone(), members] },
+        Cmd { name: "rename", about: "Rename a project", args: [project.clone(), positional("name", "NAME", "")] },
+        Cmd { name: "delete", about: "Delete a project and its saved tabs; its connections stay saved", args: [project] },
+    ]
+}
+
+fn query_args() -> Vec<Arg> {
+    let formats: Vec<Choice> = [
+        Choice { name: "table", help: "Aligned columns, for reading" },
+        Choice { name: "csv" },
+        Choice { name: "tsv" },
+        Choice { name: "json", help: "An array of objects, values as strings and NULL as null" },
+        Choice { name: "jsonl", help: "One object a line" },
+        Choice { name: "markdown" },
+    ]
+    let list: Vec<Arg> = [
+        positional("connection", "CONNECTION", TARGET),
+        Arg { id: "sql", value: "SQL", help: "What to run. Without it, it is read from --file or standard input", hyphen: true },
+        Arg { short: "f", takes: .File, conflicts: "sql", ..option("file", "FILE", "Read what to run from a file") },
+        Arg { takes: .Choice(formats), default: "table", ..option("format", "FORMAT", "") },
+        Arg { takes: .Count, default: "10000", ..option("max-rows", "MAX_ROWS", "The most rows to keep") },
+        Arg { short: "y", ..flag("yes", "Run statements that write on a connection that asks first") },
+    ]
+    [Arg { group: "query", ..a.clone() } for a in list]
+}
+
+fn mcp_args() -> Vec<Arg> {
+    let list: Vec<Arg> = [
+        Arg { short: "c", many: true, ..option("connection", "CONNECTION", "Offer only this saved connection, by name or id. Repeatable; with neither this nor --project, every saved connection is offered") },
+        Arg { short: "p", many: true, ..option("project", "PROJECT", "Offer only this project's connections. Repeatable") },
+        flag("allow-writes", "Add an `execute` tool that runs statements that write, on connections whose safety is off"),
+        Arg { takes: .Count, default: "1000", ..option("max-rows", "MAX_ROWS", "The most rows a query may return to the assistant") },
+        Arg { takes: .Count, default: "60", ..option("timeout", "TIMEOUT", "Seconds a statement may run before it is cancelled") },
+    ]
+    [Arg { group: "mcp", ..a.clone() } for a in list]
+}
+
+/// Every command, with the `help` command and the `--help` option each of them has.
+pub fn commands() -> Cmd {
+    with_help(Cmd {
+        name: "shokai"
+        about: "Shōkai — a database client for PostgreSQL, MySQL, SQL Server, SQLite, DuckDB, ClickHouse, MongoDB and Redis"
+        after: AFTER_HELP
+        args: [Arg { id: "target", value: "TARGET", help: "A URL or file to open in the app" }]
+        subs: [
+            Cmd { name: "connection", alias: "conn", about: "Saved connections: list, add, edit, test and remove them", subs: connection_commands() },
+            Cmd { name: "project", about: "Projects: named sets of connections that open together", subs: project_commands() },
+            Cmd { name: "query", alias: "q", about: "Run SQL, or the engine's own commands, and print the result", args: query_args() },
+            Cmd { name: "tables", about: "List a connection's tables, views and other objects", args: [target(), option("schema", "SCHEMA", "Only objects in this schema"), json()] },
+            Cmd { name: "describe", about: "Show a table's columns, indexes and foreign keys", args: [target(), positional("table", "TABLE", "The table, as `name` or `schema.name`"), json()] },
+            Cmd { name: "databases", about: "List the other databases on a connection's server", args: [target()] },
+            Cmd { name: "mcp", about: "Serve saved connections to AI assistants over MCP, on stdin and stdout", args: mcp_args() },
+            Cmd { name: "install-cli", about: "Put the `shokai` command on your PATH (also in the app's Preferences)" },
+            Cmd { name: "uninstall-cli", about: "Take the `shokai` command off your PATH" },
+        ]
+    }, true)
+}
+
+fn with_help(c: Cmd, top: bool) -> Cmd {
+    let args = c.args.clone()
+    // A page with descriptions of an option's values has a shorter one next to it.
+    let longer = args.any { a => a.described() }
+    args.push(Arg { short: "h", takes: .Help, ..flag("help", if longer { "Print help (see more with '--help')" } else { "Print help" }) })
+    if top { args.push(Arg { short: "V", takes: .Version, ..flag("version", "Print version") }) }
+    let subs = [with_help(s, false) for s in c.subs]
+    if subs.len() > 0 {
+        let which = Arg { id: "command", value: "COMMAND", help: "Print help for the subcommand(s)", many: true }
+        subs.push(Cmd { name: "help", about: "Print this message or the help of the given subcommand(s)", args: [which] })
+    }
+    Cmd { args, subs, ..c.clone() }
+}
+
+/// Whether its values have descriptions of their own.
+fn Arg.described(a: Arg) -> bool { a.takes is .Choice(list) && list.any { c => c.help != "" } }
+fn Arg.is_option(a: Arg) -> bool { a.long != "" }
+fn Arg.takes_value(a: Arg) -> bool { !(a.takes is .Nothing || a.takes is .Help || a.takes is .Version) }
+
+fn Cmd.positionals(c: Cmd) -> Vec<Arg> { [a.clone() for a in c.args if !a.is_option()] }
+fn Cmd.arg(c: Cmd, id: str) -> Option<Arg> { c.args.find { a => a.id == id } }
+fn Cmd.sub(c: Cmd, name: str) -> Option<Cmd> { c.subs.find { s => s.name == name || (s.alias == name && name != "") } }

@@ -1,0 +1,42 @@
+/// A fast, native database client for PostgreSQL, MySQL, SQL Server, SQLite, DuckDB, ClickHouse,
+/// MongoDB and Redis, with a command line and an MCP server.
+Package {
+    name: "shokai"
+    entry: "shokai.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "svg" }
+    ]
+    ffi: Ffi {
+        symbols: ["shk_*"]
+        common: Link {
+            c_sources: [
+                "native/shk.c",
+                "native/net.c",
+                "native/charset.c",
+                "native/assets.c",
+                "native/ssh.c",
+                "native/sqlite.c",
+                "native/term.c",
+                "native/duck.c",
+                "native/dns.c",
+                "native/session.c",
+                "native/run.c",
+                "native/watch.c",
+            ]
+            include_dirs: ["native"]
+            c_flags: ["-std=gnu2x", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["ssl", "crypto", "sqlite3", "duckdb", "resolv"]
+        }
+        macos: Link {
+            c_sources: ["native/keychain_macos.c"]
+            frameworks: ["CoreFoundation", "Security"]
+        }
+        windows: Link {
+            c_sources: ["native/credentials_windows.c"]
+            libs: ["advapi32"]
+        }
+    }
+}

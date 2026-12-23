@@ -1,0 +1,503 @@
+/// The statements mongosh takes, `db.users.find({…}).sort({…})`, taken apart. Arguments are JSON5
+/// with the shell's `ObjectId("…")`-style helpers.
+namespace db
+
+pub struct ShellCall { pub name: str, pub args: Vec<Bson> }
+
+pub enum ShellStatement {
+    Show(str)
+    Use(str)
+    /// `db.method(…)`.
+    Database(ShellCall)
+    /// `db.collection.method(…)`, and what is chained after it.
+    Collection { name: str, call: ShellCall, chain: Vec<ShellCall> }
+}
+
+/// Commands `runCommand` can run without changing anything.
+priv const READ_COMMANDS: [str; 31] = [
+    "find", "count", "distinct", "listCollections", "listIndexes", "listDatabases", "dbStats",
+    "collStats", "dataSize", "serverStatus", "buildInfo", "buildinfo", "hello", "isMaster",
+    "ismaster", "ping", "connectionStatus", "hostInfo", "getParameter", "getCmdLineOpts", "getLog",
+    "explain", "currentOp", "usersInfo", "rolesInfo", "replSetGetStatus", "replSetGetConfig",
+    "validate", "top", "listCommands", "whatsmyuri",
+]
+
+pub fn ShellStatement.writes(s: ShellStatement) -> bool {
+    match s {
+        .Show(_) | .Use(_) => false
+        .Database(call) => {
+            if base.among(call.name, ["getName", "getCollectionNames", "stats"]) { return false }
+            if !base.among(call.name, ["runCommand", "adminCommand"]) || call.args.len() == 0 { return true }
+            match call.args[0] {
+                .Doc(command) => command.fields.len() == 0 || !base.among(command.fields[0].name, READ_COMMANDS)
+                _ => true
+            }
+        }
+        .Collection { call, .. } => {
+            if call.name == "aggregate" { return call.args.len() > 0 && pipeline_writes(call.args[0]) }
+            !base.among(call.name, ["find", "findOne", "countDocuments", "count", "estimatedDocumentCount", "distinct", "getIndexes", "stats"])
+        }
+    }
+}
+
+/// Whether an aggregation writes its results somewhere.
+priv fn pipeline_writes(pipeline: Bson) -> bool {
+    let .Array(stages) = pipeline else { return false }
+    for stage in stages { if stage is .Doc(d) && (d.has("$$out") || d.has("$$merge")) { return true } }
+    false
+}
+
+/// The statement, for a message.
+pub fn ShellStatement.what(s: ShellStatement) -> str {
+    match s {
+        .Show(what) => "show $what"
+        .Use(name) => "use $name"
+        .Database(call) => "db.${call.name}() writes"
+        .Collection { name, call, .. } => "db.$name.${call.name}() writes"
+    }
+}
+
+/// How many bytes of whitespace are at a place: 0 for none.
+priv fn blank_at(s: str, at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let b = s.byte(at)
+    if b < 128 { return if b >= 9 && b <= 13 || b == 32 { 1 } else { 0 } }
+    let c = std.text.decode_char(s, at)
+    if std.text.is_whitespace(c.c) { c.len } else { 0 }
+}
+priv fn after_blank(s: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        let n = blank_at(s, at)
+        if n == 0 { return at }
+        at += n
+    }
+}
+priv fn char_at(s: str, at: u64) -> u8 { if at < s.len() { s.byte(at) } else { 0 } }
+
+/// Where a quoted string that starts at `start` ends, past its quote.
+priv fn skip_string(s: str, start: u64) -> u64 fails { base.Fault } {
+    let quote = s.byte(start)
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' { i += 2 } else if b == quote { return i + 1 } else { i += 1 }
+    }
+    fail base.Fault { msg: "a string isn't closed: ${s[start..]}" }
+}
+
+/// Where a regex literal, `/…/flags`, that starts at `start` ends.
+priv fn skip_regex(s: str, start: u64) -> u64 fails { base.Fault } {
+    let i = start + 1
+    let class = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' { i += 1 } else if b == '[' { class = true } else if b == ']' { class = false } else if b == '/' && !class {
+            return std.text.skip_bytes(s, i + 1) { c => std.text.is_ascii_alpha(c) }
+        } else if b == '\n' { break }
+        i += 1
+    }
+    fail base.Fault { msg: "a regular expression isn't closed" }
+}
+
+/// Whether a `/` after this text starts a regex rather than dividing: where a value is expected.
+priv fn regex_allowed(before: str) -> bool {
+    let text = before.trim_end()
+    text == "" || std.text.contains("([{,:=!&|?", base.tail(text, std.text.char_start_before(text, text.len())))
+}
+
+/// Splits the editor's text into statements: at `;`, and at line ends outside brackets unless the
+/// next line goes on with `.method()`. Comments are dropped.
+pub fn split_shell(text: str) -> Vec<str> fails { base.Fault } {
+    let statements: Vec<str> = []
+    let current = ""
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let next = char_at(text, i + 1)
+        if c == '"' || c == '\'' || c == '`' {
+            let end = skip_string(text, i)?
+            current.push(text[i..end])
+            i = end
+            continue
+        }
+        if c == '/' && next == '/' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            i += 2
+            while i + 1 < text.len() && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            i += 2
+            current.push(" ")
+            continue
+        }
+        if c == '/' && regex_allowed(current) {
+            let end = skip_regex(text, i)?
+            current.push(text[i..end])
+            i = end
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' { depth -= 1 }
+        if depth <= 0 {
+            let ends = c == ';' || c == '\n' && !(char_at(text, after_blank(text, i)) == '.' || current.trim_end().ends_with("."))
+            if ends {
+                statements.push(current.trim())
+                current = ""
+                i += 1
+                continue
+            }
+        }
+        let end = i + std.text.decode_char(text, i).len
+        current.push(text[i..end])
+        i = end
+    }
+    statements.push(current.trim())
+    [s.clone() for s in statements if s != ""]
+}
+
+/// Where the name that starts at `at` ends; `at` itself when there is none.
+priv fn name_end(s: str, from: u64) -> u64 {
+    if from >= s.len() || std.text.is_ascii_digit(s.byte(from)) { return from }
+    let at = from
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !(c.c == '_' || c.c == '$' || std.text.is_alphanumeric(c.c)) { break }
+        at += c.len
+    }
+    at
+}
+
+/// Where the bracketed text that opens at `start` ends, past its closer.
+priv fn closing(s: str, start: u64) -> u64 fails { base.Fault } {
+    let depth: u64 = 0
+    let i = start
+    // The last character that counts, which says whether a `/` starts a regex.
+    let before = ""
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\'' || c == '`' {
+            i = skip_string(s, i)?
+            before = "\""
+            continue
+        }
+        if c == '/' && regex_allowed(before) && char_at(s, i + 1) != '/' && char_at(s, i + 1) != '*' {
+            i = skip_regex(s, i)?
+            before = "/"
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        let end = i + std.text.decode_char(s, i).len
+        if blank_at(s, i) == 0 { before = base.part(s, i, end) }
+        i = end
+    }
+    fail base.Fault { msg: "a bracket isn't closed" }
+}
+
+priv fn unknown_statement(text: str) -> base.Fault {
+    base.Fault { msg: "not a statement this editor knows: $text\nTry db.collection.find({…}), db.runCommand({…}), show collections or use db" }
+}
+
+/// Takes apart `show dbs`, `use app`, `db.users.find({…}).limit(5)`,
+/// `db.getCollection("users").find()` and `db.runCommand({…})`.
+pub fn parse_shell(statement: str) -> ShellStatement needs { base.C } fails { base.Fault } {
+    let trimmed = statement.trim()
+    let text = trimmed[..std.text.rskip_bytes(trimmed, trimmed.len()) { b => b == ';' }].clone().trim()
+    let words = std.text.split_whitespace(text)
+    if words.len() == 2 && words[0] == "show" { return .Show(std.text.ascii_lower_str(words[1])) }
+    if words.len() == 2 && words[0] == "use" { return .Use(words[1].trim_matches("\"'")) }
+    let unknown = unknown_statement(text)
+    if !text.starts_with("db") { fail unknown }
+    let at: u64 = 2
+    let path: Vec<str> = []
+    let called: Option<str> = .None
+    let call = ShellCall { name: "", args: [] }
+    while call.name == "" {
+        at = after_blank(text, at)
+        let c = char_at(text, at)
+        if c == '.' {
+            let from = after_blank(text, at + 1)
+            let to = name_end(text, from)
+            if to == from { fail unknown.clone() }
+            let name = base.part(text, from, to)
+            at = after_blank(text, to)
+            if char_at(text, at) != '(' { path.push(name); continue }
+            let args = call_args(text, mut at)?
+            if name == "getCollection" && path.len() == 0 && called is .None {
+                if args.len() > 0 && args[0] is .Str(target) {
+                    called = .Some(target.clone())
+                    continue
+                }
+                fail base.Fault { msg: "getCollection takes the collection's name, as a string" }
+            }
+            call = ShellCall { name, args }
+        } else if c == '[' {
+            let from = after_blank(text, at + 1)
+            if char_at(text, from) != '"' && char_at(text, from) != '\'' { fail unknown.clone() }
+            let to = skip_string(text, from)?
+            if read_json5(base.part(text, from, to))? is .Str(name) { path.push(name.clone()) }
+            at = after_blank(text, to)
+            if char_at(text, at) != ']' { fail unknown.clone() }
+            at += 1
+        } else {
+            fail unknown.clone()
+        }
+    }
+    let chain: Vec<ShellCall> = []
+    loop {
+        at = after_blank(text, at)
+        if at >= text.len() { break }
+        if char_at(text, at) != '.' { fail unknown.clone() }
+        let from = after_blank(text, at + 1)
+        let to = name_end(text, from)
+        at = after_blank(text, to)
+        if to == from || char_at(text, at) != '(' { fail unknown.clone() }
+        chain.push(ShellCall { name: base.part(text, from, to), args: call_args(text, mut at)? })
+    }
+    if called is .Some(first) { path.insert(0, first.clone()) ?? {} }
+    if path.len() > 0 { return .Collection { name: std.text.join(path, "."), call, chain } }
+    if chain.len() > 0 { fail base.Fault { msg: "db.${call.name}() takes nothing after it" } }
+    .Database(call)
+}
+
+/// The arguments of a call whose `(` is at `at`.
+priv fn call_args(s: str, mut at: u64) -> Vec<Bson> needs { base.C } fails { base.Fault } {
+    let from = at + 1
+    at = closing(s, at)?
+    shell_values(base.part(s, from, at - 1))?
+}
+
+/// Comma-separated JSON5 values with the shell's helpers.
+priv fn shell_values(text: str) -> Vec<Bson> needs { base.C } fails { base.Fault } {
+    if text.trim() == "" { return [] }
+    let read = json5_list(text, "couldn't read the arguments: $text")?
+    let out: Vec<Bson> = []
+    for v in read { out.push(json_to_bson(v)?) }
+    out
+}
+
+priv fn json5_list(text: str, what: str) -> Vec<Json> needs { base.C } fails { base.Fault } {
+    match (try read_json5("[${plain_json5(text)?}]")) {
+        .Ok(.Arr(items)) => items.clone()
+        .Ok(_) => []
+        .Err(e) => fail e.context(what)
+    }
+}
+
+/// Rewrites the shell's helpers and regex literals as Extended JSON, which JSON5 can then read:
+/// `ObjectId("…")` becomes `{"$$oid": "…"}`.
+priv fn plain_json5(text: str) -> str needs { base.C } fails { base.Fault } {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let next = char_at(text, i + 1)
+        if c == '"' || c == '\'' {
+            let end = skip_string(text, i)?
+            out.push(text[i..end])
+            i = end
+            continue
+        }
+        if c == '/' && next != '/' && next != '*' && regex_allowed(out) {
+            let end = skip_regex(text, i)?
+            let (pattern, flags) = base.rcut(base.part(text, i + 1, end), "/") ?? ("", "")
+            out.push("{\"$$regularExpression\":{\"pattern\":${json_text(pattern)},\"options\":${json_text(sorted_letters(flags))}}}")
+            i = end
+            continue
+        }
+        let one = std.text.decode_char(text, i)
+        if !(one.c == '_' || one.c == '$' || std.text.is_alphabetic(one.c)) {
+            out.push(text[i..i + one.len])
+            i += one.len
+            continue
+        }
+        let end = name_end(text, i)
+        let word = base.part(text, i, end)
+        let after = end
+        // `new Date(…)` is `Date(…)`.
+        if word == "new" {
+            let from = after_blank(text, end)
+            after = name_end(text, from)
+            if after > from { word = base.part(text, from, after) }
+        }
+        let paren = after_blank(text, after)
+        if char_at(text, paren) == '(' && is_helper(word) {
+            i = closing(text, paren)?
+            out.push(shell_helper(word, base.part(text, paren + 1, i - 1))?)
+        } else {
+            out.push(text[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+priv fn is_helper(word: str) -> bool {
+    base.among(word, [
+        "ObjectId", "ISODate", "Date", "NumberLong", "Long", "NumberInt", "Int32", "NumberDecimal",
+        "Decimal128", "Double", "UUID", "Timestamp",
+    ])
+}
+
+/// One of the shell's helpers as Extended JSON.
+priv fn shell_helper(name: str, inner: str) -> str needs { base.C } fails { base.Fault } {
+    let args: Vec<Json> = if inner.trim() == "" { [] } else { json5_list(inner, "couldn't read $name($inner)")? }
+    // A number or a string, as text.
+    let first: Option<str> = if args.len() == 0 { .None } else { match args[0] { .Str(s) => .Some(s.clone()), _ => args[0].number_text() } }
+    let wrap = match name {
+        "NumberLong" | "Long" => "$$numberLong"
+        "NumberInt" | "Int32" => "$$numberInt"
+        "NumberDecimal" | "Decimal128" => "$$numberDecimal"
+        "Double" => "$$numberDouble"
+        "UUID" => "$$uuid"
+        _ => ""
+    }
+    if wrap != "" {
+        let .Some(text) = first else { fail base.Fault { msg: "$name() takes a ${if name == "UUID" { "UUID" } else { "number" }}" } }
+        return "{\"$wrap\":${json_text(text)}}"
+    }
+    if name == "ObjectId" {
+        let id = match first { .Some(hex) => hex.clone(), .None => new_object_id()? }
+        return "{\"$$oid\":${json_text(id)}}"
+    }
+    if name == "Timestamp" {
+        if args.len() > 1 && args[0] is .Int(t) && args[1] is .Int(i) && t >= 0 && i >= 0 {
+            return "{\"$$timestamp\":{\"t\":$t,\"i\":$i}}"
+        }
+        fail base.Fault { msg: "Timestamp() takes seconds and an increment" }
+    }
+    let ms: i64 = (base.C.unix_nanos() / 1_000_000).to_i64()
+    if args.len() == 0 { return "{\"$$date\":${json_text(rfc3339(ms) ?? "")}}" }
+    match args[0] {
+        .Int(n) => "{\"$$date\":{\"$$numberLong\":\"$n\"}}"
+        .UInt(_) | .Float(_) => "{\"$$date\":{\"$$numberLong\":\"0\"}}"
+        .Str(s) => "{\"$$date\":${json_text(whole_date(s))}}"
+        _ => fail base.Fault { msg: "$name() takes a date, such as \"2024-01-02T03:04:05Z\"" }
+    }
+}
+
+/// `2024-01-02` and `2024-01-02T03:04:05` as full RFC 3339 times in UTC.
+priv fn whole_date(date: str) -> str {
+    let text = date.trim()
+    if text.len() == 10 { return "${text}T00:00:00Z" }
+    let time = if text.len() > 11 && text.is_char_boundary(11) { base.tail(text, 11) } else { "" }
+    if text.ends_with("Z") || text.ends_with("z") || time.contains("+") || time.contains("-") { text } else { "${text}Z" }
+}
+
+/// A date as people write it: RFC 3339, or just the day.
+priv fn read_date(text: str) -> Option<i64> {
+    if text.len() < 5 || text.byte(4) != '-' { return .None }
+    for i in 0..4 { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    read_rfc3339(whole_date(text))
+}
+
+/// Reads a value typed in the editor or a cell: Extended JSON or JSON5, with the shell's helpers.
+/// `None` when it isn't one.
+pub fn read_shell_value(text: str) -> Option<Bson> needs { base.C } {
+    (try { json_to_bson(read_json5(plain_json5(text)?)?)? }).ok()
+}
+
+/// What a cell's new text holds, read in the type the field had: a string stays a string, a
+/// number keeps its kind of number. A new field, or one whose text doesn't fit its type, is read
+/// as Extended JSON, or else kept as a string.
+pub fn read_cell(text: str, current: Option<Bson>) -> Bson needs { base.C } {
+    let trimmed = text.trim()
+    let number: Option<i64> = base.parse_i64(base.after(trimmed, "+") ?? trimmed.clone())
+    match current ?? .Null {
+        .Str(_) => return .Str(text.clone())
+        .Int32(_) => if number is .Some(n) { return if n >= -2_147_483_648 && n <= 2_147_483_647 { .Int32(n.to_i32()) } else { .Int64(n) } }
+        .Int64(_) => if number is .Some(n) { return .Int64(n) }
+        .Double(_) => if (try std.num.parse_f64(trimmed)).ok() is .Some(n) { return .Double(n) }
+        .Decimal(_) => if (try std.num.parse_f64(trimmed)).ok() is .Some(_) && (try read_decimal(trimmed)).ok() is .Some(bytes) { return .Decimal(bytes.clone()) }
+        .ObjectId(_) => if (try read_object_id(trimmed)).ok() is .Some(id) { return .ObjectId(id.clone()) }
+        .Date(_) => if read_date(trimmed) is .Some(ms) { return .Date(ms) }
+        _ => {}
+    }
+    read_shell_value(text) ?? .Str(text.clone())
+}
+
+/// The values a filter's text may stand for: what it reads as, an ObjectId for 24 hex digits, a
+/// date for a date, and always the text itself, so a filter matches the field whichever of them
+/// it holds.
+pub fn candidates(text: str) -> Vec<Bson> needs { base.C } {
+    let values: Vec<Bson> = []
+    let trimmed = text.trim()
+    if read_shell_value(trimmed) is .Some(value) {
+        let same = match value { .Str(s) => s == text, _ => false }
+        if !same { values.push(value.clone()) }
+    }
+    if trimmed.len() == 24 && (try read_object_id(trimmed)).ok() is .Some(id) { values.push(.ObjectId(id.clone())) }
+    if read_date(trimmed) is .Some(ms) { values.push(.Date(ms)) }
+    values.push(.Str(text.clone()))
+    values
+}
+
+/// Text with what a regular expression reads specially escaped.
+priv fn escape_regex(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        if std.text.contains("\\^$$.|?*+()[]{}/-#", std.text.from_scalar(text.byte(i).to_u32())) { out.push("\\") }
+        let end = i + 1
+        if text.is_char_boundary(i) {
+            while !text.is_char_boundary(end) { end += 1 }
+            out.push(text[i..end])
+        }
+    }
+    out
+}
+
+/// A match for a pattern, ignoring case.
+priv fn pattern_match(pattern: str) -> Bson { .Doc(bson1("$$regex", .Str(pattern.clone())).with("$$options", .Str("i"))) }
+
+/// `field` compared with each value the text may stand for.
+priv fn either(column: str, op: str, text: str) -> BsonDoc needs { base.C } {
+    let clauses: Vec<Bson> = [.Doc(bson1(column, .Doc(bson1(op, v.clone())))) for v in candidates(text)]
+    if clauses.len() == 1 && clauses[0] is .Doc(one) { one.clone() } else { bson1("$$or", .Array(clauses)) }
+}
+
+/// A `find` filter for a page's filters and condition.
+pub fn filter_document(filters: Vec<Filter>, condition: Option<str>) -> BsonDoc needs { base.C } fails { base.Fault } {
+    let clauses: Vec<BsonDoc> = []
+    for f in filters {
+        let escaped = escape_regex(f.value)
+        clauses.push(match f.op {
+            .Eq => bson1(f.column, .Doc(bson1("$$in", .Array(candidates(f.value)))))
+            .Ne => bson1(f.column, .Doc(bson1("$$nin", .Array(candidates(f.value)))))
+            .Lt => either(f.column, "$$lt", f.value)
+            .Le => either(f.column, "$$lte", f.value)
+            .Gt => either(f.column, "$$gt", f.value)
+            .Ge => either(f.column, "$$gte", f.value)
+            .Contains => bson1(f.column, pattern_match(escaped))
+            .NotContains => bson1(f.column, .Doc(bson1("$$not", pattern_match(escaped))))
+            .StartsWith => bson1(f.column, pattern_match("^$escaped"))
+            .EndsWith => bson1(f.column, pattern_match("$escaped$$"))
+            .In => {
+                let values: Vec<Bson> = []
+                for one in f.value.split(",") { if one.trim() != "" { for v in candidates(one.trim()) { values.push(v.clone()) } } }
+                bson1(f.column, .Doc(bson1("$$in", .Array(values))))
+            }
+            .IsNull => bson1(f.column, .Null)
+            .IsNotNull => bson1(f.column, .Doc(bson1("$$ne", .Null)))
+        })
+    }
+    let own = (condition ?? "").trim()
+    if own != "" {
+        if read_shell_value(own) is .Some(.Doc(d)) { clauses.push(d.clone()) } else {
+            fail base.Fault { msg: "a condition is a filter document, such as { age: { $$gt: 30 } }" }
+        }
+    }
+    if clauses.len() == 0 { return BsonDoc {} }
+    if clauses.len() == 1 { return clauses[0].clone() }
+    bson1("$$and", .Array([.Doc(c.clone()) for c in clauses]))
+}
+
+/// The name mongosh gives an index: `email_1`, `a_1_b_-1`.
+pub fn index_name(keys: BsonDoc) -> str {
+    std.text.join([match f.value { .Str(kind) => "${f.name}_$kind", _ => "${f.name}_${bson_number(f.value)}" } for f in keys.fields], "_")
+}

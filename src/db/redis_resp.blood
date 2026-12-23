@@ -1,0 +1,259 @@
+/// RESP, the protocol of Redis: commands as lists of byte strings, answered with values. Version 3
+/// says what is a map or a set, which shows better; servers before Redis 6 only speak version 2.
+namespace db
+
+/// A server's reply, or a part of one.
+enum RdValue {
+    Nil
+    Int(i64)
+    Double(f64)
+    Bool(bool)
+    /// Bytes, which are text more often than not.
+    Bulk(Vec<u8>)
+    /// Text of the server's own, such as `OK`.
+    Text(str)
+    /// An error, `CODE and the rest`.
+    Error(str)
+    List(Vec<RdValue>)
+    Set(Vec<RdValue>)
+    Map(Vec<RdPair>)
+}
+
+struct RdPair { key: RdValue, value: RdValue }
+
+/// Commands to send in one go.
+struct RdPipe { bytes: Vec<u8> = [], count: u64 = 0 }
+
+fn RdPipe.arg(mut p: RdPipe, bytes: [u8]) {
+    p.bytes.push_str("$$${bytes.len()}\r\n")
+    p.bytes.push_bytes(bytes)
+    p.bytes.push_str("\r\n")
+}
+
+/// Begins a command of `len` arguments, its name included.
+fn RdPipe.begin(mut p: RdPipe, len: u64) {
+    p.bytes.push_str("*$len\r\n")
+    p.count += 1
+}
+
+fn RdPipe.cmd(mut p: RdPipe, words: [str]) {
+    p.begin(words.len())
+    for w in words { p.arg(w) }
+}
+
+/// A command about a key, whose name may be any bytes.
+fn RdPipe.about(mut p: RdPipe, name: str, key: [u8], rest: [str]) {
+    p.begin(rest.len() + 2)
+    p.arg(name)
+    p.arg(key)
+    for w in rest { p.arg(w) }
+}
+
+priv fn rd_garbled(what: str) -> base.Fault { base.Fault { msg: "the server sent something that isn't Redis's protocol: $what" } }
+
+priv fn rd_line(mut n: base.Net) -> str needs { base.C } fails { base.Fault } {
+    let line = n.until('\n')?
+    if line.ends_with("\r") { base.part(line, 0, line.len() - 1) } else { line }
+}
+
+priv fn rd_count(text: str) -> i64 fails { base.Fault } {
+    match base.parse_i64(text) { .Some(v) => v, .None => fail rd_garbled("a length of $text") }
+}
+
+/// Reads one value. `depth` keeps a hostile server from nesting them without end.
+fn rd_read(mut n: base.Net, depth: u64) -> RdValue needs { base.C } fails { base.Fault } {
+    if depth > 100 { fail rd_garbled("values nested too deep") }
+    loop {
+        let kind = n.u8()?
+        let line = rd_line(mut n)?
+        match kind {
+            '+' => return .Text(line)
+            '-' => return .Error(line)
+            ':' => return .Int(rd_count(line)?)
+            '_' => return .Nil
+            '#' => return .Bool(line == "t")
+            ',' => match base.parse_f64(line) { .Some(v) => return .Double(v), .None => fail rd_garbled("a number of $line") }
+            '(' => return .Text(line)
+            '$' | '=' | '!' => {
+                let len = rd_count(line)?
+                if len < 0 { return .Nil }
+                let bytes = n.bytes(len.to_u64())?
+                n.skip(2)?
+                if kind == '$' { return .Bulk(bytes) }
+                let text = std.text.from_utf8_lossy(bytes)
+                // Text says first how it is written: `txt:`.
+                if kind == '=' { return .Text(if text.len() >= 4 { base.tail(text, 4) } else { text }) }
+                return .Error(text)
+            }
+            '*' | '~' | '>' | '%' | '|' => {
+                let len = rd_count(line)?
+                if len < 0 { return .Nil }
+                if kind == '%' || kind == '|' {
+                    let pairs: Vec<RdPair> = []
+                    for _ in 0..len.to_u64() {
+                        let key = rd_read(mut n, depth + 1)?
+                        pairs.push(RdPair { key, value: rd_read(mut n, depth + 1)? })
+                    }
+                    // Notes about the value that follows are left out.
+                    if kind == '|' { continue }
+                    return .Map(pairs)
+                }
+                let items: Vec<RdValue> = []
+                for _ in 0..len.to_u64() { items.push(rd_read(mut n, depth + 1)?) }
+                // So is what the server says without being asked.
+                if kind == '>' { continue }
+                return if kind == '~' { .Set(items) } else { .List(items) }
+            }
+            _ => fail rd_garbled("a value that starts with byte $kind")
+        }
+    }
+}
+
+/// The first error in a value, however deep.
+fn RdValue.error(v: RdValue) -> Option<str> {
+    match v {
+        .Error(text) => return .Some(text.clone())
+        .List(items) | .Set(items) => { for i in items { if i.error() is .Some(e) { return .Some(e) } } }
+        .Map(pairs) => {
+            for p in pairs {
+                if p.key.error() is .Some(e) { return .Some(e) }
+                if p.value.error() is .Some(e) { return .Some(e) }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// The items of a list or a set.
+fn RdValue.items(v: RdValue) -> Option<Vec<RdValue>> {
+    match v { .List(items) | .Set(items) => .Some(items.clone()), _ => .None }
+}
+
+/// A single value as text, `None` for nil. Nested ones come back as JSON.
+fn RdValue.text(v: RdValue) -> Option<str> {
+    match v {
+        .Nil => .None
+        .Int(n) => .Some("$n")
+        .Double(f) => .Some(rd_float(f))
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Bulk(bytes) => .Some(rd_display(bytes))
+        .Text(text) => .Some(text.clone())
+        .Error(text) => .Some("(error) $text")
+        _ => .Some(v.json())
+    }
+}
+
+/// A value as JSON, with maps as objects and bytes that aren't text escaped.
+fn RdValue.json(v: RdValue) -> str {
+    match v {
+        .Nil => "null"
+        .Int(_) | .Bool(_) => v.text() ?? ""
+        .Double(f) => rd_json_float(f)
+        .List(items) | .Set(items) => {
+            let parts: Vec<str> = []
+            for i in items { parts.push(i.json()) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Map(pairs) => {
+            let parts: Vec<str> = []
+            for p in pairs { parts.push("${rd_quote(p.key.text() ?? "")}:${p.value.json()}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => rd_quote(v.text() ?? "")
+    }
+}
+
+fn rd_quote(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+/// A number with all its digits and no exponent.
+fn rd_float(v: f64) -> str {
+    let s = ""
+    s.push_f64_shortest_compact(v)
+    if std.f64.is_finite(v) { plain_number(s) } else { s }
+}
+
+/// A number in JSON, which shows that it isn't a whole one: `1.0`.
+fn rd_json_float(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "null" }
+    let s = ""
+    s.push_f64_shortest(v)
+    s
+}
+
+/// Bytes as text, with what isn't UTF-8 escaped as `redis-cli` does, `\xff`. A string cut at a
+/// byte limit keeps its last whole character.
+fn rd_display(bytes: [u8]) -> str {
+    if std.bytes.is_valid_utf8(bytes) { return std.text.from_utf8_lossy(bytes) }
+    // Cut inside a character: what comes before it is still text.
+    let end = bytes.len()
+    while end > 0 && bytes.len() - end < 3 && bytes[end - 1] & 0xc0 == 0x80 { end -= 1 }
+    if end > 0 {
+        let lead: u8 = bytes[end - 1]
+        let whole: u64 = if lead >= 0xf0 && lead < 0xf5 { 4 } else if lead >= 0xe0 && lead < 0xf0 { 3 } else if lead >= 0xc2 && lead < 0xe0 { 2 } else { 0 }
+        if bytes.len() - end + 1 < whole && std.bytes.is_valid_utf8(bytes[..end - 1]) { return std.text.from_utf8_lossy(bytes[..end - 1]) }
+    }
+    let out = ""
+    for b in bytes {
+        if b == '\\' { out.push("\\\\") }
+        else if b >= 0x20 && b < 0x7f { out.push_byte(b) }
+        else if b == '\n' { out.push("\\n") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '\t' { out.push("\\t") }
+        else { out.push("\\x${std.text.fmt_hex_u64(b.to_u64(), 2)}") }
+    }
+    out
+}
+
+/// Splits a command line into arguments the way `redis-cli` does: spaces separate them, double
+/// quotes take `\n`, `\"` and `\xff` escapes, and single quotes take their text as it is.
+fn rd_split(line: str) -> Vec<Vec<u8>> fails { base.Fault } {
+    let args: Vec<Vec<u8>> = []
+    let n = line.len()
+    let i: u64 = 0
+    loop {
+        while i < n && std.text.is_ascii_space(line.byte(i)) { i += 1 }
+        if i >= n { break }
+        let arg: Vec<u8> = []
+        let quote: u8 = line.byte(i)
+        if quote != '"' && quote != '\'' {
+            while i < n && !std.text.is_ascii_space(line.byte(i)) { arg.push(line.byte(i)); i += 1 }
+            args.push(arg)
+            continue
+        }
+        i += 1
+        loop {
+            if i >= n { fail base.Fault { msg: "unclosed quote in: $line" } }
+            let b: u8 = line.byte(i)
+            i += 1
+            if b == quote { break }
+            if b != '\\' { arg.push(b); continue }
+            if quote == '\'' {
+                // The one escape: a quote.
+                if i < n && line.byte(i) == '\'' { arg.push('\''); i += 1 } else { arg.push(b) }
+                continue
+            }
+            if i >= n { fail base.Fault { msg: "unclosed quote in: $line" } }
+            let e: u8 = line.byte(i)
+            i += 1
+            if e == 'x' {
+                let high = if i < n { hex(line.byte(i)) } else { 16 }
+                let low = if i + 1 < n { hex(line.byte(i + 1)) } else { 16 }
+                if high > 15 || low > 15 { fail base.Fault { msg: "bad escape \\x${base.clip(base.tail(line, i), 2)} in: $line" } }
+                arg.push(high * 16 + low)
+                i += 2
+            } else {
+                arg.push(if e == 'n' { '\n' } else if e == 'r' { '\r' } else if e == 't' { '\t' } else { e })
+            }
+        }
+        args.push(arg)
+    }
+    if args.len() == 0 { fail base.Fault { msg: "an empty command" } }
+    args
+}
+
+priv fn rd_words(line: str) -> Vec<str> fails { base.Fault } {
+    let out: Vec<str> = []
+    for a in rd_split(line)? { out.push(rd_display(a)) }
+    out
+}

@@ -1,0 +1,583 @@
+/// A notebook: cells of statements, each with its results. What is done to the cells is
+/// `logic.NotebookState`; this holds their editors and grids, runs them, and keeps the file.
+namespace note
+
+/// Where the cells were last drawn, which every message from the page carries: how far they can
+/// scroll depends on it, and only drawing knows it.
+@derive(Copy)
+pub struct Room {
+    pub w: f32 = 800.0
+    pub h: f32 = 600.0
+    /// How wide a character of the small code font is, for wrapping errors.
+    pub cell: f32 = 8.0
+}
+
+pub enum Msg {
+    Do { room: Room, what: Deed }
+    /// `room` is none for what the page didn't send, such as a timer.
+    Pen { room: Option<Room>, id: u64, m: pen.Msg }
+    Grid { room: Option<Room>, id: u64, m: sheet.Msg }
+    Aside { m: aside.Msg }
+    /// The delay after a change is over. Another change since makes it count for nothing.
+    SaveDue { generation: u64 }
+    /// Time to look whether something else wrote the file.
+    Watch
+    /// The menu over a grid.
+    Menu { m: look.MenuMsg }
+}
+
+/// What the buttons and keys of the page do.
+pub enum Deed {
+    Run { id: u64 }
+    Cancel { id: u64 }
+    Toggle { id: u64, what: logic.NotebookToggle }
+    /// The cell's button for the value panel.
+    Aside { id: u64 }
+    AddCell
+    AddBelow { id: u64 }
+    Remove { id: u64 }
+    OpenQuery { id: u64 }
+    /// Puts an earlier run's statements back, and runs them when `run`.
+    Load { id: u64, at: u64, run: bool }
+    Scroll { dy: f32 }
+    SlideDiff { id: u64, dx: f32 }
+}
+
+/// What a cell has on the page beside what the notebook keeps of it.
+pub struct Face {
+    pub id: u64
+    pub pen: pen.Pen
+    pub grid: sheet.Sheet = sheet.Sheet {}
+    pub shown: logic.ResultRows
+    /// Worked out when it is opened and when a run ends, since it reads both runs whole.
+    pub diff: Option<logic.NotebookDiff> = .None
+    pub diff_widths: Vec<f32> = []
+    pub diff_x: f32 = 0.0
+    /// `NotebookCell.loads` as last followed.
+    priv loads: u64 = 0
+}
+
+/// A run under way.
+priv struct Live {
+    ticket: u64
+    cell: u64
+    sql: str
+    /// A result has begun, which makes counts from other statements beside the point.
+    started: bool = false
+    affected: Option<u64> = .None
+}
+
+/// A cell waiting to hear whether it writes, or whether it may.
+priv struct Wait { number: u64, cell: u64, sql: str }
+
+/// The menu over a grid, and the value it is about.
+pub struct Menu { pub cell: u64, pub row: u64, pub col: u64, pub list: look.Menu }
+
+pub struct State {
+    /// The connection it is on, by its id.
+    pub on: str
+    pub book: logic.NotebookState
+    pub faces: Vec<Face> = []
+    /// Its own connection, so a cell can use what one before it set up, such as a temporary table.
+    pub conn: u64
+    pub y: f32 = 0.0
+    /// As the page was last drawn, for messages that come from elsewhere.
+    pub room: Room = Room {}
+    /// The cell to keep in sight until something else is done: the one that just took the focus.
+    pub follow: Option<u64> = .None
+    pub menu: Option<Menu> = .None
+    /// The value panel: what it shows, and the panel itself.
+    pub value: logic.ValuePanel = logic.ValuePanel {}
+    pub side: aside.Panel
+    priv lives: Vec<Live> = []
+    priv waits: Vec<Wait> = []
+    /// The numbers of a name asked for and of the question before deleting.
+    priv naming: u64 = 0
+    priv deleting: u64 = 0
+    /// `save_generation` when the file was last written.
+    priv written: u64 = 0
+    priv table_size: f32 = 13.0
+}
+
+pub fn State.title(s: State) -> str { s.book.name.clone() }
+/// A Lucide name.
+pub fn State.icon(s: State) -> str { "notebook-pen" }
+/// Whether it is waiting for the server, which its tab shows.
+pub fn State.busy(s: State) -> bool { s.book.is_busy() }
+/// Whether closing it would lose something, and what to ask first. The file has it all.
+pub fn State.unsaved(s: State) -> Option<logic.Confirmation> { .None }
+/// The left and right halves of the status bar.
+pub fn State.status(s: State, cx: look.Ctx) -> (str, str) {
+    ("Notebook", "${keys("⇧↵", "Shift+Enter")} runs a cell and moves on · ${keys("⌘↵", "Ctrl+Enter")} runs it in place · ${keys("⌥↵", "Alt+Enter")} runs and inserts below")
+}
+
+/// Its own lines of the tab's menu. The app answers with `Task.Menu`.
+pub fn State.menu(s: State) -> Vec<look.Item> { [look.Item { label: "Rename…" }, look.Item { label: "Delete notebook…" }] }
+
+/// A shortcut as the platform writes it.
+pub fn keys(mac: str, other: str) -> str { if std.os.target() is .MacOs { mac.clone() } else { other.clone() } }
+
+// ---- opening, saving and the file
+
+pub fn State.open(on: str, id: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> State needs { base.C, base.Sys } {
+    State.open_named(on, id, logic.notebook_free_name([n.name.clone() for n in store.notebooks(on)]), mut cx, mut cmds)
+}
+
+/// `name` is for one that has no file.
+priv fn State.open_named(on: str, id: str, name: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> State needs { base.C, base.Sys } {
+    keep_unreadable(on, id, cx.now)
+    let s = State { on: on.clone(), book: logic.NotebookState.open(on, id, name), conn: cx.desk.number(), side: aside.Panel.new(), table_size: cx.look.table_size }
+    s.dress(cx)
+    // A new notebook is on disk from the start, so it is listed.
+    s.save()
+    cmds.after(std.time.millis(logic.NOTEBOOK_WATCH_MS.to_i64()), .Watch)
+    s
+}
+
+/// A file that isn't a notebook opens as an empty one, which is then saved over it. Whatever was
+/// in it stays beside it.
+priv fn keep_unreadable(on: str, id: str, now: u64) needs { base.C, base.Sys } {
+    let .Some(dir) = store.notebook_dir(on) else { return }
+    let path = "$dir/$id.json"
+    if base.modified(path) == 0 { return }
+    if (try store.load_notebook(on, id)) is .Err(_) && base.read_text(path) is .Some(text) {
+        if (try base.write_file("$path.corrupt-$now", text)) is .Err(e) { base.log(.Warn, "couldn't keep the unreadable notebook: ${e.msg}") }
+    }
+}
+
+/// What the layout file keeps of it, as the Rust version wrote it, and back.
+pub fn State.info(s: State) -> str { std.json.encode(s.book.info(s.on)) }
+
+pub fn State.restore(on: str, info: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Option<State> needs { base.C, base.Sys } {
+    let .Ok(i) = (try std.json.decode<logic.NotebookTabInfo>(info)) else { return .None }
+    if i.id == "" || i.id.contains("/") { return .None }
+    .Some(State.open_named(on, i.id, i.name, mut cx, mut cmds))
+}
+
+/// Writes the file now.
+priv fn State.save(mut s: State) needs { base.C, base.Sys } {
+    s.book.save(s.on)
+    s.written = s.book.save_generation
+}
+
+/// Writes what is waiting to be.
+pub fn State.flush(mut s: State) needs { base.C, base.Sys } { if s.written != s.book.save_generation { s.save() } }
+
+/// Saves soon, unless another change comes first.
+priv fn State.save_soon(s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.written != s.book.save_generation { cmds.after(std.time.millis(logic.NOTEBOOK_SAVE_MS.to_i64()), .SaveDue { generation: s.book.save_generation }) }
+}
+
+/// Loads what something else, such as the MCP server, wrote to the file. What waits to be saved
+/// here stays, and is written over it.
+priv fn State.watch(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.book.deleted { return }
+    cmds.after(std.time.millis(logic.NOTEBOOK_WATCH_MS.to_i64()), .Watch)
+    // How long ago the other run was is part of a comparison.
+    for i in 0..s.faces.len() { if s.faces[i].diff is .Some(_) { s.compare(s.faces[i].id, cx) } }
+    if s.written != s.book.save_generation { return }
+    let .Some(dir) = store.notebook_dir(s.on) else { return }
+    if !s.book.changed_elsewhere(base.modified("$dir/${s.book.id}.json")) { return }
+    let .Ok(saved) = (try store.load_notebook(s.on, s.book.id)) else { return }
+    let typing = s.faces.any { f => f.pen.e.focused }
+    let renamed = s.book.reload(saved.clone())
+    s.faces = []
+    s.menu = .None
+    s.dress(cx)
+    s.forget_shown(cx)
+    if typing { s.focus_cell(s.book.focus_target(), cx, mut cmds); s.follow = .None }
+    if renamed { cx.wish(.SaveLayout) }
+}
+
+// ---- the cells' editors and grids
+
+/// Gives every cell its editor and grid, and takes in statements that were put back in one.
+priv fn State.dress(mut s: State, cx: look.Ctx) {
+    let kind: db.DriverKind = match cx.link(s.on) { .Some(i) => cx.links[i].source.kind, .None => .Sqlite }
+    s.faces.retain { f => s.book.cells.any { c => c.id == f.id } }
+    for c in s.book.cells {
+        match (s.faces.find_index { f => f.id == c.id }) {
+            .Some(i) => if s.faces[i].loads != c.loads { s.faces[i].pen.set_text(c.saved.sql); s.faces[i].loads = c.loads }
+            .None => {
+                let p = pen.Pen.new(logic.Language.of(kind), cx.settings.appearance.editor_keys, c.saved.sql)
+                p.numbers = false
+                p.folding = false
+                p.e.snug = true
+                p.placeholder = "${kind.info().example_query}   (${keys("⇧↵", "Shift+Enter")} runs and moves on)"
+                let f = Face { id: c.id, pen: move p, shown: logic.ResultRows.new(), loads: c.loads }
+                if c.last_run() is .Some(run) && run.columns.len() > 0 { f.shown.set(logic.notebook_run_result(run), char_width(cx)) }
+                s.faces.push(f)
+            }
+        }
+    }
+}
+
+/// How wide a character of the grid is. The window's scale does the zooming.
+priv fn char_width(cx: look.Ctx) -> f32 { cx.look.table_size * 0.6 }
+
+pub fn State.face(s: State, id: u64) -> Option<u64> { s.faces.find_index { f => f.id == id } }
+
+/// Compares the last two runs again, for a cell that shows that.
+priv fn State.compare(mut s: State, id: u64, cx: look.Ctx) {
+    let .Some(i) = s.face(id) else { return }
+    let .Some(at) = s.book.position(id) else { return }
+    s.faces[i].diff = if s.book.cells[at].show_diff { s.book.cells[at].diff(cx.now) } else { .None }
+    if s.faces[i].diff is .Some(d) {
+        let rows: Vec<db.Row> = [db.Row.from(r) for r in d.removed]
+        for r in d.added { rows.push(db.Row.from(r)) }
+        s.faces[i].diff_widths = logic.column_widths(d.columns, rows, char_width(cx))
+    }
+}
+
+/// Moves to a cell's editor, and brings it in sight.
+priv fn State.focus_cell(mut s: State, id: u64, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    s.book.focused = .Some(id)
+    s.follow = .Some(id)
+    let .Some(i) = s.face(id) else { return }
+    let c = ui.Cmds.new<pen.Msg>()
+    s.faces[i].pen.focus(at_pen(cx, id), cx, mut c)
+    look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { room: .None, id, m: move m } })
+}
+
+/// The cells changed: their editors follow, and so does the file.
+priv fn State.changed(mut s: State, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) { s.dress(cx); s.save_soon(mut cmds) }
+
+// ---- changing
+
+pub fn State.on(mut s: State, move msg: Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match move msg {
+        .Do { room, what } => {
+            s.settle(.Some(room), cx)
+            s.follow = .None
+            s.deed(what, room, mut cx, mut cmds)
+        }
+        .Pen { room, id, m } => { s.settle(room, cx); s.typed(id, move m, mut cx, mut cmds) }
+        .Grid { room, id, m } => { s.settle(room, cx); s.gridded(id, move m, mut cx, mut cmds) }
+        .SaveDue { generation } => if generation == s.book.save_generation { s.flush() }
+        .Watch => s.watch(mut cx, mut cmds)
+        .Aside { m } => s.panel_said(move m, mut cx, mut cmds)
+        .Menu { m } => {
+            let .Some(menu) = s.menu else { return }
+            let list = menu.list.clone()
+            match list.on(m) {
+                .Nothing => { s.menu = .Some(Menu { cell: menu.cell, row: menu.row, col: menu.col, list }); return }
+                .Item { ix } => if s.face(menu.cell) is .Some(i) {
+                    cx.wish(.Copy { text: if ix == 0 { s.faces[i].shown.cell_text(menu.row, menu.col) } else { s.faces[i].shown.copy_row(menu.row, logic.RESULT_COPY[ix - 1].1) } })
+                }
+                .Shut => {}
+            }
+            s.menu = .None
+        }
+    }
+}
+
+/// What the app's shortcuts and menus ask of it.
+priv fn State.task(mut s: State, what: look.Task, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match what {
+        .Run => if s.book.focused is .Some(id) { s.run(id, mut cx, mut cmds) }
+        .Save => s.save()
+        .ValuePanel => s.toggle_panel(mut cx, mut cmds)
+        .Menu { ix } => if ix == 0 {
+            s.naming = cx.number()
+            cx.wish(.AskName { ask: s.naming, title: "Rename the notebook", current: s.book.name.clone() })
+        } else {
+            s.deleting = cx.number()
+            cx.wish(.Ask { ask: s.deleting, question: logic.Confirmation { title: s.book.delete_question(), description: logic.NOTEBOOK_DELETE_WARNING, ok: "Delete" } })
+        }
+        _ => {}
+    }
+}
+
+/// Keeps the page where it was drawn, before anything changes how far it goes.
+priv fn State.settle(mut s: State, room: Option<Room>, cx: look.Ctx) {
+    if room is .Some(r) { s.room = r; s.y = s.scrolled(r, cx.look) }
+}
+
+/// Scrolls the page.
+priv fn State.move_by(mut s: State, dy: f32, cx: look.Ctx) {
+    s.follow = .None
+    s.y += dy
+    s.y = s.scrolled(s.room, cx.look)
+}
+
+priv fn State.deed(mut s: State, what: Deed, room: Room, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match what {
+        .Run { id } => s.run(id, mut cx, mut cmds)
+        .Cancel { id } => for l in s.lives { if l.cell == id { cx.desk.call_off(s.conn, l.ticket) } }
+        .Toggle { id, what } => { s.book.toggle(id, what); s.compare(id, cx) }
+        .Aside { id } => s.toggle_panel_for(id, mut cx, mut cmds)
+        .AddCell => { let id = s.book.add_cell_after(.None); s.changed(cx, mut cmds); s.focus_cell(id, cx, mut cmds) }
+        .AddBelow { id } => { let new = s.book.add_cell_after(.Some(id)); s.changed(cx, mut cmds); s.focus_cell(new, cx, mut cmds) }
+        .Remove { id } => {
+            let next = s.book.remove_cell(id)
+            s.waits.retain { w => w.cell != id }
+            s.changed(cx, mut cmds)
+            if s.book.panel_source is .None { s.forget_shown(cx) }
+            if next is .Some(n) { s.focus_cell(n, cx, mut cmds) }
+        }
+        .OpenQuery { id } => if s.book.position(id) is .Some(i) { cx.wish(.OpenQuery { on: s.on.clone(), name: "", sql: s.book.cells[i].saved.sql.clone(), run: false }) }
+        .Load { id, at, run } => if s.book.load_run(id, at) {
+            s.changed(cx, mut cmds)
+            s.focus_cell(id, cx, mut cmds)
+            if run { s.run(id, mut cx, mut cmds) }
+        }
+        .Scroll { dy } => s.move_by(dy, cx)
+        .SlideDiff { id, dx } => if s.face(id) is .Some(i) { s.faces[i].diff_x = slid(s.faces[i], dx, room) }
+    }
+}
+
+/// Something in a cell's editor. The keys that run a cell are looked at before the editor is.
+priv fn State.typed(mut s: State, id: u64, move m: pen.Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(i) = s.face(id) else { return }
+    if m is .Act { act } {
+        if act.what is .Key { key: .Enter } && !act.mods.cmd && !act.mods.ctrl && act.mods.shift != act.mods.opt {
+            s.book.focused = .Some(id)
+            s.run(id, mut cx, mut cmds)
+            let next: Option<u64> = if act.mods.shift { s.book.move_on(id) } else { .Some(s.book.add_cell_after(.Some(id))) }
+            s.changed(cx, mut cmds)
+            if next is .Some(n) { s.focus_cell(n, cx, mut cmds) }
+            return
+        }
+        // A cell's editor at its end leaves the wheel to the page.
+        if act.what is .Scroll { dy, .. } && dy != 0.0 {
+            let e = s.faces[i].pen.e
+            let was = e.scrolled(act.seen).1
+            if dy < 0.0 && was <= 0.0 || dy > 0.0 && was >= e.furthest(act.seen) { s.move_by(dy, cx); return }
+        }
+    }
+    let link = cx.link(s.on)
+    let c = ui.Cmds.new<pen.Msg>()
+    let events = s.faces[i].pen.on(move m, link, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { room: .None, id, m: move m } })
+    s.pen_said(id, events, mut cx, mut cmds)
+}
+
+priv fn State.pen_said(mut s: State, id: u64, events: Vec<pen.Event>, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(i) = s.face(id) else { return }
+    for e in events {
+        match e {
+            .Changed => {
+                s.book.edited(id, s.faces[i].pen.text())
+                s.follow = .Some(id)
+                s.save_soon(mut cmds)
+            }
+            .Focus { on } => if on { s.book.focused = .Some(id) }
+            .Asked { what } => match what {
+                .Save => s.save()
+                .CloseTab => cx.wish(.CloseTab { tab: cx.tab })
+                .RunQuery => s.run(id, mut cx, mut cmds)
+                .NewQueryTab => cx.wish(.OpenQuery { on: s.on.clone(), name: "", sql: "", run: false })
+                .OpenPreferences => cx.wish(.ShowPreferences)
+                .OpenNotebook => cx.wish(.PickNotebook { on: s.on.clone() })
+            }
+            .Escape => {}
+        }
+    }
+}
+
+/// Something in a cell's grid.
+priv fn State.gridded(mut s: State, id: u64, move m: sheet.Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(i) = s.face(id) else { return }
+    let turned: f32 = 0.0
+    if m is .Act { what: .Wheel { dx, dy, .. }, mods, .. } && !mods.cmd && !mods.shift && dy.abs() >= dx.abs() { turned = dy }
+    if m is .Act { what: .Press { .. }, .. } { s.follow = .None }
+    let was = s.faces[i].grid.y
+    let cols = s.faces[i].cols()
+    let rows = s.faces[i].shown.rows.len()
+    let c = ui.Cmds.new<sheet.Msg>()
+    let events = s.faces[i].grid.on(move m, rows, cols, cx.look, at_grid(cx, id), mut c)
+    look.pass(mut cmds, move c, { move m: sheet.Msg => .Grid { room: .None, id, m: move m } })
+    // A grid at its end leaves the wheel to the page.
+    if turned != 0.0 && s.faces[i].grid.y == was { s.move_by(turned, cx) }
+    for e in events {
+        match e {
+            .Selected => { s.book.panel_source = .Some(id); s.show_selected(cx) }
+            .Open { row, col } | .OpenAside { row, col } => { s.book.panel_source = .Some(id); s.inspect(row, col, mut cx, mut cmds) }
+            .Sort { col } => {
+                let now: logic.GridSort = if s.faces[i].shown.sorted is .Some((c, how)) && c == col { how } else { .None }
+                s.faces[i].shown.sort(col, now.next())
+                if s.book.panel_source == .Some(id) { s.show_selected(cx) }
+            }
+            .Resized { col, width } => if col < s.faces[i].shown.widths.len() { s.faces[i].shown.widths[col] = width }
+            .Menu { row, col, x, y } => {
+                let items: Vec<look.Item> = [look.Item { label: "Copy value" }]
+                for (label, _) in logic.RESULT_COPY { items.push(look.Item { label: label.clone() }) }
+                s.menu = .Some(Menu { cell: id, row, col, list: look.Menu { x, y, items } })
+            }
+            .Zoom { by } => {
+                let size = cx.settings.appearance.table_font_size + by
+                cx.settings.appearance.table_font_size = if size < 8.0 { 8.0 } else if size > 28.0 { 28.0 } else { size }
+                cx.wish(.SaveSettings)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The grid's columns as it takes them.
+pub fn Face.cols(f: Face) -> Vec<sheet.Col> {
+    let out: Vec<sheet.Col> = []
+    for i in 0..f.shown.names.len() {
+        let sorted: sheet.Sorted = match f.shown.sorted { .Some((c, .Ascending)) if c == i => .Up, .Some((c, .Descending)) if c == i => .Down, _ => .None }
+        out.push(sheet.Col { name: f.shown.names[i].clone(), width: f.shown.widths[i], sorted })
+    }
+    out
+}
+
+// ---- running
+
+/// Runs a cell, once the connection's safety setting has been heard.
+priv fn State.run(mut s: State, id: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(sql) = s.book.to_run(id) else { return }
+    let .Some(l) = cx.link(s.on) else { return }
+    // An answer still to come about what the cell had before is of no use now.
+    s.waits.retain { w => w.cell != id }
+    if !cx.links[l].source.checks_writes() { s.execute(id, sql, mut cx); return }
+    let number = cx.desk.ask(s.conn, cx.links[l].credentials, .Writes(sql.clone()))
+    s.waits.push(Wait { number, cell: id, sql })
+}
+
+priv fn State.execute(mut s: State, id: u64, sql: str, mut cx: look.Ctx) {
+    let .Some(l) = cx.link(s.on) else { return }
+    if !s.book.start(id) { return }
+    let limits = cx.settings.results.limits()
+    let ticket = cx.desk.ask(s.conn, cx.links[l].credentials, .Run { text: sql.clone(), limits })
+    s.lives.push(Live { ticket, cell: id, sql: sql.clone() })
+}
+
+/// Something asked for has arrived, for this tab or another.
+pub fn State.hear(mut s: State, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match a {
+        .Reply(r) => {
+            if (s.lives.find_index { l => l.ticket == r.ticket }) is .Some(i) { s.came(i, r, mut cx, mut cmds); return }
+            if (s.waits.find_index { w => w.number == r.ticket }) is .Some(i) {
+                let writes = match r.outcome { .Writes(w) => w, _ => true }
+                s.judged(i, writes, mut cx, mut cmds)
+                return
+            }
+        }
+        .Agreed { ask, yes } => {
+            if ask == s.deleting && ask != 0 {
+                if yes { s.book.delete_file(s.on); cx.wish(.CloseTab { tab: cx.tab }) }
+                return
+            }
+            if (s.waits.find_index { w => w.number == ask }) is .Some(i) {
+                let (id, sql) = (s.waits[i].cell, s.waits[i].sql.clone())
+                s.waits.retain { w => w.number != ask }
+                if yes { s.execute(id, sql, mut cx) }
+                return
+            }
+        }
+        .Do { tab, what } => { if tab == cx.tab { s.task(what, mut cx, mut cmds) }; return }
+        .Named { ask, name } => if ask == s.naming && ask != 0 {
+            if s.book.rename(name) { s.save(); cx.wish(.SaveLayout) }
+            return
+        }
+        _ => {}
+    }
+    for i in 0..s.faces.len() {
+        let id = s.faces[i].id
+        let c = ui.Cmds.new<pen.Msg>()
+        let events = s.faces[i].pen.hear(a, mut cx, mut c)
+        look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { room: .None, id, m: move m } })
+        s.pen_said(id, events, mut cx, mut cmds)
+    }
+    let c = ui.Cmds.new<aside.Msg>()
+    s.side.hear(mut s.value, a, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+}
+
+/// Whether a waiting cell writes is known.
+priv fn State.judged(mut s: State, i: u64, writes: bool, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let (number, id, sql) = (s.waits[i].number, s.waits[i].cell, s.waits[i].sql.clone())
+    let .Some(l) = cx.link(s.on) else { return }
+    match logic.guard(cx.links[l].source, writes) {
+        .Run => { s.waits.retain { w => w.number != number }; s.execute(id, sql, mut cx) }
+        .Refuse(why) => { s.waits.retain { w => w.number != number }; s.failed(id, sql, why, mut cx, mut cmds) }
+        .Ask(question) => {
+            let ask = cx.number()
+            s.waits[i].number = ask
+            cx.wish(.Ask { ask, question })
+        }
+    }
+}
+
+/// A part of a run's result, or its end.
+priv fn State.came(mut s: State, i: u64, r: work.Reply, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let id = s.lives[i].cell
+    let face = s.face(id)
+    match r.outcome {
+        .Columns(names) => {
+            s.lives[i].started = true
+            s.lives[i].affected = .None
+            if face is .Some(f) { s.faces[f].shown.begin(names.clone(), char_width(cx)); s.faces[f].grid = sheet.Sheet { loading: true } }
+        }
+        .Rows(rows) => if face is .Some(f) { s.faces[f].grid.loading = false; let _ = s.faces[f].shown.append(rows.clone(), char_width(cx)) }
+        .Affected(n) => if !s.lives[i].started { s.lives[i].affected = .Some(n) }
+        .Ran { elapsed_us, truncated } => {
+            if face is .Some(f) { s.faces[f].grid.loading = false }
+            let sql = s.lives[i].sql.clone()
+            let result = db.QueryResult { affected: s.lives[i].affected, truncated, elapsed_us }
+            if face is .Some(f) {
+                if s.lives[i].started {
+                    result.columns = s.faces[f].shown.names.clone()
+                    result.rows = std.mem.take(mut s.faces[f].shown.rows)
+                } else { s.faces[f].shown.clear(); s.faces[f].grid = sheet.Sheet {} }
+            }
+            store.remember(s.on, s.book.finish(id, sql, result, cx.now))
+            if face is .Some(f) { s.faces[f].shown.rows = move result.rows }
+            s.compare(id, cx)
+            s.save_soon(mut cmds)
+        }
+        .Failed(why) => { let sql = s.lives[i].sql.clone(); s.failed(id, sql, why, mut cx, mut cmds) }
+        // Called off before it began: nothing ran, so there is no run to keep.
+        .Dropped => if s.book.position(id) is .Some(at) { s.book.cells[at].running = false }
+        _ => {}
+    }
+    if s.book.panel_source == .Some(id) { s.show_selected(cx) }
+    if r.last { s.lives.retain { l => l.ticket != r.ticket } }
+}
+
+/// A run that didn't work, or wasn't let through.
+priv fn State.failed(mut s: State, id: u64, sql: str, why: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    store.remember(s.on, s.book.fail(id, sql, why, cx.now))
+    if s.book.position(id) is .Some(at) { s.book.cells[at].show_result = true }
+    if s.face(id) is .Some(f) { s.faces[f].shown.clear(); s.faces[f].grid = sheet.Sheet {} }
+    s.compare(id, cx)
+    if s.book.panel_source == .Some(id) { s.show_selected(cx) }
+    s.save_soon(mut cmds)
+}
+
+// ---- the tab
+
+/// The tab came to the front: the focus goes to what it is for.
+pub fn State.focus(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } { s.focus_cell(s.book.focus_target(), cx, mut cmds) }
+
+/// The settings changed, or the connection's tables were read again.
+pub fn State.refresh(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.table_size != cx.look.table_size {
+        for i in 0..s.faces.len() {
+            let widths = s.faces[i].shown.widths.clone()
+            logic.scale_widths(mut widths, s.table_size, cx.look.table_size)
+            s.faces[i].shown.widths = widths
+            s.compare(s.faces[i].id, cx)
+        }
+        s.table_size = cx.look.table_size
+    }
+    for i in 0..s.faces.len() {
+        let id = s.faces[i].id
+        s.faces[i].pen.set_keys(cx.settings.appearance.editor_keys)
+        let c = ui.Cmds.new<pen.Msg>()
+        s.faces[i].pen.touch(cx, mut c)
+        look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { room: .None, id, m: move m } })
+    }
+    // Another tab may have opened the panel, or closed it.
+    s.show_selected(cx)
+}
+
+/// The tab is going: calls off what it asked for and writes what is pending.
+pub fn State.close(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    for l in s.lives { cx.desk.call_off(s.conn, l.ticket) }
+    cx.desk.close(s.conn)
+    s.flush()
+}

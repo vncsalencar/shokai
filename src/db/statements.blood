@@ -1,0 +1,109 @@
+/// SQL taken apart just enough to tell its statements from each other, and reads from writes.
+namespace db
+
+/// Where the quoted text, comment or single byte that starts at `i` ends.
+priv fn skip_token(sql: str, i: u64) -> u64 {
+    let n = sql.len()
+    let c: u8 = sql.byte(i)
+    let next: u8 = if i + 1 < n { sql.byte(i + 1) } else { 0 }
+    let j = i + 1
+    if c == '\'' || c == '"' || c == '`' {
+        while j < n && sql.byte(j) != c { j += 1 }
+        return if j < n { j + 1 } else { n }
+    }
+    if c == '-' && next == '-' {
+        while j < n && sql.byte(j) != '\n' { j += 1 }
+        return j
+    }
+    if c == '/' && next == '*' {
+        j = i + 2
+        while j + 1 < n && !(sql.byte(j) == '*' && sql.byte(j + 1) == '/') { j += 1 }
+        return if j + 2 < n { j + 2 } else { n }
+    }
+    j
+}
+
+priv fn is_comment(sql: str, i: u64) -> bool {
+    std.text.matches_at(sql, i, "--") || std.text.matches_at(sql, i, "/*")
+}
+
+/// SQL with its comments blanked out, so a statement's first word is its keyword rather than the
+/// first word of a note above it. Quoted text is kept as it is.
+pub fn without_comments(sql: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(sql.len())
+    let i: u64 = 0
+    while i < sql.len() {
+        let end = skip_token(sql, i)
+        if is_comment(sql, i) { out.push(' ') } else { out.push_str_range(sql, i, end - i) }
+        i = end
+    }
+    out.into_str() ?? sql.clone()
+}
+
+/// Where each statement starts and ends in the text, split on semicolons outside quotes and
+/// comments and trimmed; empty ones are left out. Dollar-quoted bodies may be split wrongly,
+/// which only ever counts too many statements.
+pub fn statement_spans(sql: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= sql.len() {
+        if i == sql.len() || sql.byte(i) == ';' {
+            let from = std.text.skip_bytes(sql, start, { b => std.text.is_ascii_space(b) })
+            let to = i
+            while to > from && std.text.is_ascii_space(sql.byte(to - 1)) { to -= 1 }
+            if from < to { out.push((from, to)) }
+            i += 1
+            start = i
+        } else {
+            i = skip_token(sql, i)
+        }
+    }
+    out
+}
+
+pub fn split_statements(sql: str) -> Vec<str> { [sql[s.0..s.1].clone() for s in statement_spans(sql)] }
+
+/// The words of a statement in upper case.
+pub fn words(statement: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < statement.len() {
+        let start = i
+        while i < statement.len() && is_word_byte(statement.byte(i)) { i += 1 }
+        if i > start { out.push(std.text.ascii_upper_str(statement[start..i].clone())) } else { i += 1 }
+    }
+    out
+}
+
+/// Letters, digits, `_`, and anything outside ASCII.
+pub fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 128 }
+
+priv const READS: [str; 10] = [
+    "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE", "PRAGMA", "USE",
+]
+priv const WRITES: [str; 14] = [
+    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "CREATE", "ALTER", "DROP",
+    "TRUNCATE", "GRANT", "REVOKE", "COPY", "CALL",
+]
+
+priv fn statement_writes(statement: str) -> bool {
+    let all = words(statement)
+    if all.len() == 0 { return false }
+    if !base.among(all[0], READS) { return true }
+    // `PRAGMA x = y` sets; `SELECT … INTO` and `FOR UPDATE` lock or write.
+    if all[0] == "PRAGMA" && statement.contains("=") { return true }
+    for i in 0..all.len() {
+        if base.among(all[i], WRITES) { return true }
+        if all[i] == "FOR" && i + 1 < all.len() && all[i + 1] == "UPDATE" { return true }
+    }
+    false
+}
+
+/// Whether SQL holds a statement that isn't a plain read. A statement is a read when it starts
+/// with a reading keyword and holds no writing one, so `WITH … DELETE` and `EXPLAIN ANALYZE
+/// DELETE` count as writes.
+pub fn sql_writes(sql: str) -> bool {
+    for s in split_statements(without_comments(sql)) { if statement_writes(s) { return true } }
+    false
+}

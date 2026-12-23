@@ -1,0 +1,300 @@
+/// The tools an assistant is offered, and how each one's arguments are read.
+namespace mcp
+
+/// What a parameter takes. The `Maybe` ones can be null or left out.
+@derive(Copy, Eq)
+priv enum Kind { Text, MaybeText, Number, MaybeNumber, Texts }
+
+priv struct Param { name: str, kind: Kind = .Text, help: str }
+
+struct Tool {
+    name: str
+    title: str
+    help: str
+    params: Vec<Param> = []
+    /// Hints for the assistant's app: only reads, may destroy something, stays in the database.
+    reads: bool = false
+    destroys: Option<bool> = .None
+    closed: bool = false
+}
+
+const CONNECTION: str = "The connection's name or id, from list_connections"
+const NOTEBOOK: str = "The notebook's name or id, from list_notebooks"
+
+/// All of them, by name.
+fn tools() -> Vec<Tool> {
+    [
+        Tool {
+            name: "add_cell", title: "Add cell", destroys: .Some(false)
+            help: "Adds a cell to a notebook, at the end or before the cell number\ngiven. A notebook open in the app shows it within a second."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "notebook", help: NOTEBOOK },
+                Param { name: "sql", help: "The cell's SQL" },
+                Param { name: "position", kind: .MaybeNumber, help: "Where it goes, as a cell number from 1; at the end when left out" },
+            ]
+        },
+        Tool {
+            name: "create_notebook", title: "Create notebook", destroys: .Some(false)
+            help: "Creates a notebook on a connection, with these cells. It shows up in\nthe app's notebooks for the connection."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "name", help: "The notebook's name, as shown in the app" },
+                Param { name: "cells", kind: .Texts, help: "SQL for its first cells, in order" },
+            ]
+        },
+        Tool {
+            name: "describe_table", title: "Describe table", reads: true
+            help: "A table's or view's columns (name, type, nullable, default, primary\nkey), indexes and foreign keys, and a view's definition."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "table", help: "The table or view, as `name` or `schema.name`" },
+            ]
+        },
+        Tool {
+            name: "diff_runs", title: "Diff runs", reads: true
+            help: "What changed between two runs of a cell: rows added and removed,\ncompared as whole rows, and how many stayed. By default the latest\nrun against the one before it."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "notebook", help: NOTEBOOK },
+                Param { name: "cell", kind: .Number, help: "The cell's number, from 1" },
+                Param { name: "from", kind: .MaybeNumber, help: "The earlier run's number, from 1; the one before `to` when left out" },
+                Param { name: "to", kind: .MaybeNumber, help: "The later run's number, from 1; the latest when left out" },
+            ]
+        },
+        Tool {
+            name: "execute", title: "Execute", destroys: .Some(true), closed: true
+            help: "Runs a statement that changes data or schema: INSERT, UPDATE, DELETE,\nCREATE, ALTER, DROP and the like. Refused on connections marked\nread-only or that ask before writing, such as production ones."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "sql", help: "The statement to run: SQL, or a Redis or MongoDB shell command" },
+            ]
+        },
+        Tool {
+            name: "get_run", title: "Get run", reads: true
+            help: "One run of a cell with the rows it kept (up to 200), the latest when\nno run is given."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "notebook", help: NOTEBOOK },
+                Param { name: "cell", kind: .Number, help: "The cell's number, from 1" },
+                Param { name: "run", kind: .MaybeNumber, help: "The run's number, from 1 (oldest); the latest when left out" },
+            ]
+        },
+        Tool {
+            name: "list_connections", title: "List connections", reads: true
+            help: "The saved database connections that can be queried, with each one's\nengine, where it points, its tag (such as production) and whether\nwrites are allowed."
+        },
+        Tool {
+            name: "list_databases", title: "List databases", reads: true
+            help: "The other databases on a connection's server. Empty when the engine\nhas none, or the connection already sees them all."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+            ]
+        },
+        Tool {
+            name: "list_notebooks", title: "List notebooks", reads: true
+            help: "Notebooks: saved SQL cells per connection, each keeping its last\nruns and their rows, as the app shows them. For all connections\noffered, or one connection, or a project's."
+            params: [
+                Param { name: "connection", kind: .MaybeText, help: "Only this connection's notebooks, by name or id" },
+                Param { name: "project", kind: .MaybeText, help: "Only the notebooks of this project's connections, by name or id" },
+            ]
+        },
+        Tool {
+            name: "list_projects", title: "List projects", reads: true
+            help: "The projects: named sets of saved connections that open together in\nthe app, with the connections in each that are offered here."
+        },
+        Tool {
+            name: "list_tables", title: "List tables", reads: true
+            help: "A connection's tables, views, materialized views, functions and other\nobjects, with their schema and kind."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "schema", kind: .MaybeText, help: "Only objects in this schema" },
+            ]
+        },
+        Tool {
+            name: "notebook_history", title: "Cell history", reads: true
+            help: "A cell's past runs, oldest first: when each ran, the SQL it ran, how\nlong it took, its row count or error. Up to 20 are kept."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "notebook", help: NOTEBOOK },
+                Param { name: "cell", kind: .Number, help: "The cell's number, from 1, as read_notebook lists them" },
+            ]
+        },
+        Tool {
+            name: "query", title: "Query", reads: true, closed: true
+            help: "Runs a statement that only reads, such as SELECT, SHOW or EXPLAIN, and\nreturns its columns and rows. Statements that write are refused.\nRows are capped; aggregate or add LIMIT rather than fetching a whole\ntable."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "sql", help: "The statement to run: SQL, or a Redis or MongoDB shell command" },
+                Param { name: "max_rows", kind: .MaybeNumber, help: "The most rows to return (default 100)" },
+            ]
+        },
+        Tool {
+            name: "query_history", title: "Query history", reads: true
+            help: "Statements run on a connection in the app and its notebooks, newest\nfirst, with when, how long, and the row count or error."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "search", kind: .MaybeText, help: "Only statements containing this text, ignoring case" },
+                Param { name: "limit", kind: .MaybeNumber, help: "The most entries to return, newest first (default 20)" },
+            ]
+        },
+        Tool {
+            name: "read_notebook", title: "Read notebook", reads: true
+            help: "A notebook's cells, numbered from 1: each one's SQL, how many runs it\nkeeps, and its latest run with up to 20 of its rows."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "notebook", help: NOTEBOOK },
+            ]
+        },
+        Tool {
+            name: "run_cell", title: "Run cell", destroys: .Some(false), closed: true
+            help: "Runs a cell's SQL, keeps the run in the notebook as the app does, and\nreturns its rows and what changed since the cell's previous run.\nStatements that write are refused unless the server allows writes\nand the connection's safety is off."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "notebook", help: NOTEBOOK },
+                Param { name: "cell", kind: .Number, help: "The cell's number, from 1, as read_notebook lists them" },
+            ]
+        },
+        Tool {
+            name: "update_cell", title: "Update cell", destroys: .Some(false)
+            help: "Replaces a cell's SQL. Its past runs stay, so the next run can be\ncompared with them."
+            params: [
+                Param { name: "connection", help: CONNECTION },
+                Param { name: "notebook", help: NOTEBOOK },
+                Param { name: "cell", kind: .Number, help: "The cell's number, from 1" },
+                Param { name: "sql", help: "The cell's new SQL; its past runs are kept" },
+            ]
+        },
+    ]
+}
+
+/// The tool as `tools/list` describes it: its parameters as a JSON Schema.
+fn Tool.json(t: Tool) -> str {
+    let needed: Vec<str> = [p.name.clone() for p in t.params if p.kind is .Text || p.kind is .Number]
+    let properties = cmd.Object.new()
+    for p in t.params { properties.put(p.name, p.json()) }
+    let schema = cmd.Object.new()
+    if t.params.len() > 0 { schema.text("$$schema", "https://json-schema.org/draft/2020-12/schema") }
+    if needed.len() > 0 { schema.put("required", cmd.json_texts(needed)) }
+    // The order schemas had before, for clients that compare them.
+    let last = t.params.len() > 0 && needed.len() == 0
+    if !last { schema.text("type", "object") }
+    schema.put("properties", properties.done())
+    if last { schema.text("type", "object") }
+
+    let hints = cmd.Object.new()
+    hints.text("title", t.title)
+    hints.put("readOnlyHint", "${t.reads}")
+    if t.destroys is .Some(yes) { hints.put("destructiveHint", "$yes") }
+    if t.closed { hints.put("openWorldHint", "false") }
+
+    let o = cmd.Object.new()
+    o.text("name", t.name)
+    o.text("description", t.help)
+    o.put("inputSchema", schema.done())
+    o.put("annotations", hints.done())
+    o.done()
+}
+
+priv fn Param.json(p: Param) -> str {
+    let o = cmd.Object.new()
+    o.text("description", p.help)
+    match p.kind {
+        .Text => o.text("type", "string")
+        .MaybeText => { o.put("type", "[\"string\",\"null\"]"); o.put("default", "null") }
+        .Number => { o.text("type", "integer"); o.text("format", "uint"); o.put("minimum", "0") }
+        .MaybeNumber => { o.put("type", "[\"integer\",\"null\"]"); o.text("format", "uint"); o.put("minimum", "0"); o.put("default", "null") }
+        .Texts => { o.text("type", "array"); o.put("items", "{\"type\":\"string\"}"); o.put("default", "[]") }
+    }
+    o.done()
+}
+
+// ---- Arguments ----------------------------------------------------------------------------------
+
+/// A tool's arguments, checked against its parameters.
+struct Args { given: std.json.Value }
+
+fn Args.maybe(a: Args, name: str) -> Option<str> { (a.given.get_view(name)?).as_str() }
+fn Args.text(a: Args, name: str) -> str { a.maybe(name) ?? "" }
+fn Args.maybe_number(a: Args, name: str) -> Option<u64> { (a.given.get_view(name)?).as_u64() }
+fn Args.number(a: Args, name: str) -> u64 { a.maybe_number(name) ?? 0 }
+
+fn Args.texts(a: Args, name: str) -> Vec<str> {
+    match a.given.get_view(name) {
+        .Some(v) => match v { .List { items } => [items[i].as_str() ?? "" for i in 0..items.len()], _ => [] }
+        .None => []
+    }
+}
+
+/// Checks the arguments a call came with. What is wrong is said as serde says it.
+fn Tool.read(t: Tool, given: std.json.Value) -> Args fails { base.Fault } {
+    let found = if given.is_null() { std.json.object().finish() } else { given.clone() }
+    if found is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(p) = t.params.find { p => p.name == keys[i] } else { continue }
+            let wrong = p.kind.mismatch(values[i])
+            if wrong is .Some(why) { fail base.Fault { msg: "failed to deserialize parameters: $why" } }
+        }
+    }
+    for p in t.params {
+        if (p.kind is .Text || p.kind is .Number) && found.get_view(p.name) is .None {
+            fail base.Fault { msg: "failed to deserialize parameters: missing field `${p.name}`" }
+        }
+    }
+    Args { given: found }
+}
+
+priv fn Kind.mismatch(k: Kind, v: std.json.Value) -> Option<str> {
+    match k {
+        .Text => if v is .Str { .. } { .None } else { .Some("invalid type: ${described(v)}, expected a string") }
+        .MaybeText => if v.is_null() { .None } else { Kind.Text.mismatch(v) }
+        .Number => {
+            if v.as_u64() is .Some(_) { return .None }
+            let how = if v.as_i64() is .Some(_) { "value" } else { "type" }
+            .Some("invalid $how: ${described(v)}, expected usize")
+        }
+        .MaybeNumber => if v.is_null() { .None } else { Kind.Number.mismatch(v) }
+        .Texts => {
+            let .List { items } = v else { return .Some("invalid type: ${described(v)}, expected a sequence") }
+            for i in 0..items.len() { if Kind.Text.mismatch(items[i]) is .Some(why) { return .Some(why) } }
+            .None
+        }
+    }
+}
+
+/// A value as serde names one that isn't what was expected.
+priv fn described(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => "boolean `$value`"
+        .Str { value } => "string ${quoted(value)}"
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+        .Number { value } => {
+            if v.as_i64() is .Some(_) || v.as_u64() is .Some(_) { return "integer `${value.text}`" }
+            "floating point `${float_text(v.as_f64() ?? 0.0)}`"
+        }
+    }
+}
+
+/// A float as Rust's JSON writer has it: shortest digits, always with a point or an exponent.
+priv fn float_text(n: f64) -> str {
+    let s = std.json.encode(n)
+    if s.contains(".") || s.contains("e") || s.contains("E") { s } else { "$s.0" }
+}
+
+/// Text in quotes, as Rust's `{:?}` shows it.
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        let code: u32 = c
+        if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") } else if code == 0 { out.push("\\0") } else if code < 0x20 || (code >= 0x7f && code < 0xa0) {
+            let hex = ""
+            std.text.push_hex_u64(mut hex, code.to_u64(), 2)
+            while hex.starts_with("0") { hex = base.tail(hex, 1) }
+            out.push("\\u{$hex}")
+        } else { out.push_char(c) }
+    }
+    out.push("\"")
+    out
+}

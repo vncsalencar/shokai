@@ -1,0 +1,176 @@
+/// The value panel at the right of a grid: the selected value in an editor, or every column of the
+/// selected row. What it shows and what an edit in it stores is `logic.ValuePanel`, which stays with
+/// the screen (a table tab has it in its `logic.TableTab`). `Panel` is the rest: the editor, the
+/// focus, and the width while it is dragged. All panels share the settings' `value_panel`.
+///
+/// How to use it, from a screen whose own messages have an `Aside { m: aside.Msg }`, whose state has
+/// `p: logic.ValuePanel` and `side: aside.Panel`:
+///
+/// ```blood
+/// // open
+/// side: aside.Panel.new()
+///
+/// // draw: a row with the grid first. It slides in and out by itself, so call it when closed too.
+/// v.row("split", ui.Box.fill()) { mut v =>
+///     v.col("grid-side", ui.Box.fill()) { mut v => …the grid… }
+///     v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.show(mut v, s.side, s.p, visible, cx) }
+/// }
+///
+/// // over: the editor's right-click menu
+/// v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.over(mut v, s.side, cx) }
+///
+/// // on. `here` is the scope `show` was called in.
+/// let c = ui.Cmds.new<aside.Msg>()
+/// for e in s.side.on(mut s.p, move m, cx.here.child("split").child("side"), mut cx, mut c) { … }
+/// look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+/// ```
+///
+/// - Hand the panel what is selected with `p.show(cell)`, or with `p.show_row(row)` where
+///   `p.wants_row(cx.settings.value_panel.mode)`, after the selection, the rows or the settings
+///   change and on `.Resync`. Then always call `s.side.take(s.p)`, which gives the editor its text.
+/// - `on` returns `logic.ValuePanelEvent`s. The screen gives the grid the focus after `.Apply` and
+///   `.Done`, and after `.Close` once it has stored `value_panel.open`. A result ignores `.Apply`.
+/// - Pass every `look.Answer` to `s.side.hear`: pasting arrives there.
+/// - Put the cursor in it with `s.side.focus(mut cmds, here)`. `s.side.inside` says whether it is
+///   there. Then Mod+Enter is the panel's: a screen that binds it leaves it alone while `inside`.
+/// - `s.side.text()` is what `p.take_edit` and `TableTab.commit` want.
+namespace aside
+
+pub enum Msg {
+    Pen { m: pen.Msg }
+    Mode { row: bool }
+    Close
+    LayOut { how: logic.JsonLayout }
+    Wrap
+    LoadWhole
+    SetNull
+    Cancel
+    Apply
+    /// Expands or folds a field of the row.
+    Fold { ix: u64 }
+    Pick { ix: u64, twice: bool }
+    /// The left edge is dragged to this width.
+    Drag { width: f32 }
+    /// The edge has been still for a while. `turn` tells an old timer from the last.
+    Settled { turn: u64 }
+    /// The bar beside a row's fields.
+    Scroll { id: ui.Id, to: f32 }
+    /// Asks for the focus again.
+    Land
+}
+
+pub struct Panel {
+    pub pen: pen.Pen
+    /// Whether the cursor is in it.
+    pub inside: bool = false
+    /// The `ValuePanel.loads` the editor has.
+    loads: u64 = 0
+    json: bool = false
+    turn: u64 = 0
+    /// How many times more the focus is asked for, see `Panel.focus`.
+    landing: u32 = 0
+}
+
+/// Its keys are always the usual ones: Vim and Helix are for queries and notebooks.
+pub fn Panel.new() -> Panel {
+    let p = Panel { pen: pen.Pen.new(.Plain, "standard", "") }
+    p.pen.e.read_only = true
+    p
+}
+
+pub fn Panel.text(a: Panel) -> str { a.pen.text() }
+
+/// Gives the editor what `p` shows, when that is something else than it has.
+pub fn Panel.take(mut a: Panel, p: logic.ValuePanel) {
+    a.pen.e.wrap = p.wrap
+    if a.loads == p.loads { return }
+    a.loads = p.loads
+    if a.json != p.json {
+        a.json = p.json
+        a.pen.speak(if p.json { .Json } else { .Plain })
+    }
+    a.pen.set_text(p.text)
+    a.pen.placeholder = p.placeholder.clone()
+    a.pen.e.read_only = p.readonly
+}
+
+/// Puts the cursor in the editor. `here` is the scope `show` is called in. The kit drops the focus
+/// for what can't be seen yet, so while the panel slides in it is asked for until it lands.
+pub fn Panel.focus(mut a: Panel, mut cmds: ui.Cmds<Msg>, here: ui.Id) {
+    cmds.focus(editor_at(here))
+    a.landing = 8
+    cmds.after(std.time.millis(30), .Land)
+}
+pub fn editor_at(here: ui.Id) -> ui.Id { here.child("aside").child("panel").child("body").child("editor").child("text") }
+
+pub fn Panel.on(mut a: Panel, mut p: logic.ValuePanel, move msg: Msg, here: ui.Id, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Vec<logic.ValuePanelEvent> {
+    let out: Vec<logic.ValuePanelEvent> = []
+    match move msg {
+        .Pen { m } => {
+            let c = ui.Cmds.new<pen.Msg>()
+            let said = a.pen.on(move m, .None, mut cx, mut c)
+            look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { m: move m } })
+            a.heed(mut p, said, mut out)
+        }
+        .Mode { row } => {
+            let mode: str = if row { "row" } else { "value" }
+            if cx.settings.value_panel.mode != mode { cx.settings.value_panel.mode = mode; cx.wish(.SaveSettings) }
+            out.push(p.mode_changed())
+        }
+        .Close => out.push(p.close())
+        .LayOut { how } => {
+            if p.lay_out(a.text(), how) is .Some(laid) {
+                a.pen.replace_all(laid)
+                p.on_change(a.text())
+            }
+            a.focus(mut cmds, here)
+        }
+        .Wrap => p.wrap = !p.wrap
+        .LoadWhole => if p.cell is .Some(c) { out.push(.LoadWhole { row: c.row, col: c.col }) }
+        .SetNull => if p.set_null() is .Some(e) { out.push(e) }
+        .Cancel => out.push(p.cancel())
+        .Apply => if p.apply(a.text()) is .Some(e) { out.push(e) }
+        .Fold { ix } => if p.row is .Some(r) && ix < r.cells.len() { let name = r.cells[ix].column.clone(); p.toggle_field(name) }
+        .Pick { ix, twice } => if p.row is .Some(r) { out.push(if twice { .Open { row: r.row, col: ix } } else { .Select { row: r.row, col: ix } }) }
+        .Drag { width } => if p.resize(width) {
+            a.turn += 1
+            cmds.after(std.time.millis(logic.VALUE_PANEL_SAVE_MS.to_i64()), .Settled { turn: a.turn })
+        }
+        .Settled { turn } => if turn == a.turn && p.width_settled() is .Some(width) {
+            cx.settings.value_panel.width = width
+            cx.wish(.SaveSettings)
+        }
+        .Scroll { id, to } => cmds.scroll(id, to)
+        .Land => if a.landing > 0 {
+            a.landing -= 1
+            cmds.focus(editor_at(here))
+            cmds.after(std.time.millis(30), .Land)
+        }
+    }
+    a.take(p)
+    out
+}
+
+fn Panel.heed(mut a: Panel, mut p: logic.ValuePanel, said: Vec<pen.Event>, mut out: Vec<logic.ValuePanelEvent>) {
+    for e in said {
+        a.landing = 0
+        match e {
+            .Changed => p.on_change(a.text())
+            .Escape => out.push(p.cancel())
+            .Focus { on } => {
+                a.inside = on
+                if !on && p.on_blur() is .Some(e) { out.push(e) }
+            }
+            .Asked { .. } => {}
+        }
+    }
+}
+
+/// Something asked for has arrived, for this panel or another part of the app.
+pub fn Panel.hear(mut a: Panel, mut p: logic.ValuePanel, answer: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<pen.Msg>()
+    let said = a.pen.hear(answer, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: pen.Msg => .Pen { m: move m } })
+    let out: Vec<logic.ValuePanelEvent> = []
+    a.heed(mut p, said, mut out)
+}

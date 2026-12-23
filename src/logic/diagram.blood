@@ -1,0 +1,754 @@
+/// Diagrams of a database's tables: each table as a box of its columns (and indexes, if asked
+/// for), with a line from every foreign key to the columns it refers to. From
+/// `workspace/diagram.rs`: which tables a diagram shows, where they go, zooming, moving and
+/// dragging, the lines' coordinates, the Mermaid export, and where moved tables are remembered.
+/// Loading the structures and drawing are the screen's.
+///
+/// Positions of tables are in canvas units, which are pixels at 100%. Everything the mouse does,
+/// and everything handed out to draw, is in pixels from the canvas's top left.
+namespace logic
+
+/// The most tables a diagram loads; past it, the rest are left out.
+pub const DIAGRAM_MAX_TABLES: u64 = 500
+/// A table's parts, in canvas units.
+pub const DIAGRAM_HEADER: f32 = 30.0
+pub const DIAGRAM_ROW: f32 = 22.0
+pub const DIAGRAM_CHAR: f32 = 7.3
+pub const DIAGRAM_PAD: f32 = 12.0
+priv const DG_GAP_X: f32 = 110.0
+priv const DG_GAP_Y: f32 = 36.0
+/// Below this zoom, tables show only their names.
+priv const DG_DETAIL_ZOOM: f32 = 0.45
+
+/// What a diagram shows.
+@derive(Eq)
+pub enum DiagramScope {
+    Database
+    Schema(str)
+    /// A table and the tables on either side of its foreign keys.
+    Around(db.Relation)
+}
+
+/// The key a database's or schema's arrangement is saved under. A table's own isn't saved.
+pub fn DiagramScope.key(s: DiagramScope) -> Option<str> {
+    match s {
+        .Database => .Some("*")
+        .Schema(schema) => .Some("schema:$schema")
+        .Around(_) => .None
+    }
+}
+
+/// A table as it was loaded.
+@derive(Eq)
+pub struct DiagramTable { pub relation: db.Relation, pub structure: db.TableStructure }
+
+/// A table's box.
+@derive(Eq)
+pub struct DiagramNode {
+    pub relation: db.Relation
+    pub structure: db.TableStructure
+    /// Top left, in canvas units.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32
+}
+
+/// A foreign key: from a column of one table to one of another, by their places.
+@derive(Eq)
+pub struct DiagramEdge {
+    pub from: u64
+    pub from_row: u64
+    pub to: u64
+    pub to_row: u64
+    pub name: str
+}
+
+@derive(Eq)
+pub enum DiagramState {
+    Loading { done: u64, total: u64 }
+    Ready
+    Failed(str)
+}
+
+/// What the mouse is dragging: a table by its place, or the background with `None`.
+@derive(Copy, Eq)
+pub struct DiagramDrag {
+    pub node: Option<u64>
+    /// Where the mouse went down.
+    pub x: f32
+    pub y: f32
+    /// Where the table was then, or how far the canvas was moved.
+    pub from_x: f32
+    pub from_y: f32
+    pub moved: bool = false
+}
+
+/// A line of a table's box.
+@derive(Eq)
+pub struct DiagramRow {
+    /// `PK`, `FK`, `UQ`, `IX`, or empty.
+    pub marker: str
+    pub text: str
+    /// A column's type; empty for an index.
+    pub data_type: str
+    /// A column that can't be NULL, shown bolder.
+    pub required: bool
+    pub index: bool
+}
+
+/// A foreign key's line: a curve from the referring column to the one it refers to.
+@derive(Copy, Eq)
+pub struct DiagramCurve {
+    pub from: (f32, f32)
+    pub from_control: (f32, f32)
+    pub to_control: (f32, f32)
+    pub to: (f32, f32)
+    /// It joins the selected table.
+    pub lit: bool
+}
+
+/// A straight stroke.
+@derive(Copy, Eq)
+pub struct DiagramStroke { pub x1: f32, pub y1: f32, pub x2: f32, pub y2: f32 }
+
+/// Where a table was moved to, by its display name.
+@derive(Eq)
+pub struct DiagramPlace { pub table: str, pub x: f32, pub y: f32 }
+
+/// What letting go of the mouse asks for.
+@derive(Eq)
+pub struct DiagramRelease {
+    /// A table was moved: save `Diagram.places()`.
+    pub save: bool = false
+    /// A table was double-clicked: open it.
+    pub open: Option<db.Relation> = .None
+}
+
+/// What the window's saved layout keeps of a diagram's tab.
+@derive(Eq, std.Json)
+pub struct DiagramInfo { pub connection: str, pub schema: Option<str> = .None }
+
+pub struct Diagram {
+    pub scope: DiagramScope
+    pub nodes: Vec<DiagramNode> = []
+    pub edges: Vec<DiagramEdge> = []
+    pub zoom: f32 = 1.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub drag: Option<DiagramDrag> = .None
+    pub selected: Option<u64> = .None
+    pub show_indexes: bool = false
+    pub state: DiagramState = DiagramState.Loading { done: 0, total: 0 }
+    /// Tables past `DIAGRAM_MAX_TABLES` that were left out.
+    pub left_out: u64 = 0
+    /// Fit the tables in view once the canvas has a size.
+    pub needs_fit: bool = true
+}
+
+priv fn dg_same(a: db.Relation, b: db.Relation) -> bool { a.name == b.name && a.schema == b.schema }
+
+/// Whether a foreign key's target is this table. A schema missing on either side matches any.
+priv fn dg_refers(r: db.Relation, schema: Option<str>, name: str) -> bool {
+    r.name == name && (schema is .None || r.schema is .None || r.schema == schema)
+}
+
+/// The tables of a database a diagram loads, and how many are left out.
+pub fn diagram_tables(relations: Vec<db.Relation>) -> (Vec<db.Relation>, u64) {
+    let tables: Vec<db.Relation> = [r.clone() for r in relations if r.kind is .Table | .ForeignTable]
+    let left_out = if tables.len() > DIAGRAM_MAX_TABLES { tables.len() - DIAGRAM_MAX_TABLES } else { 0 }
+    tables.truncate(DIAGRAM_MAX_TABLES)
+    (tables, left_out)
+}
+
+pub fn Diagram.new(move scope: DiagramScope) -> Diagram { Diagram { scope } }
+
+/// The tab's title.
+pub fn Diagram.heading(d: Diagram, connection: str) -> str {
+    match d.scope {
+        .Database => "$connection diagram"
+        .Schema(schema) => "$schema diagram"
+        .Around(relation) => relation.display_name()
+    }
+}
+
+pub fn Diagram.info(d: Diagram, connection: str) -> DiagramInfo {
+    let schema: Option<str> = match d.scope { .Schema(name) => .Some(name.clone()), _ => .None }
+    DiagramInfo { connection: connection.clone(), schema }
+}
+
+/// The places in `loaded` of the tables the scope shows.
+priv fn dg_wanted(scope: DiagramScope, loaded: Vec<DiagramTable>) -> Vec<u64> {
+    let keep: Vec<u64> = []
+    match scope {
+        .Database => for i in 0..loaded.len() { keep.push(i) }
+        .Schema(schema) => for i in 0..loaded.len() {
+            if loaded[i].relation.schema is .Some(s) && s == schema { keep.push(i) }
+        }
+        .Around(focus) => {
+            let .Some(center) = loaded.find_index { t => dg_same(t.relation, focus) } else { return keep }
+            keep.push(center)
+            for key in loaded[center].structure.foreign_keys {
+                let target = loaded.find_index { t => dg_refers(t.relation, key.ref_schema, key.ref_table) }
+                if target is .Some(i) && !dg_has(keep, i) { keep.push(i) }
+            }
+            for i in 0..loaded.len() {
+                let refers = loaded[i].structure.foreign_keys.any { key => dg_refers(focus, key.ref_schema, key.ref_table) }
+                if refers && !dg_has(keep, i) { keep.push(i) }
+            }
+        }
+    }
+    keep
+}
+
+priv fn dg_has(list: Vec<u64>, wanted: u64) -> bool {
+    for one in list { if one == wanted { return true } }
+    false
+}
+
+/// A box wide enough for its longest line, within reason.
+priv fn dg_node(t: DiagramTable) -> DiagramNode {
+    let longest = std.text.char_count(t.relation.display_name()) + 4
+    for c in t.structure.columns {
+        let type_len = std.text.char_count(c.data_type)
+        let line = std.text.char_count(c.name) + (if type_len < 24 { type_len } else { 24 }) + 3
+        if line > longest { longest = line }
+    }
+    let width = std.f32.clamp(longest.to_f32() * DIAGRAM_CHAR + DIAGRAM_PAD * 2.0 + 18.0, 170.0, 420.0)
+    DiagramNode { relation: t.relation.clone(), structure: t.structure.clone(), width }
+}
+
+/// Makes the boxes and lines for the scope from the loaded tables, and places them where they
+/// were left (`saved`, from `diagram_places_load`) or lays them out.
+pub fn Diagram.build(mut d: Diagram, loaded: Vec<DiagramTable>, saved: Vec<DiagramPlace>) {
+    let nodes: Vec<DiagramNode> = [dg_node(loaded[i]) for i in dg_wanted(d.scope, loaded)]
+    d.nodes = nodes
+    d.edges = diagram_edges(d.nodes)
+    d.selected = d.focus()
+    d.drag = .None
+    d.place(saved)
+    d.state = .Ready
+    d.needs_fit = true
+}
+
+/// Lays the tables out for their current heights, then puts back the ones that were moved. For
+/// after `show_indexes` changes, too.
+pub fn Diagram.place(mut d: Diagram, saved: Vec<DiagramPlace>) {
+    let focus = d.focus()
+    diagram_layout(mut d.nodes, d.edges, focus, d.show_indexes)
+    if saved.len() == 0 { return }
+    for i in 0..d.nodes.len() {
+        let name = d.nodes[i].relation.display_name()
+        if (saved.find_index { p => p.table == name }) is .Some(at) {
+            d.nodes[i].x = saved[at].x
+            d.nodes[i].y = saved[at].y
+        }
+    }
+}
+
+/// Lays the tables out again, forgetting where they were moved: save an empty arrangement after.
+pub fn Diagram.arrange(mut d: Diagram) {
+    d.place([])
+    d.needs_fit = true
+}
+
+/// Where every table is now, to save.
+pub fn Diagram.places(d: Diagram) -> Vec<DiagramPlace> {
+    [DiagramPlace { table: n.relation.display_name(), x: n.x, y: n.y } for n in d.nodes]
+}
+
+/// The table the layout centres on: the one a table tab is about.
+pub fn Diagram.focus(d: Diagram) -> Option<u64> {
+    match d.scope {
+        .Around(focus) => d.nodes.find_index { n => dg_same(n.relation, focus) }
+        _ => .None
+    }
+}
+
+/// Whether tables show their columns at this zoom, or only their names.
+pub fn Diagram.detail(d: Diagram) -> bool { d.zoom >= DG_DETAIL_ZOOM }
+
+/// Indexes other than the primary key, as `name (columns)`, and whether each is unique.
+pub fn DiagramNode.index_lines(n: DiagramNode) -> Vec<(str, bool)> {
+    [("${i.name} (${std.text.join(i.columns, ", ")})", i.unique) for i in n.structure.indexes if !i.primary]
+}
+
+/// How tall the box is, in canvas units.
+pub fn DiagramNode.height(n: DiagramNode, detail: bool, indexes: bool) -> f32 {
+    if !detail { return DIAGRAM_HEADER }
+    let rows = n.structure.columns.len()
+    if indexes { for i in n.structure.indexes { if !i.primary { rows += 1 } } }
+    DIAGRAM_HEADER + rows.to_f32() * DIAGRAM_ROW + 4.0
+}
+
+/// Whether a column is in one of its table's foreign keys.
+priv fn dg_keyed(n: DiagramNode, column: str) -> bool {
+    n.structure.foreign_keys.any { k => k.columns.any { c => c == column } }
+}
+
+/// The lines of a table's box: its columns, then its indexes if asked for.
+pub fn DiagramNode.rows(n: DiagramNode, indexes: bool) -> Vec<DiagramRow> {
+    let out: Vec<DiagramRow> = []
+    for c in n.structure.columns {
+        let marker = if c.primary_key { "PK" } else if dg_keyed(n, c.name) { "FK" } else { "" }
+        out.push(DiagramRow { marker, text: c.name.clone(), data_type: c.data_type.clone(), required: !c.nullable, index: false })
+    }
+    if indexes {
+        for (line, unique) in n.index_lines() {
+            out.push(DiagramRow { marker: if unique { "UQ" } else { "IX" }, text: line.clone(), data_type: "", required: false, index: true })
+        }
+    }
+    out
+}
+
+/// Zooms and moves so every table fits in view.
+pub fn Diagram.fit(mut d: Diagram, width: f32, height: f32) {
+    if d.nodes.len() == 0 || width < 10.0 || height < 10.0 { return }
+    let left = std.f32.MAX
+    let top = std.f32.MAX
+    let right = std.f32.MIN
+    let bottom = std.f32.MIN
+    for n in d.nodes {
+        left = left.min(n.x)
+        top = top.min(n.y)
+        right = right.max(n.x + n.width)
+        bottom = bottom.max(n.y + n.height(true, d.show_indexes))
+    }
+    let margin: f32 = 40.0
+    let across = (width - margin * 2.0) / (right - left)
+    // The toolbar takes the top.
+    let down = (height - margin * 2.0 - 30.0) / (bottom - top)
+    let zoom = std.f32.clamp(across.min(down), 0.1, 1.2)
+    d.zoom = zoom
+    d.pan_x = (width - (right - left) * zoom) / 2.0 - left * zoom
+    d.pan_y = (height - (bottom - top) * zoom) / 2.0 - top * zoom + 15.0
+}
+
+/// Fits once, when the tables are in and the canvas has a size. Whether it still waits for one.
+pub fn Diagram.fit_when_ready(mut d: Diagram, width: f32, height: f32) -> bool {
+    if !d.needs_fit || !(d.state is .Ready) { return false }
+    if width <= 10.0 { return true }
+    d.fit(width, height)
+    d.needs_fit = false
+    false
+}
+
+/// Zooms by a factor, keeping the point `(x, y)` where it is. The buttons use the middle.
+pub fn Diagram.zoom_by(mut d: Diagram, factor: f32, x: f32, y: f32) {
+    let zoom = std.f32.clamp(d.zoom * factor, 0.1, 2.5)
+    let at_x = (x - d.pan_x) / d.zoom
+    let at_y = (y - d.pan_y) / d.zoom
+    d.pan_x = x - at_x * zoom
+    d.pan_y = y - at_y * zoom
+    d.zoom = zoom
+}
+
+/// Scrolling moves the canvas; with ⌘ or Ctrl held it zooms around the mouse.
+pub fn Diagram.scroll(mut d: Diagram, dx: f32, dy: f32, zooming: bool, x: f32, y: f32) {
+    if zooming {
+        d.zoom_by(std.f32.clamp(1.0 + dy * 0.004, 0.5, 2.0), x, y)
+    } else {
+        d.pan_x += dx
+        d.pan_y += dy
+    }
+}
+
+/// `85%`
+pub fn Diagram.zoom_label(d: Diagram) -> str { "${std.text.fmt_f32_fixed(d.zoom * 100.0, 0)}%" }
+
+/// The table whose header is at a point, the topmost of them. Tables are dragged and opened by
+/// their headers; the rest of one is background.
+pub fn Diagram.header_at(d: Diagram, x: f32, y: f32) -> Option<u64> {
+    let i = d.nodes.len()
+    while i > 0 {
+        i -= 1
+        let left = d.pan_x + d.nodes[i].x * d.zoom
+        let top = d.pan_y + d.nodes[i].y * d.zoom
+        if x >= left && y >= top && x < left + d.nodes[i].width * d.zoom && y < top + DIAGRAM_HEADER * d.zoom {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The left button went down: on a table's header that selects the table and starts dragging
+/// it, elsewhere it selects nothing and starts moving the canvas.
+pub fn Diagram.press(mut d: Diagram, x: f32, y: f32) {
+    let node = d.header_at(x, y)
+    d.selected = node
+    d.drag = match node {
+        .Some(i) => .Some(DiagramDrag { node, x, y, from_x: d.nodes[i].x, from_y: d.nodes[i].y })
+        .None => .Some(DiagramDrag { node, x, y, from_x: d.pan_x, from_y: d.pan_y })
+    }
+}
+
+/// The mouse moved. Whether there is anything new to draw.
+pub fn Diagram.drag_to(mut d: Diagram, x: f32, y: f32) -> bool {
+    let .Some(drag) = d.drag else { return false }
+    match drag.node {
+        .None => {
+            d.pan_x = drag.from_x + x - drag.x
+            d.pan_y = drag.from_y + y - drag.y
+        }
+        .Some(i) => {
+            let dx = (x - drag.x) / d.zoom
+            let dy = (y - drag.y) / d.zoom
+            let moved = drag.moved || dx > 2.0 || dx < -2.0 || dy > 2.0 || dy < -2.0
+            d.drag = .Some(DiagramDrag { moved, ..drag })
+            if i < d.nodes.len() {
+                d.nodes[i].x = drag.from_x + dx
+                d.nodes[i].y = drag.from_y + dy
+            }
+        }
+    }
+    true
+}
+
+/// The left button came up, inside the canvas or out, on its `clicks`th click in a row.
+pub fn Diagram.release(mut d: Diagram, clicks: u64) -> DiagramRelease {
+    let out = DiagramRelease {}
+    if d.drag is .Some(drag) && drag.node is .Some(i) {
+        out.save = drag.moved
+        if clicks >= 2 && i < d.nodes.len() { out.open = .Some(d.nodes[i].relation.clone()) }
+    }
+    d.drag = .None
+    out
+}
+
+/// Whether the canvas itself is being moved, for the cursor.
+pub fn Diagram.is_panning(d: Diagram) -> bool { d.drag is .Some(drag) && drag.node is .None }
+
+/// Where a table's box is on the canvas, in pixels: left, top, width, height.
+pub fn Diagram.node_rect(d: Diagram, i: u64) -> (f32, f32, f32, f32) {
+    let n = d.nodes[i]
+    (
+        d.pan_x + n.x * d.zoom,
+        d.pan_y + n.y * d.zoom,
+        n.width * d.zoom,
+        n.height(d.detail(), d.show_indexes) * d.zoom,
+    )
+}
+
+/// The tables in view, which are the only ones worth drawing. All of them while the canvas has
+/// no size yet.
+pub fn Diagram.visible(d: Diagram, width: f32, height: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.nodes.len() {
+        let (x, y, w, h) = d.node_rect(i)
+        if width < 10.0 || (x + w > 0.0 && y + h > 0.0 && x < width && y < height) { out.push(i) }
+    }
+    out
+}
+
+/// Whether a foreign key joins the table and the selected one.
+pub fn Diagram.is_related(d: Diagram, i: u64) -> bool {
+    let .Some(s) = d.selected else { return false }
+    d.edges.any { e => (e.from == s && e.to == i) || (e.to == s && e.from == i) }
+}
+
+priv fn dg_row_y(n: DiagramNode, row: u64, detail: bool) -> f32 {
+    if detail { n.y + DIAGRAM_HEADER + row.to_f32() * DIAGRAM_ROW + DIAGRAM_ROW / 2.0 } else { n.y + DIAGRAM_HEADER / 2.0 }
+}
+
+/// The foreign keys' lines, in the order of `edges`. A line leaves from the side facing the table
+/// it goes to; one from a table to itself loops on its right.
+pub fn Diagram.curves(d: Diagram) -> Vec<DiagramCurve> {
+    let detail = d.detail()
+    let out: Vec<DiagramCurve> = []
+    for e in d.edges {
+        let from = d.nodes[e.from]
+        let to = d.nodes[e.to]
+        let y1 = dg_row_y(from, e.from_row, detail)
+        let y2 = dg_row_y(to, e.to_row, detail)
+        let x1 = from.x + from.width
+        let x2 = to.x
+        // How far each end reaches out before turning, to the right when positive.
+        let reach1: f32 = 40.0
+        let reach2: f32 = 40.0
+        if e.from == e.to {
+            x2 = x1
+        } else if to.x + to.width / 2.0 >= from.x + from.width / 2.0 {
+            reach1 = ((x2 - x1).abs() / 2.0).max(40.0)
+            reach2 = -reach1
+        } else {
+            x1 = from.x
+            x2 = to.x + to.width
+            reach2 = ((x1 - x2).abs() / 2.0).max(40.0)
+            reach1 = -reach2
+        }
+        let lit = d.selected is .Some(s) && (s == e.from || s == e.to)
+        out.push(DiagramCurve {
+            from: d.to_screen(x1, y1)
+            from_control: d.to_screen(x1 + reach1, y1)
+            to_control: d.to_screen(x2 + reach2, y2)
+            to: d.to_screen(x2, y2)
+            lit
+        })
+    }
+    out
+}
+
+/// A point in canvas units as pixels on the canvas.
+pub fn Diagram.to_screen(d: Diagram, x: f32, y: f32) -> (f32, f32) { (d.pan_x + x * d.zoom, d.pan_y + y * d.zoom) }
+
+/// The marks at a line's ends: a fork where the many rows are, a bar where the one is.
+pub fn DiagramCurve.marks(c: DiagramCurve) -> Vec<DiagramStroke> {
+    let toward: f32 = if c.from_control.0 >= c.from.0 { 1.0 } else { -1.0 }
+    let back: f32 = if c.to_control.0 >= c.to.0 { 1.0 } else { -1.0 }
+    let (x, y) = c.from
+    let tip = x + toward * 9.0
+    let bar = c.to.0 + back * 7.0
+    [
+        DiagramStroke { x1: tip, y1: y, x2: x, y2: y - 5.0 },
+        DiagramStroke { x1: tip, y1: y, x2: x, y2: y },
+        DiagramStroke { x1: tip, y1: y, x2: x, y2: y + 5.0 },
+        DiagramStroke { x1: bar, y1: c.to.1 - 5.0, x2: bar, y2: c.to.1 + 5.0 },
+    ]
+}
+
+/// What covers the canvas while there is nothing to show on it.
+pub fn Diagram.message(d: Diagram) -> Option<str> {
+    match d.state {
+        .Loading { done, total } => .Some(if total == 0 { "Listing tables…" } else { "Reading table $done of $total…" })
+        .Failed(why) => .Some("Couldn't load the tables: $why")
+        .Ready => {
+            if d.nodes.len() > 0 { return .None }
+            .Some(if d.scope is .Around(_) { "This table has no foreign keys, and none refer to it." } else { "No tables here." })
+        }
+    }
+}
+
+/// The note about tables left out, when some were.
+pub fn Diagram.left_out_note(d: Diagram) -> Option<str> {
+    if d.left_out == 0 { return .None }
+    .Some("${d.left_out} more tables weren't loaded; a diagram shows at most $DIAGRAM_MAX_TABLES.")
+}
+
+/// Text as a Mermaid name, which can hold only letters, digits and `_`.
+priv fn dg_word(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if base.is_word(c) { out.push_char(c) } else { out.push("_") } }
+    out
+}
+
+priv fn dg_word_or(text: str) -> str { if text == "" { "_" } else { dg_word(text) } }
+
+/// The diagram as Mermaid's `erDiagram`, for docs and assistants.
+pub fn Diagram.mermaid(d: Diagram) -> str {
+    let out = "erDiagram\n"
+    for n in d.nodes {
+        out.push("    ${dg_word(n.relation.display_name())} {\n")
+        for c in n.structure.columns {
+            let foreign = dg_keyed(n, c.name)
+            let keys = if c.primary_key && foreign { " PK, FK" } else if c.primary_key { " PK" } else if foreign { " FK" } else { "" }
+            out.push("        ${dg_word_or(c.data_type)} ${dg_word_or(c.name)}$keys\n")
+        }
+        out.push("    }\n")
+    }
+    for e in d.edges {
+        let from = dg_word(d.nodes[e.from].relation.display_name())
+        let to = dg_word(d.nodes[e.to].relation.display_name())
+        out.push("    $from }o--|| $to : \"${e.name.replace("\"", "'")}\"\n")
+    }
+    out
+}
+
+/// The place of a foreign key's first column in its table; the first when it isn't there.
+priv fn dg_column(n: DiagramNode, names: Vec<str>) -> u64 {
+    if names.len() == 0 { return 0 }
+    n.structure.columns.find_index { c => c.name == names[0] } ?? 0
+}
+
+/// The foreign keys between the tables shown.
+pub fn diagram_edges(nodes: Vec<DiagramNode>) -> Vec<DiagramEdge> {
+    let out: Vec<DiagramEdge> = []
+    for from in 0..nodes.len() {
+        for key in nodes[from].structure.foreign_keys {
+            let target = nodes.find_index { n => dg_refers(n.relation, key.ref_schema, key.ref_table) }
+            let .Some(to) = target else { continue }
+            out.push(DiagramEdge {
+                from
+                from_row: dg_column(nodes[from], key.columns)
+                to
+                to_row: dg_column(nodes[to], key.ref_columns)
+                name: key.name.clone()
+            })
+        }
+    }
+    out
+}
+
+/// How long the chain of references from each table is. Capped, since references can go round.
+priv fn dg_ranks(n: u64, edges: Vec<DiagramEdge>) -> Vec<u64> {
+    let rank: Vec<u64> = [0u64 for _ in 0..n]
+    for _ in 0..(if n < 64 { n } else { 64 }) {
+        let changed = false
+        for e in edges {
+            if e.from == e.to { continue }
+            let next = rank[e.to] + 1
+            if rank[e.from] < next && next < n {
+                rank[e.from] = next
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    rank
+}
+
+/// The average place of a table's neighbours in their columns, or its own without any.
+priv fn dg_weight(i: u64, edges: Vec<DiagramEdge>, order: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    for e in edges {
+        if e.from == e.to || (e.from != i && e.to != i) { continue }
+        sum += order[if e.from == i { e.to } else { e.from }]
+        count += 1.0
+    }
+    if count == 0.0 { order[i] } else { sum / count }
+}
+
+/// Places the tables in columns: those that refer to nothing on the left, each other one right of
+/// everything it refers to. Within a column, tables sit near the tables they're joined to. Tables
+/// joined to nothing go in a grid underneath. With a focus, its column is the middle one.
+pub fn diagram_layout(mut nodes: Vec<DiagramNode>, edges: Vec<DiagramEdge>, focus: Option<u64>, indexes: bool) {
+    let n = nodes.len()
+    if n == 0 { return }
+    let rank = dg_ranks(n, edges)
+    let joined: Vec<bool> = [false for _ in 0..n]
+    for e in edges { if e.from != e.to { joined[e.from] = true; joined[e.to] = true } }
+    if focus is .Some(f) {
+        // Around a table: what it refers to left, it, what refers to it right.
+        for i in 0..n { rank[i] = 2 }
+        for e in edges { if e.from == f { rank[e.to] = 0 } }
+        rank[f] = 1
+    }
+    let names: Vec<str> = [std.text.lower(node.relation.display_name()) for node in nodes]
+    let columns: u64 = 1
+    for r in rank { if r + 1 > columns { columns = r + 1 } }
+    let by_rank: Vec<Vec<u64>> = []
+    for r in 0..columns {
+        let column: Vec<u64> = [i for i in 0..n if rank[i] == r && (joined[i] || focus is .Some(_))]
+        column.sort_by({ (a: u64, b: u64) -> Ordering => std.text.cmp(names[a], names[b]) })
+        by_rank.push(column)
+    }
+    // A few sweeps placing each table by the average place of its neighbours.
+    let order: Vec<f32> = [0.0f32 for _ in 0..n]
+    for _ in 0..4 {
+        for column in by_rank { for place in 0..column.len() { order[column[place]] = place.to_f32() } }
+        for r in 0..by_rank.len() {
+            let weighed: Vec<(u64, f32)> = [(i, dg_weight(i, edges, order)) for i in by_rank[r]]
+            weighed.sort_by({ (a: (u64, f32), b: (u64, f32)) -> Ordering => a.1.cmp(b.1) })
+            by_rank[r] = [w.0 for w in weighed]
+        }
+    }
+    let x: f32 = 0.0
+    let bottom: f32 = 0.0
+    for column in by_rank {
+        let width: f32 = 0.0
+        let y: f32 = 0.0
+        for i in column {
+            nodes[i].x = x
+            nodes[i].y = y
+            width = width.max(nodes[i].width)
+            y += nodes[i].height(true, indexes) + DG_GAP_Y
+        }
+        bottom = bottom.max(y)
+        if column.len() > 0 { x += width + DG_GAP_X }
+    }
+    if focus is .Some(_) { return }
+    // The rest in rows underneath, about as wide as the columns above.
+    let loose: Vec<u64> = [i for i in 0..n if !joined[i]]
+    loose.sort_by({ (a: u64, b: u64) -> Ordering => std.text.cmp(names[a], names[b]) })
+    let row_width = x.max(1600.0)
+    let left: f32 = 0.0
+    let top = if bottom > 0.0 { bottom + DG_GAP_Y * 2.0 } else { 0.0 }
+    let row_height: f32 = 0.0
+    for i in loose {
+        if left > 0.0 && left + nodes[i].width > row_width {
+            left = 0.0
+            top += row_height + DG_GAP_Y
+            row_height = 0.0
+        }
+        nodes[i].x = left
+        nodes[i].y = top
+        left += nodes[i].width + DG_GAP_X / 2.0
+        row_height = row_height.max(nodes[i].height(true, indexes))
+    }
+}
+
+/// Connection id → diagram → table → top left, as `diagrams.json` in the config directory has it.
+priv fn dg_read_places() -> std.Map<str, std.Map<str, std.Map<str, Vec<f32>>>> needs { base.C, base.Sys } {
+    let none: std.Map<str, std.Map<str, std.Map<str, Vec<f32>>>> = std.Map.new()
+    let .Some(dir) = base.config_dir() else { return none }
+    let .Some(text) = base.read_text("$dir/diagrams.json") else { return none }
+    (try std.json.decode<std.Map<str, std.Map<str, std.Map<str, Vec<f32>>>>>(text)).ok() ?? none
+}
+
+/// Where a diagram's tables were moved to. Nothing for a diagram around one table.
+pub fn diagram_places_load(connection: str, scope: DiagramScope) -> Vec<DiagramPlace> needs { base.C, base.Sys } {
+    let out: Vec<DiagramPlace> = []
+    let .Some(key) = scope.key() else { return out }
+    let saved = dg_read_places()
+    if saved.get_view_str(connection) is .Some(diagrams) && diagrams.get_view_str(key) is .Some(tables) {
+        tables.for_each { name, at =>
+            if at.len() == 2 { out.push(DiagramPlace { table: name.clone(), x: at[0], y: at[1] }) }
+        }
+    }
+    out
+}
+
+/// Remembers a diagram's arrangement, or forgets it when empty.
+pub fn diagram_places_save(connection: str, scope: DiagramScope, places: Vec<DiagramPlace>) needs { base.C, base.Sys } {
+    let .Some(key) = scope.key() else { return }
+    let .Some(dir) = base.config_dir() else { return }
+    let saved = dg_read_places()
+    let diagrams: std.Map<str, std.Map<str, Vec<f32>>> = std.Map.new()
+    if saved.get_view_str(connection) is .Some(d) { diagrams = d.to_owned() }
+    if places.len() == 0 {
+        let _ = diagrams.remove(key)
+    } else {
+        let tables: std.Map<str, Vec<f32>> = std.Map.new()
+        for p in places { tables.insert(p.table.clone(), [p.x, p.y]) }
+        diagrams.insert(key.clone(), tables)
+    }
+    if diagrams.len() == 0 { let _ = saved.remove(connection) } else { saved.insert(connection.clone(), diagrams) }
+    if (try base.write_file("$dir/diagrams.json", std.json.encode(saved))) is .Err(e) {
+        base.log(.Warn, "couldn't save the diagram's arrangement: ${e.msg}")
+    }
+}
+
+priv fn dg_test_table(schema: str, name: str, columns: Vec<str>, keys: Vec<(str, str)>) -> DiagramTable {
+    DiagramTable {
+        relation: db.Relation { schema: .Some(schema.clone()), name: name.clone(), kind: .Table }
+        structure: db.TableStructure {
+            columns: [db.ColumnInfo { name: c.clone(), data_type: "int", nullable: c != "id", default: .None, primary_key: c == "id" } for c in columns]
+            indexes: [
+                db.IndexInfo { name: "${name}_pkey", columns: ["id"], unique: true, primary: true, partial: false },
+                db.IndexInfo { name: "${name}_x", columns: ["id", "b"], unique: false, primary: false, partial: false },
+            ]
+            foreign_keys: [
+                db.ForeignKey { name: "${name}_${k.0}", columns: [k.0.clone()], ref_schema: .Some(schema.clone()), ref_table: k.1.clone(), ref_columns: ["id"] } for k in keys
+            ]
+        }
+    }
+}
+
+/// Orders refer to users and items, items to makers; logs stand alone, and `s2.other` elsewhere.
+priv fn dg_test_tables() -> Vec<DiagramTable> {
+    [
+        dg_test_table("public", "orders", ["id", "user_id", "item_id"], [("user_id", "users"), ("item_id", "items")]),
+        dg_test_table("public", "users", ["id", "name"], []),
+        dg_test_table("public", "items", ["id", "maker_id"], [("maker_id", "makers")]),
+        dg_test_table("public", "makers", ["id"], []),
+        dg_test_table("public", "logs", ["id"], []),
+        dg_test_table("s2", "other", ["id"], []),
+    ]
+}
+
+priv fn dg_test_diagram(move scope: DiagramScope) -> Diagram {
+    let d = Diagram.new(scope)
+    d.build(dg_test_tables(), [])
+    d
+}
+
+priv fn dg_test_names(d: Diagram) -> Vec<str> { [n.relation.display_name() for n in d.nodes] }

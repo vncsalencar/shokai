@@ -1,0 +1,62 @@
+/// The value panel beside a result. It only shows values: they came from a query, not a table, so
+/// there is nothing to write an edit back to.
+namespace query
+
+fn State.panel_open(s: State, cx: look.Ctx) -> bool { s.tab.panel.is_visible(cx.settings.value_panel.open) }
+
+fn State.side_at(s: State, cx: look.Ctx) -> ui.Id { cx.here.child("all").child("results").child("split").child("side") }
+
+fn State.selected(s: State) -> Option<(u64, u64)> { s.grid.cell(s.rows.rows.len(), s.rows.names.len()) }
+
+/// Keeps the panel on the selected cell, or on its row in Row mode.
+fn State.show_selected(mut s: State, cx: look.Ctx) {
+    if s.panel_open(cx) {
+        let at = s.selected()
+        if s.value.wants_row(cx.settings.value_panel.mode) {
+            let _ = s.value.show_row(if at is .Some((row, col)) { logic.value_row_of(s.rows.names, s.rows.rows, row, col) } else { .None })
+        } else {
+            s.value.show(if at is .Some((row, col)) { logic.value_cell_of(s.rows.names, s.rows.rows, row, col) } else { .None })
+        }
+    }
+    s.side.take(s.value)
+}
+
+/// Opens the panel on a value with the cursor in it, to select and search. If it was closed it
+/// closes again when that is done.
+fn State.inspect(mut s: State, row: u64, col: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let .Some(cell) = logic.value_cell_of(s.rows.names, s.rows.rows, row, col) else { return }
+    s.tab.panel.inspect(cx.settings.value_panel.open)
+    s.value.edit(cell)
+    s.side.take(s.value)
+    let c = ui.Cmds.new<aside.Msg>()
+    s.side.focus(mut c, s.side_at(cx))
+    look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+}
+
+fn State.focus_grid(s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<sheet.Msg>()
+    s.grid.focus(mut c, s.grid_at(cx))
+    look.pass(mut cmds, move c, { move m: sheet.Msg => .Grid { m: move m } })
+}
+
+fn State.toggle_panel(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let open = s.tab.panel.toggle(cx.settings.value_panel.open)
+    if !open && s.side.inside { s.focus_grid(mut cx, mut cmds) }
+    s.set_open(open, mut cx)
+}
+
+fn State.set_open(mut s: State, open: bool, mut cx: look.Ctx) {
+    if cx.settings.value_panel.open != open { cx.settings.value_panel.open = open; cx.wish(.SaveSettings) }
+    s.show_selected(cx)
+}
+
+fn State.panel_told(mut s: State, e: logic.ValuePanelEvent, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    match s.tab.panel.on_event(e) {
+        .Nothing => {}
+        .FocusResult => { s.show_selected(cx); s.focus_grid(mut cx, mut cmds) }
+        .ClosePanel => { s.set_open(false, mut cx); s.focus_grid(mut cx, mut cmds) }
+        .SelectCell { row, col } => { s.grid.sel = .Cell { row, col }; s.grid.show_cell(row, col); s.show_selected(cx) }
+        .InspectCell { row, col } => { s.grid.sel = .Cell { row, col }; s.inspect(row, col, mut cx, mut cmds) }
+        .ShowSelection => s.show_selected(cx)
+    }
+}

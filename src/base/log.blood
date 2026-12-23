@@ -1,0 +1,50 @@
+/// Logging to a file a day in the config directory, `logs/shokai.<date>.log`, five of them kept:
+/// the only record a user can send. `SHOKAI_LOG` sets how much, from `error` to `trace`.
+namespace base
+
+@derive(Copy, Eq, Ord)
+pub enum Level { Error, Warn, Info, Debug, Trace }
+
+priv const KEEP_LOGS: u64 = 5
+
+priv fn Level.name(l: Level) -> str {
+    match l { .Error => "ERROR", .Warn => "WARN", .Info => "INFO", .Debug => "DEBUG", .Trace => "TRACE" }
+}
+
+/// The level asked for. A filter can name parts of the program, `a=debug,info`; the plain level
+/// in it, or else the last one, counts for all of them.
+priv fn wanted(filter: str) -> Level {
+    let level: Level = .Info
+    for part in filter.split(",") {
+        let name = match cut(part, "=") { .Some((_, l)) => l.clone(), .None => part.clone() }
+        match std.text.ascii_lower_str(name.trim()) {
+            "error" | "off" => level = .Error
+            "warn" => level = .Warn
+            "info" => level = .Info
+            "debug" => level = .Debug
+            "trace" => level = .Trace
+            _ => {}
+        }
+        if !part.contains("=") { return level }
+    }
+    level
+}
+
+/// Writes a line to the log, and to standard error when something went wrong.
+pub fn log(level: Level, text: str) needs { C, base.Sys } {
+    if level > wanted(env("SHOKAI_LOG") ?? "info") { return }
+    let at = C.unix_time()
+    let time = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at.to_i64() * 1_000_000_000 }), "%Y-%m-%dT%H:%M:%SZ")
+    let line = "$time ${level.name()} $text\n"
+    if level <= .Warn { let _ = C.write_err(line) }
+    let .Some(dir) = config_dir() else { return }
+    let logs = "$dir/logs"
+    let path = "$logs/shokai.${part(time, 0, 10)}.log"
+    if C.append(path, line) != 0 { return }
+    // The first line of a day: make the folder, and drop the oldest files.
+    if (try make_dir(logs)) is .Err(_) { return }
+    let _ = C.append(path, line)
+    let days = [d.clone() for d in stems(logs, "log") if d.starts_with("shokai.")]
+    days.sort()
+    for i in 0..days.len() { if i + KEEP_LOGS < days.len() { remove_file("$logs/${days[i]}.log") } }
+}

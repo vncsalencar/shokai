@@ -1,0 +1,112 @@
+/// Connections kept open between calls. Each opens on first use and stays open for the next call;
+/// one that fails is closed, so the next call opens a new one.
+///
+/// A connection runs one statement at a time. Whoever takes one out has it to itself, and the
+/// others wait their turn.
+namespace mcp
+
+priv struct Slot {
+    /// Tells this opening of the connection from a later one. A worker whose slot is gone or
+    /// was opened again closes what it holds instead of putting it back.
+    turn: u64
+    /// What it was opened with; a change in the app opens it again.
+    saved: store.Saved
+    /// The connection, unless someone has it.
+    idle: Option<db.Conn> = .None
+    canceller: Option<db.Canceller> = .None
+}
+
+struct Pool { priv slots: Vec<Slot> = [], priv turns: u64 = 0 }
+
+/// What asking for a connection comes to. `Open` is for the asker to open it, after closing the
+/// one it replaces.
+priv enum Taken { Ready { conn: db.Conn, turn: u64 }, Open { turn: u64, old: Option<db.Conn> }, Busy }
+
+/// Whether two versions of a saved connection connect the same way.
+priv fn same_settings(a: store.Saved, b: store.Saved) -> bool {
+    a.connect_params() == b.connect_params() && a.save_password == b.save_password
+}
+
+priv fn Pool.take(mut p: Pool, saved: store.Saved) -> Taken {
+    let old: Option<db.Conn> = .None
+    let at = p.slots.find_index { s => s.saved.id == saved.id }
+    if at is .Some(i) {
+        if same_settings(p.slots[i].saved, saved) {
+            let turn = p.slots[i].turn
+            return match std.mem.take(mut p.slots[i].idle) { .Some(conn) => .Ready { conn, turn }, .None => .Busy }
+        }
+        old = std.mem.take(mut p.slots[i].idle)
+        p.slots.retain { s => s.saved.id != saved.id }
+    }
+    p.turns += 1
+    p.slots.push(Slot { turn: p.turns, saved: saved.clone() })
+    .Open { turn: p.turns, old }
+}
+
+priv fn Pool.opened(mut p: Pool, turn: u64, c: db.Canceller) {
+    let at = p.slots.find_index { s => s.turn == turn }
+    if at is .Some(i) { p.slots[i].canceller = .Some(c.clone()) }
+}
+
+/// Puts a connection back, or says no when its slot is gone.
+priv fn Pool.put(mut p: Pool, turn: u64, conn: db.Conn) -> bool {
+    let at = p.slots.find_index { s => s.turn == turn }
+    let .Some(i) = at else { return false }
+    p.slots[i].idle = .Some(conn.clone())
+    true
+}
+
+priv fn Pool.forget(mut p: Pool, turn: u64) { p.slots.retain { s => s.turn != turn } }
+
+/// Forgets a connection that is running something, and returns how to stop it.
+fn Pool.abandon(mut p: Pool, id: str) -> Option<db.Canceller> {
+    let found: Option<db.Canceller> = .None
+    for s in p.slots { if s.saved.id == id { found = s.canceller.clone() } }
+    p.slots.retain { s => s.saved.id != id }
+    found
+}
+
+/// Everything there is: idle connections to close, and how to stop the busy ones.
+fn Pool.empty(mut p: Pool) -> (Vec<db.Conn>, Vec<db.Canceller>) {
+    let idle: Vec<db.Conn> = []
+    let busy: Vec<db.Canceller> = []
+    for s in p.slots {
+        match s.idle { .Some(c) => idle.push(c.clone()), .None => if s.canceller is .Some(c) { busy.push(c.clone()) } }
+    }
+    p.slots.clear()
+    (idle, busy)
+}
+
+/// Runs `work` on a saved connection. Meanwhile `given_up` can turn true, when nobody waits for
+/// the answer any more.
+fn with_connection(pool: std.sync.Mutex<Pool>, saved: store.Saved, read_only: bool, given_up: std.sync.Atomic<bool>, work: Work) -> Outcome needs { base.C, base.Sys } fails { base.Fault } {
+    loop {
+        if given_up.load(std.sync.Ordering.Acquire) { fail base.Fault { msg: "cancelled" } }
+        let taken = pool.with { mut p => p.take(saved) }
+        match taken {
+            .Busy => std.sys.Clock.sleep(std.time.millis(5))
+            .Ready { conn, turn } => return use_connection(pool, conn, turn, work)?
+            .Open { turn, old } => {
+                if old is .Some(c) { let stale = c.clone(); stale.close() }
+                base.log(.Info, "mcp: connecting id=${saved.id}")
+                let params = saved.connect_params()
+                if read_only { params.read_only = true }
+                match (try cmd.connect(.Some(saved.clone()), params)) {
+                    .Err(e) => { pool.with { mut p => p.forget(turn) }; fail e.clone() }
+                    .Ok(conn) => {
+                        pool.with { mut p => p.opened(turn, conn.canceller()) }
+                        return use_connection(pool, conn, turn, work)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn use_connection(pool: std.sync.Mutex<Pool>, given: db.Conn, turn: u64, work: Work) -> Outcome needs { base.C } fails { base.Fault } {
+    let conn = given.clone()
+    let done = try work.run(mut conn)
+    if done is .Err(_) { pool.with { mut p => p.forget(turn) } }
+    if !(pool.with { mut p => p.put(turn, conn) }) { conn.close() }
+    match done { .Ok(o) => o.clone(), .Err(e) => fail e.clone() }
+}

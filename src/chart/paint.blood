@@ -1,0 +1,210 @@
+/// How a diagram is drawn: the lines, a layer for each table in view, and what stands over them.
+namespace chart
+
+/// Curves to a canvas of the kit, which holds 256 strokes: a curve is up to 16, its marks four.
+const CURVES: u64 = 12
+/// More lines than this and only the lit ones get their marks, or the kit's 4096 strokes run out.
+const MARKED: u64 = 400
+/// Rows of columns drawn at most, for the kit's 32768 glyphs.
+const ROWS: u64 = 1300
+
+struct Inks {
+    back: ui.Color, edge: ui.Color, related: ui.Color, picked: ui.Color
+    head: ui.Color, picked_head: ui.Color, text: ui.Color, faint: ui.Color
+    primary_key: ui.Color, foreign_key: ui.Color, line: ui.Color, shadow: ui.Color
+}
+
+fn inks(t: theme.Theme) -> Inks {
+    Inks {
+        back: look.tint(t.popover), edge: look.tint(t.border), related: look.tint(t.primary.opacity(0.5)), picked: look.tint(t.primary)
+        head: look.tint(t.popover.under(t.muted)), picked_head: look.tint(t.popover.under(t.primary.opacity(0.18)))
+        text: look.tint(t.popover_foreground), faint: look.tint(t.muted_foreground)
+        primary_key: look.tint(t.warning), foreign_key: look.tint(t.info), line: look.tint(t.muted_foreground.opacity(0.55))
+        shadow: ui.Color.srgb(0u8, 0u8, 0u8, if t.shadow { 0.035 } else { 0.0 })
+    }
+}
+
+pub fn draw(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    let t = cx.look.t
+    let ground = v.style(ui.Style { bg: .Some(look.tint(t.background)), clip_children: true })
+    v.stack("chart", ui.Box { h: .Fill, style: ground }) { mut v =>
+        let window = v.vp()
+        let at = v.placed("canvas") ?? ui.Rect.new(0.0, 0.0, window.w, window.h)
+        let (w, h) = (at.w, at.h)
+        if s.d.needs_fit && s.d.state is .Ready {
+            // The size of the canvas is only known here, and the state can't change here.
+            let fitted = s.d.clone()
+            fitted.fit(w, h)
+            canvas(mut v, s, fitted, cx, w, h)
+            tools(mut v, fitted, cx, w, h)
+        } else {
+            canvas(mut v, s, s.d, cx, w, h)
+            if s.d.state is .Ready { tools(mut v, s.d, cx, w, h) }
+        }
+        if s.d.message() is .Some(text) {
+            v.col("message", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("text", text, v.style(look.ink(t.muted_foreground, cx.look.sm())))
+            }
+        }
+        if s.d.left_out_note() is .Some(text) {
+            v.col("note", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { mut v =>
+                v.text("text", text, v.style(look.ink(t.warning, cx.look.xs())))
+            }
+        }
+    }
+}
+
+fn canvas(mut v: ui.View<Msg>, s: State, d: logic.Diagram, cx: look.Ctx, w: f32, h: f32) {
+    let ink = inks(cx.look.t)
+    v.stack("canvas", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.cursor(if d.is_panning() || d.drag is .Some(_) { .Grabbing } else if s.on_header { .Grab } else { .Default })
+        if d.state is .Ready {
+            lines(mut v, d, ink, w, h)
+            let cell = v.measure_text("0000000000", ui.Font.sized(12.0, look.FACE_CODE)) / 120.0
+            let room = ROWS
+            for i in d.visible(w, h) {
+                v.col_ix(i, ui.Box.fill()) { mut v => box(mut v, d, i, ink, cell, h, mut room) }
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(Msg { what: .Press { x: e.x, y: e.y, clicks }, w, h }) } else { .Pass }
+            .Move => {
+                let over = d.header_at(e.x, e.y) is .Some(_)
+                if d.drag is .Some(_) { .Send(Msg { what: .Drag { x: e.x, y: e.y }, w, h }) }
+                else if over != s.on_header { .Send(Msg { what: .Hover { on: over }, w, h }) }
+                else { .Pass }
+            }
+            .Up { button } => if button is .Left && d.drag is .Some(_) { .Send(Msg { what: .Release, w, h }) } else { .Pass }
+            .Cancel => if d.drag is .Some(_) { .Send(Msg { what: .Release, w, h }) } else { .Pass }
+            .Leave => if s.on_header { .Send(Msg { what: .Hover { on: false }, w, h }) } else { .Pass }
+            .Wheel { dx, dy, .. } => .Send(Msg { what: .Scroll { dx, dy, zoom: e.mods.cmd, x: e.x, y: e.y }, w, h })
+            _ => .Pass
+        }
+    }
+}
+
+/// The foreign keys, under the tables. Those out of view are left out.
+fn lines(mut v: ui.View<Msg>, d: logic.Diagram, ink: Inks, w: f32, h: f32) {
+    let curves: Vec<logic.DiagramCurve> = [c for c in d.curves() if in_view(c, w, h)]
+    let all = curves.len() <= MARKED
+    let from: u64 = 0
+    while from < curves.len() {
+        let to = std.num.min(from + CURVES, curves.len())
+        v.canvas("lines-$from", ui.Size { w, h }) { mut c, _ =>
+            for i in from..to {
+                let k = curves[i]
+                let color = if k.lit { ink.picked } else { ink.line }
+                c.cubic_bezier(pt(k.from), pt(k.from_control), pt(k.to_control), pt(k.to), ui.canvas.StrokeStyle { width: if k.lit { 2.0 } else { 1.4 }, ink: color })
+                if !all && !k.lit { continue }
+                for m in k.marks() { c.line(ui.canvas.Pt.new(m.x1, m.y1), ui.canvas.Pt.new(m.x2, m.y2), ui.canvas.StrokeStyle { width: 1.4, ink: color }) }
+            }
+        }
+        from = to
+    }
+}
+
+fn pt(p: (f32, f32)) -> ui.canvas.Pt { ui.canvas.Pt.new(p.0, p.1) }
+
+/// A curve stays within the box of its four points; the marks stand up to 9 out of it.
+fn in_view(c: logic.DiagramCurve, w: f32, h: f32) -> bool {
+    let left = c.from.0.min(c.from_control.0).min(c.to_control.0).min(c.to.0)
+    let right = c.from.0.max(c.from_control.0).max(c.to_control.0).max(c.to.0)
+    let top = c.from.1.min(c.to.1)
+    let bottom = c.from.1.max(c.to.1)
+    left < w + 9.0 && right > -9.0 && top < h + 9.0 && bottom > -9.0
+}
+
+fn fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+}
+
+/// Text on one line in the middle of a row, ending in an ellipsis where it doesn't fit.
+fn words(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, color: ui.Color) {
+    // The kit starts at the top of anything much taller than the text.
+    let tall = std.f32.min(h, font.size_pt * 2.0)
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y + (h - tall) / 2.0, w, tall), color, font })
+}
+
+/// One table. Its layer is the size of the canvas, so its own coordinates are the canvas's.
+/// `cell` is how wide a character of the code font is at size 1, and `room` the rows left to draw.
+fn box(mut v: ui.View<Msg>, d: logic.Diagram, i: u64, ink: Inks, cell: f32, view_h: f32, mut room: u64) {
+    let z = d.zoom
+    let node = d.nodes[i]
+    let (x, y, w, h) = d.node_rect(i)
+    let detail = d.detail()
+    let picked = d.selected == .Some(i)
+    let radius = 6.0 * z
+    let head = logic.DIAGRAM_HEADER * z
+    // A soft shadow, as sheets each a little larger than the last.
+    for n in 0u64..4 {
+        let out = n.to_f32() - 0.5
+        fill(mut v, x - out, y + 3.0 - out, w + out * 2.0, h + out * 2.0, ink.shadow, radius + out.max(0.0))
+    }
+    fill(mut v, x, y, w, h, if picked { ink.picked_head } else { ink.head }, radius)
+    if detail {
+        fill(mut v, x, y + head, w, h - head, ink.back, radius)
+        // Only the box's own corners are round.
+        fill(mut v, x, y + head, w, radius * 2.0, ink.back, 0.0)
+        fill(mut v, x, y + head - 1.0, w, 1.0, ink.edge, 0.0)
+    }
+    let edge = if picked { ink.picked } else if d.is_related(i) { ink.related } else { ink.edge }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.clear(), radius, border_w: 1.0, border_color: edge })
+    let pad = logic.DIAGRAM_PAD * z
+    words(mut v, node.relation.display_name(), x + pad, y, w - pad * 2.0, head, ui.Font.sized(13.0 * z, look.FACE_BOLD), ink.text)
+    if !detail { return }
+    let row = logic.DIAGRAM_ROW * z
+    let left = x + pad + 22.0 * z
+    let right = x + w - pad
+    let top = y + head
+    for r in node.rows(d.show_indexes) {
+        let below = top + row
+        if below > 0.0 && top < view_h && room > 0 {
+            room -= 1
+            if !r.marker.is_empty() {
+                let color = if r.index { ink.faint } else if r.marker == "PK" { ink.primary_key } else { ink.foreign_key }
+                words(mut v, r.marker, x + pad, top, 22.0 * z, row, ui.Font.sized(9.0 * z, look.FACE_CODE_BOLD), color)
+            }
+            if r.index {
+                words(mut v, r.text, left, top, right - left, row, ui.Font.sized(11.0 * z, look.FACE_CODE), ink.faint)
+            } else {
+                let size = 12.0 * z
+                let wide = std.text.str_width(r.data_type).to_f32() * cell * size + 1.0
+                let kind = wide.min(24.0 * logic.DIAGRAM_CHAR * z)
+                words(mut v, r.data_type, right - kind, top, kind, row, ui.Font.aligned(size, look.FACE_CODE, .Right), ink.faint)
+                words(mut v, r.text, left, top, right - kind - 6.0 * z - left, row, ui.Font.sized(size, if r.required { look.FACE_CODE_BOLD } else { look.FACE_CODE }), ink.text)
+            }
+        }
+        top = below
+    }
+}
+
+fn tools(mut v: ui.View<Msg>, d: logic.Diagram, cx: look.Ctx, w: f32, h: f32) {
+    let l = cx.look
+    let t = l.t
+    v.row("tools", ui.Box { justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { mut v =>
+        let pane = v.style(ui.Style {
+            bg: .Some(look.tint(t.background.opacity(0.92))), border: .Some(look.tint(t.border)), border_w: 1.0, radius: t.radius
+            pad: ui.Insets.all(4.0), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: if t.shadow { 0.1 } else { 0.0 }
+        })
+        v.row("pane", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: pane }) { mut v =>
+            tool(mut v, l, "fit", "Fit", "Fit every table in view", false, Msg { what: .Fit, w, h })
+            tool(mut v, l, "out", "−", "Zoom out (${zoom_hint()})", false, Msg { what: .Zoom { by: 0.8 }, w, h })
+            v.col("zoom", ui.Box { w: .Fixed(l.xs() * 3.67), align: .Center }) { mut v =>
+                v.text("text", d.zoom_label(), v.style(look.ink(t.muted_foreground, l.xs())))
+            }
+            tool(mut v, l, "in", "+", "Zoom in (${zoom_hint()})", false, Msg { what: .Zoom { by: 1.25 }, w, h })
+            tool(mut v, l, "indexes", "Indexes", "Show each table's indexes", d.show_indexes, Msg { what: .Indexes, w, h })
+            tool(mut v, l, "arrange", "Arrange", "Lay the tables out again, forgetting where they were moved", false, Msg { what: .Arrange, w, h })
+            tool(mut v, l, "mermaid", "Copy as Mermaid", "Copy the diagram as a Mermaid erDiagram, for docs and AI assistants", false, Msg { what: .Mermaid, w, h })
+            l.button(mut v, "reload", look.Button { icon: "refresh-cw", kind: .Ghost, small: true, tip: "Load the tables again" }, Msg { what: .Reload, w, h })
+        }
+        // What lies between the buttons isn't the canvas.
+        v.on_input { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
+    }
+}
+
+fn tool(mut v: ui.View<Msg>, l: look.Look, key: str, label: str, tip: str, on: bool, move msg: Msg) {
+    l.button(mut v, key, look.Button { label: label.clone(), tip: tip.clone(), kind: .Ghost, small: true, on }, move msg)
+}

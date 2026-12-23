@@ -1,0 +1,758 @@
+/// MongoDB. A document store fits the client's tables like this:
+///
+/// - Each database is a schema, its collections are tables and its views views. One connection
+///   sees every database the user may read.
+/// - A page's columns are `_id` and then every top-level field its documents have, in the order
+///   they first appear. A string shows as it is; any other value as relaxed Extended JSON,
+///   `{"$$oid": "…"}` for an ObjectId, which is also how an edit is read back, keeping the field's
+///   type.
+/// - The query editor takes mongosh's statements, `db.users.find({…})`, with JSON5 arguments and
+///   the shell's `ObjectId("…")`-style helpers.
+namespace db
+
+/// Documents read to infer a collection's fields.
+priv const SAMPLE_SIZE: i64 = 100
+/// Documents read before a result's columns are settled. A field first seen later adds a column,
+/// and the rows so far are sent again.
+priv const FIRST_ROWS: u64 = 1000
+
+pub struct Mongodb {
+    /// The set's primary, or the only server.
+    priv main: MongoLink = MongoLink {}
+    /// Another member that answers reads, when `readPreference` asks for one.
+    priv second: MongoLink = MongoLink {}
+    priv options: MongoOptions = MongoOptions {}
+    priv params: Option<ConnectParams> = .None
+    /// The database the editor's statements run in: the one connected to, or the last `use`.
+    priv here: str = ""
+    /// The one connected to, which the sidebar lists first.
+    priv home: str = ""
+    priv name: str = ""
+    priv read_only: bool = false
+    /// A replica set or sharded cluster, which can apply edits in a transaction; a standalone
+    /// server can't.
+    priv transactions: bool = false
+    /// Tags this connection's queries, so a cancel can find them on the server.
+    priv comment: str = ""
+    /// Set by a cancel, in the native layer.
+    priv stopped: u64 = 0
+    /// The last `_id` a page ended on, as shown and as it is, so the next page starts after it
+    /// with its exact type.
+    priv last_id: Option<BsonField> = .None
+    /// The transaction's fields, which each of its commands carries.
+    priv session: Option<BsonDoc> = .None
+    priv begun: bool = false
+    priv transaction: i64 = 0
+    /// Whether the last failure may go away with another server or connection.
+    priv passing: bool = false
+}
+
+/// Where a command goes.
+@derive(Copy)
+pub enum Reach {
+    Primary
+    /// Where `readPreference` says.
+    Reader
+}
+
+/// The settings to connect with, once those for TLS make sense together.
+priv fn mongo_params(p: ConnectParams) -> ConnectParams fails { base.Fault } {
+    let out = p.clone()
+    if p.ssl is .Disable | .Prefer { return out }
+    if p.tls.cert == "" && p.tls.key != "" { fail base.Fault { msg: "a client key needs its certificate" } }
+    if p.tls.key == "" { out.tls.key = p.tls.cert.clone() }
+    if p.ssl is .VerifyCa && p.option("srv") == .Some("true") {
+        fail base.Fault { msg: "a mongodb+srv:// connection checks the whole certificate; use Verify full, or Require" }
+    }
+    out
+}
+
+priv fn mongo_ready(p: ConnectParams) -> MongoOptions needs { base.C } fails { base.Fault } {
+    let options = mongo_options(p)?
+    if options.srv { options.look_up()? }
+    options
+}
+
+pub fn Mongodb.open(p: ConnectParams) -> Mongodb needs { base.C } fails { base.Fault } {
+    let options = match (try mongo_ready(p)) { .Ok(o) => o, .Err(e) => fail e.context("not a usable MongoDB connection") }
+    let params = mongo_params(p)?
+    let home = if p.database.trim() == "" { "test" } else { p.database.trim() }
+    let main = match (try mongo_reach(options, params, ReadPreference {})) { .Ok(l) => l, .Err(e) => fail e.context("could not connect") }
+    let hello = main.server.hello.clone()
+    let stopped = base.C.flag_new()
+    let d = Mongodb {
+        main, options, params: .Some(params), here: home.clone(), home: home.clone(), read_only: p.read_only
+        transactions: hello.has("setName") || hello.text("msg") == .Some("isdbgrid")
+        comment: "shokai-${base.C.pid()}-$stopped", stopped
+    }
+    if (try d.run(.Primary, home, bson1("ping", .Int32(1)))) is .Err(e) { d.close(); fail e.context("could not connect") }
+    let version = match (try d.run(.Primary, "admin", bson1("buildInfo", .Int32(1)))) {
+        .Ok(info) => if info.text("version") is .Some(v) { "MongoDB $v" } else { "MongoDB" }
+        .Err(_) => "MongoDB"
+    }
+    let host = if p.tls_host != "" { p.tls_host.clone() } else if p.socket != "" { "socket" } else { p.first_host().0 }
+    d.name = "$version · $home @ $host"
+    d
+}
+
+pub fn Mongodb.close(mut d: Mongodb) needs { base.C } {
+    d.main.close()
+    d.second.close()
+    if d.stopped != 0 { base.C.flag_free(d.stopped) }
+    d.stopped = 0
+}
+
+pub fn Mongodb.describe(d: Mongodb) -> str { d.name.clone() }
+
+pub fn Mongodb.canceller(d: Mongodb) -> Canceller {
+    Canceller { kind: .Mongodb, id: d.stopped, key: d.comment.clone(), params: d.params.clone() }
+}
+
+/// Interrupts the connection's running operations through a connection of its own, and stops
+/// reading results.
+pub fn cancel_mongodb(c: Canceller) needs { base.C } fails { base.Fault } {
+    base.C.flag_set(c.id, 1)
+    let .Some(p) = c.params else { return }
+    let o = mongo_ready(p)?
+    let l = match (try mongo_reach(o, p, ReadPreference {})) { .Ok(l) => l, .Err(e) => fail e.context("couldn't find the running operation") }
+    let members = l.server.members()
+    let primary = l.server.at.clone()
+    let done = try l.kill_all(c.key)
+    l.close()
+    done?
+    // A read may be running on another member.
+    if o.read.mode is .Primary || o.direct { return }
+    for at in members {
+        if at == primary { continue }
+        let one = MongoOptions { hosts: [at.clone()], direct: true, srv: false, ..o.clone() }
+        if (try mongo_reach(one, p, ReadPreference {})) is .Ok(link) {
+            let other = link
+            let killed = try other.kill_all(c.key)
+            other.close()
+            killed?
+        }
+    }
+}
+
+/// Kills the operations tagged with this comment.
+priv fn MongoLink.kill_all(mut l: MongoLink, comment: str) needs { base.C } fails { base.Fault } {
+    // Seeing other users' operations takes a privilege; one's own don't.
+    let found = BsonDoc {}
+    for all in [true, false] {
+        let stages: Vec<Bson> = [
+            .Doc(bson1("$$currentOp", .Doc(bson1("allUsers", .Bool(all)).with("idleConnections", .Bool(false)))))
+            .Doc(bson1("$$match", .Doc(bson1("command.comment", .Str(comment.clone())))))
+        ]
+        let command = bson1("aggregate", .Int32(1)).with("pipeline", .Array(stages)).with("cursor", .Doc(BsonDoc {}))
+        found = l.exchange("admin", l.preferring(command, ReadPreference {}))?
+        if found.truth("ok") { break }
+    }
+    if !found.truth("ok") { fail base.Fault { msg: "couldn't find the running operation: ${mongo_error(found)}" } }
+    for op in (found.doc("cursor") ?? BsonDoc {}).array("firstBatch") ?? [] {
+        let .Doc(running) = op else { continue }
+        let .Some(id) = running.get("opid") else { continue }
+        let reply = l.exchange("admin", bson1("killOp", .Int32(1)).with("op", id.clone()))?
+        if !reply.truth("ok") { fail base.Fault { msg: "couldn't cancel the operation: ${mongo_error(reply)}" } }
+    }
+}
+
+priv fn Mongodb.is_stopped(d: Mongodb) -> bool needs { base.C } { base.C.flag_get(d.stopped) != 0 }
+priv fn Mongodb.check_stopped(d: Mongodb) needs { base.C } fails { base.Fault } {
+    if d.is_stopped() { fail base.Fault { msg: "Cancelled" } }
+}
+
+/// Error codes that mean another server is the primary now, or that this one is going away.
+priv fn is_passing(code: i64) -> bool {
+    for c in [6i64, 7, 89, 91, 134, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436] { if code == c { return true } }
+    false
+}
+
+/// Makes sure there is a connection for `to`; says whether it is the second one.
+priv fn Mongodb.link(mut d: Mongodb, to: Reach) -> bool needs { base.C } fails { base.Fault } {
+    let .Some(p) = d.params else { fail base.Fault { msg: "the connection is closed" } }
+    let elsewhere = to is .Reader && d.transactions && !d.options.direct && !(d.options.read.mode is .Primary | .PrimaryPreferred)
+    if elsewhere && (d.main.server.role is .Primary | .Secondary) {
+        if !d.second.is_open() { d.second = mongo_reach(d.options, p, d.options.read)? }
+        return true
+    }
+    if !d.main.is_open() {
+        // Without a primary, a secondary may do for a read.
+        let read = if to is .Reader && d.options.read.mode is .PrimaryPreferred { d.options.read.clone() } else { ReadPreference {} }
+        d.main = mongo_reach(d.options, p, read)?
+    }
+    false
+}
+
+/// Runs a command once, on the connection `link` chose. An error reply is a fault.
+priv fn Mongodb.once(mut d: Mongodb, to: Reach, database: str, command: BsonDoc) -> BsonDoc needs { base.C } fails { base.Fault } {
+    d.passing = true
+    let second = d.link(to)?
+    let sent = command.clone()
+    if d.session is .Some(fields) {
+        sent.extend(fields)
+        if !d.begun { sent.set("startTransaction", .Bool(true)) }
+        d.begun = true
+    } else {
+        let read = if to is .Reader { d.options.read.clone() } else { ReadPreference {} }
+        sent = if second { d.second.preferring(move sent, read) } else { d.main.preferring(move sent, read) }
+    }
+    let got = if second { try d.second.exchange(database, sent) } else { try d.main.exchange(database, sent) }
+    let failed = got is .Err(_)
+    if got is .Ok(reply) {
+        if reply.truth("ok") { d.passing = false; return reply.clone() }
+        d.passing = is_passing(reply.number("code"))
+        failed = d.passing
+        got = .Err(base.Fault { msg: mongo_error(reply) })
+    }
+    // The next command finds the right server again.
+    if failed { if second { d.second.close() } else { d.main.close() } }
+    got?
+}
+
+/// Runs a command, as the server's words if it fails.
+pub fn Mongodb.run(mut d: Mongodb, to: Reach, database: str, command: BsonDoc) -> BsonDoc needs { base.C } fails { base.Fault } {
+    match (try d.once(to, database, command)) {
+        .Ok(reply) => reply
+        .Err(e) => fail if d.is_stopped() { base.Fault { msg: "Cancelled" } } else { e.clone() }
+    }
+}
+
+/// Runs a command that only reads, again if the connection or the server went away.
+pub fn Mongodb.read(mut d: Mongodb, to: Reach, database: str, command: BsonDoc) -> BsonDoc needs { base.C } fails { base.Fault } {
+    let first = try d.run(to, database, command)
+    if first is .Err(_) && d.passing && d.options.retry_reads && d.session is .None && !d.is_stopped() { first = try d.run(to, database, command) }
+    first?
+}
+
+/// Documents a server hands out in batches.
+pub struct MongoCursor {
+    pub id: i64 = 0
+    pub to: Reach = .Primary
+    pub database: str = ""
+    pub collection: str = ""
+    pub comment: Option<Bson> = .None
+    /// The documents here, the last one first.
+    pub batch: Vec<Bson> = []
+}
+
+/// Runs a command that answers with a cursor.
+pub fn Mongodb.cursor(mut d: Mongodb, to: Reach, database: str, command: BsonDoc) -> MongoCursor needs { base.C } fails { base.Fault } {
+    let c = MongoCursor { to, database: database.clone(), comment: command.get("comment") }
+    c.fill(d.read(to, database, command)?, "firstBatch")
+    c
+}
+
+pub fn MongoCursor.fill(mut c: MongoCursor, reply: BsonDoc, batch: str) {
+    let cursor = reply.doc("cursor") ?? BsonDoc {}
+    c.id = cursor.number("id")
+    if cursor.text("ns") is .Some(ns) && base.cut(ns, ".") is .Some((_, collection)) { c.collection = collection.clone() }
+    c.batch = cursor.array(batch) ?? []
+    c.batch.reverse()
+}
+
+/// The next document, fetching more when they run out. A cancel is noticed between documents.
+priv fn Mongodb.next(mut d: Mongodb, mut c: MongoCursor) -> Option<BsonDoc> needs { base.C } fails { base.Fault } {
+    loop {
+        if (try c.batch.pop()) is .Ok(v) { if v is .Doc(document) { return .Some(document.clone()) } else { continue } }
+        if c.id == 0 { return .None }
+        d.check_stopped()?
+        let more = bson1("getMore", .Int64(c.id)).with("collection", .Str(c.collection.clone()))
+        // The operation is found by its comment here too.
+        if c.comment is .Some(comment) { more.set("comment", comment.clone()) }
+        // Only the server that has the cursor can go on with it.
+        let there = if c.to is .Reader && d.second.is_open() { true } else { d.main.is_open() }
+        if !there { fail base.Fault { msg: "the connection is closed" } }
+        c.fill(d.run(c.to, c.database, more)?, "nextBatch")
+    }
+}
+
+/// Lets the server forget a cursor that isn't read to its end.
+pub fn Mongodb.finish(mut d: Mongodb, mut c: MongoCursor) needs { base.C } {
+    if c.id == 0 { return }
+    let _ = try d.once(c.to, c.database, bson1("killCursors", .Str(c.collection.clone())).with("cursors", .Array([.Int64(c.id)])))
+    c.id = 0
+}
+
+/// Every document of a cursor.
+pub fn Mongodb.all(mut d: Mongodb, to: Reach, database: str, command: BsonDoc) -> Vec<BsonDoc> needs { base.C } fails { base.Fault } {
+    let c = d.cursor(to, database, command)?
+    let out: Vec<BsonDoc> = []
+    loop {
+        match (try d.next(mut c)) {
+            .Ok(.Some(document)) => out.push(document.clone())
+            .Ok(.None) => return out
+            .Err(e) => { d.finish(mut c); fail e.clone() }
+        }
+    }
+}
+
+/// A command of the driver's own rather than the editor's, with the connection's read concern.
+pub fn Mongodb.concerned(d: Mongodb, move command: BsonDoc) -> BsonDoc {
+    if d.options.read_concern == "" || d.session is .Some(_) { return command }
+    command.with("readConcern", .Doc(bson1("level", .Str(d.options.read_concern.clone()))))
+}
+
+/// Databases to list: the one connected to, then every other the user may see, leaving out the
+/// system ones.
+priv fn Mongodb.databases(mut d: Mongodb) -> Vec<str> needs { base.C } {
+    let command = bson1("listDatabases", .Int32(1)).with("nameOnly", .Bool(true)).with("authorizedDatabases", .Bool(true))
+    let reply = (try d.read(.Primary, "admin", command)).ok() ?? BsonDoc {}
+    let others: Vec<str> = []
+    for one in reply.array("databases") ?? [] {
+        if one is .Doc(database) && database.text("name") is .Some(name) {
+            if name != d.home && !base.among(name, ["admin", "local", "config"]) { others.push(name.clone()) }
+        }
+    }
+    others.sort()
+    let _ = try others.insert(0, d.home.clone())
+    others
+}
+
+pub fn Mongodb.relations(mut d: Mongodb) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    base.C.flag_set(d.stopped, 0)
+    let out: Vec<Relation> = []
+    for name in d.databases() {
+        // Users who may read only some collections can still list those.
+        let command = bson1("listCollections", .Int32(1)).with("nameOnly", .Bool(true)).with("authorizedCollections", .Bool(true))
+        let specs = match (try d.all(.Primary, name, command)) {
+            .Ok(specs) => specs.clone()
+            // The connected database must list; another the user can't read is left out.
+            .Err(e) => if name == d.home { fail e.clone() } else { continue }
+        }
+        let found: Vec<Relation> = []
+        for spec in specs {
+            let collection = spec.text("name") ?? "system."
+            if collection.starts_with("system.") { continue }
+            let kind: RelationKind = if spec.text("type") == .Some("view") { .View } else { .Table }
+            found.push(Relation { schema: .Some(name.clone()), name: collection, kind })
+        }
+        found.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        for r in found { out.push(r.clone()) }
+    }
+    out
+}
+
+pub fn Mongodb.writes(mut d: Mongodb, text: str) -> bool needs { base.C } {
+    let statements = (try split_shell(text)).ok() ?? [""]
+    for s in statements {
+        match (try parse_shell(s)) { .Ok(statement) => if statement.writes() { return true }, .Err(_) => return true }
+    }
+    false
+}
+
+pub fn Mongodb.stream(mut d: Mongodb, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    base.C.flag_set(d.stopped, 0)
+    let statements: Vec<ShellStatement> = []
+    for s in split_shell(text)? { statements.push(parse_shell(s)?) }
+    for s in statements {
+        if d.read_only && s.writes() { fail base.Fault { msg: "${s.what()}, and this connection is read-only" } }
+        d.statement(s, cell, emit)?
+    }
+}
+
+/// One row with one column, `result`.
+priv fn say(text: str, cell: u64, emit: (move Event) -> bool) { list_out("result", [.Some(text.clone())], cell, emit) }
+
+/// One column of values.
+priv fn list_out(column: str, values: Vec<Option<str>>, cell: u64, emit: (move Event) -> bool) {
+    emit(.Columns([column.clone()]))
+    let b = RowBuilder.new(cell)
+    for v in values {
+        b.push_opt(v)
+        if !emit(.Row(b.finish())) { return }
+    }
+}
+
+/// A result's columns, in the order fields were first seen.
+priv struct MongoColumns { names: Vec<str> = [], known: std.Map<str, bool> = std.Map.new() }
+
+priv fn MongoColumns.add(mut c: MongoColumns, name: str) -> bool {
+    if c.known.contains_str(name) { return false }
+    c.known.insert(name.clone(), true)
+    c.names.push(name.clone())
+    true
+}
+
+/// Adds the fields of a document not seen before; returns whether any were.
+priv fn MongoColumns.add_all(mut c: MongoColumns, document: BsonDoc) -> bool {
+    let added = false
+    for i in 0..document.fields.len() {
+        // Documents of a collection mostly have the same fields in the same places.
+        if i < c.names.len() && c.names[i] == document.fields[i].name { continue }
+        if c.add(document.fields[i].name) { added = true }
+    }
+    added
+}
+
+priv fn MongoColumns.row(c: MongoColumns, document: BsonDoc, mut b: RowBuilder) -> Row needs { base.C } {
+    for i in 0..c.names.len() {
+        let here = i < document.fields.len() && document.fields[i].name == c.names[i]
+        let at: Option<u64> = if here { .Some(i) } else { document.index(c.names[i]) }
+        match at {
+            .Some(at) => b.push_opt(bson_cell(document.fields[at].value))
+            .None => b.push_null()
+        }
+    }
+    b.finish()
+}
+
+/// Hands a cursor's documents out as rows: `_id` and then each field in the order first seen.
+/// The columns are settled after the first documents; a field first seen later adds a column and
+/// sends the rows again.
+pub fn Mongodb.show(mut d: Mongodb, mut c: MongoCursor, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let shown = try d.show_all(mut c, cell, emit)
+    d.finish(mut c)
+    shown?
+}
+
+priv fn Mongodb.show_all(mut d: Mongodb, mut c: MongoCursor, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let first: Vec<BsonDoc> = []
+    let ids = false
+    while first.len() < FIRST_ROWS {
+        d.check_stopped()?
+        let .Some(document) = d.next(mut c)? else { break }
+        if document.has("_id") { ids = true }
+        first.push(document.clone())
+    }
+    let columns = MongoColumns {}
+    // A command's reply has no `_id`; documents do, and an empty result still shows that column.
+    if ids || first.len() == 0 { columns.add("_id") }
+    for document in first { columns.add_all(document) }
+    emit(.Columns(columns.names.clone()))
+    let b = RowBuilder.new(cell)
+    let rows: Vec<Row> = []
+    for document in first {
+        let row = columns.row(document, mut b)
+        rows.push(row.clone())
+        if !emit(.Row(row)) { return }
+    }
+    loop {
+        d.check_stopped()?
+        let .Some(document) = d.next(mut c)? else { return }
+        if columns.add_all(document) {
+            emit(.Columns(columns.names.clone()))
+            if !resend(rows, emit) { return }
+        }
+        let row = columns.row(document, mut b)
+        rows.push(row.clone())
+        if !emit(.Row(row)) { return }
+    }
+}
+priv fn resend(rows: Vec<Row>, emit: (move Event) -> bool) -> bool {
+    for r in rows { if !emit(.Row(r.clone())) { return false } }
+    true
+}
+
+/// Documents that are already here, as a cursor.
+priv fn held(documents: Vec<Bson>) -> MongoCursor { let batch = documents.clone(); batch.reverse(); MongoCursor { batch } }
+
+/// A command's reply: the documents of a cursor's first batch, or the reply itself as one row.
+pub fn Mongodb.reply(mut d: Mongodb, database: str, command: BsonDoc, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let reply = d.run(.Primary, database, command)?
+    let cursor = reply.doc("cursor") ?? BsonDoc {}
+    let documents: Vec<Bson> = match cursor.array("firstBatch") {
+        .Some(batch) => batch.clone()
+        .None => cursor.array("nextBatch") ?? [.Doc(reply)]
+    }
+    let c = held(documents)
+    // The rest of a cursor isn't read, so the server needn't keep it.
+    c.id = cursor.number("id")
+    let left = MongoCursor { id: c.id, database: database.clone(), collection: (base.cut(cursor.text("ns") ?? "", ".") ?? ("", "")).1 }
+    c.id = 0
+    d.finish(mut left)
+    d.show(mut c, cell, emit)?
+}
+
+/// Runs an `insert`, `update` or `delete` command, reporting the documents it changed.
+pub fn Mongodb.write(mut d: Mongodb, command: BsonDoc, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let here = d.here.clone()
+    let reply = d.run(.Primary, here, command)?
+    check_write(reply)?
+    let changed = if reply.has("nModified") { reply.number("nModified") + (reply.array("upserted") ?? []).len().to_i64() } else { reply.number("n") }
+    let _ = emit(.Affected(if changed > 0 { changed.to_u64() } else { 0 }))
+}
+
+/// Fails on the errors a write command answers `ok` with.
+priv fn check_write(reply: BsonDoc) fails { base.Fault } {
+    let errors = reply.array("writeErrors") ?? []
+    if errors.len() > 0 && errors[0] is .Doc(first) {
+        let n = reply.number("n")
+        let said = "${first.text("errmsg") ?? "write failed"} (code ${first.number("code")})"
+        fail base.Fault { msg: if n > 0 { "$said; $n documents were written before it" } else { said } }
+    }
+    if reply.doc("writeConcernError") is .Some(concern) { fail base.Fault { msg: "write concern error: ${concern.text("errmsg") ?? "unknown"}" } }
+}
+
+priv fn needed(what: str) -> base.Fault { base.Fault { msg: what.clone() } }
+
+/// The document an argument has to be.
+priv fn document_arg(args: Vec<Bson>, at: u64, what: str) -> BsonDoc fails { base.Fault } {
+    if at < args.len() && args[at] is .Doc(d) { return d.clone() }
+    fail needed("expected $what, a document such as { name: \"Ada\" }")
+}
+/// An argument that may be left out, or `null`.
+priv fn optional_document(args: Vec<Bson>, at: u64) -> Option<BsonDoc> needs { base.C } fails { base.Fault } {
+    if at >= args.len() { return .None }
+    match args[at] {
+        .Doc(d) => .Some(d.clone())
+        .Null => .None
+        _ => fail needed("expected a document, not ${bson_compact(args[at])}")
+    }
+}
+priv fn string_arg(args: Vec<Bson>, at: u64, what: str) -> str fails { base.Fault } {
+    if at < args.len() && args[at] is .Str(s) { return s.clone() }
+    fail needed("expected $what, as a quoted string")
+}
+
+/// The `_id` a key from the grid stands for. The value a page ended on is known exactly; another
+/// is read from its text.
+priv fn Mongodb.id_filter(d: Mongodb, key: Vec<ColumnValue>) -> Bson needs { base.C } fails { base.Fault } {
+    let text: Option<str> = .None
+    for k in key { if k.name == "_id" { text = k.value.clone(); break } }
+    let .Some(shown) = text else { fail needed("no _id to find the document by") }
+    if d.last_id is .Some(last) && last.name == shown { return last.value.clone() }
+    let all = candidates(shown)
+    if all.len() == 1 { all[0].clone() } else { .Doc(bson1("$$in", .Array(all))) }
+}
+
+/// The database a relation is in.
+priv fn Mongodb.base_of(d: Mongodb, r: Relation) -> str { match r.schema { .Some(s) => s.clone(), .None => d.home.clone() } }
+
+/// The document a key names, with only these of its fields.
+priv fn Mongodb.find_one(mut d: Mongodb, r: Relation, id: Bson, columns: Vec<str>) -> Option<BsonDoc> needs { base.C } fails { base.Fault } {
+    let fields = BsonDoc {}
+    for c in columns { fields.set(c, .Int32(1)) }
+    let command = bson1("find", .Str(r.name.clone())).with("filter", .Doc(bson1("_id", id.clone()))).with("projection", .Doc(fields))
+        .with("limit", .Int32(1)).with("singleBatch", .Bool(true))
+    let found = d.all(.Reader, d.base_of(r), d.concerned(command))?
+    if found.len() > 0 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Fields and their types from the first documents, since a collection has no schema of its own;
+/// indexes from the server.
+pub fn Mongodb.structure(mut d: Mongodb, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    base.C.flag_set(d.stopped, 0)
+    let database = d.base_of(r)
+    let find = bson1("find", .Str(r.name.clone())).with("filter", .Doc(BsonDoc {})).with("limit", .Int64(SAMPLE_SIZE))
+    let sample = d.all(.Reader, database, d.concerned(find))?
+    let columns = MongoColumns {}
+    columns.add("_id")
+    for document in sample { columns.add_all(document) }
+    let out = TableStructure {}
+    for name in columns.names {
+        let present: u64 = 0
+        let kinds: Vec<str> = []
+        for document in sample {
+            let .Some(at) = document.index(name) else { continue }
+            present += 1
+            let kind = bson_type(document.fields[at].value)
+            if !kinds.contains(kind) { kinds.push(kind) }
+        }
+        if kinds.len() == 0 { kinds.push(if name == "_id" { "objectId" } else { "null" }) }
+        out.columns.push(ColumnInfo {
+            name: name.clone(), data_type: std.text.join(kinds, " | ")
+            nullable: name != "_id" && (present < sample.len() || kinds.contains("null"))
+            default: .None, primary_key: name == "_id"
+        })
+    }
+    // A view has no indexes of its own.
+    if r.kind is .View { return out }
+    for index in d.all(.Primary, database, bson1("listIndexes", .Str(r.name.clone())))? {
+        let name = index.text("name") ?? ""
+        let primary = name == "_id_"
+        let keys = index.doc("key") ?? BsonDoc {}
+        out.indexes.push(IndexInfo { name, columns: [k.name.clone() for k in keys.fields], unique: primary || index.get("unique") == .Some(.Bool(true)), primary, partial: false })
+    }
+    out
+}
+
+pub fn Mongodb.fetch_page(mut d: Mongodb, r: Relation, page: PageRequest) -> QueryResult needs { base.C } fails { base.Fault } {
+    let started = base.C.now_us()
+    base.C.flag_set(d.stopped, 0)
+    let filter = filter_document(page.filters, page.condition)?
+    let sort = bson1("_id", .Int32(1))
+    let descending = false
+    if page.order_by is .Some((column, direction)) {
+        descending = direction is .Descending
+        sort = bson1(column, .Int32(if descending { -1 } else { 1 }))
+        if column != "_id" { sort.set("_id", .Int32(1)) }
+    }
+    // Seek past the last `_id` when its exact value is known, which the `_id` index finds however
+    // deep the page is.
+    let seek: Option<Bson> = .None
+    if page.can_seek() && page.after is .Some(after) && after.len() > 0 && d.last_id is .Some(last) {
+        if last.name == after[0] { seek = .Some(last.value.clone()) }
+    }
+    let find = bson1("find", .Str(r.name.clone()))
+    if seek is .Some(id) {
+        // `$expr` compares across types, as the sort orders them, where `$gt` would only find
+        // `_id`s of the same type; the server still reads it from the index, from the value to
+        // the end.
+        let sides: Vec<Bson> = [.Str("$$_id"), .Doc(bson1("$$literal", id.clone()))]
+        let after = bson1("$$expr", .Doc(bson1(if descending { "$$lt" } else { "$$gt" }, .Array(sides))))
+        filter = if filter.fields.len() == 0 { after } else { bson1("$$and", .Array([.Doc(filter), .Doc(after)])) }
+    } else if page.offset > 0 {
+        find.set("skip", .Int64(page.offset.to_i64()))
+    }
+    find.set("filter", .Doc(filter))
+    find.set("sort", .Doc(sort))
+    find.set("limit", .Int64(if page.limit > 0x7fff_ffff_ffff_ffff { 0x7fff_ffff_ffff_ffff } else { page.limit.to_i64() }))
+    find.set("comment", .Str(d.comment.clone()))
+    let documents = d.all(.Reader, d.base_of(r), d.concerned(find))?
+    d.last_id = .None
+    if documents.len() > 0 && documents[documents.len() - 1].get("_id") is .Some(id) {
+        d.last_id = .Some(BsonField { name: bson_cell(id) ?? "", value: id.clone() })
+    }
+    let collect = Collect.new(Limits { cell_bytes: page.cell_bytes })
+    let c = held([.Doc(one.clone()) for one in documents])
+    d.show(mut c, page.cell_bytes) { move ev => collect.take(move ev) }?
+    collect.result.elapsed_us = base.C.now_us() - started
+    collect.result
+}
+
+pub fn Mongodb.fetch_value(mut d: Mongodb, r: Relation, key: Vec<ColumnValue>, column: str) -> Option<str> needs { base.C } fails { base.Fault } {
+    base.C.flag_set(d.stopped, 0)
+    let id = d.id_filter(key)?
+    let .Some(document) = d.find_one(r, id, [column.clone()])? else { fail needed("the document is gone; reload and try again") }
+    match document.get(column) { .Some(v) => bson_cell(v), .None => .None }
+}
+
+priv fn someone_else() -> base.Fault { needed("a document was changed or deleted by someone else; reload and try again") }
+
+/// Runs one edit's command, with the connection's write concern outside a transaction. Returns
+/// how many documents it found.
+priv fn Mongodb.edit(mut d: Mongodb, r: Relation, move command: BsonDoc) -> i64 needs { base.C } fails { base.Fault } {
+    let sent = command
+    let own = d.options.write_concern.clone()
+    let alone = d.session is .None
+    if alone && own.fields.len() > 0 { sent.set("writeConcern", .Doc(own.clone())) }
+    let reply = d.run(.Primary, d.base_of(r), sent)?
+    check_write(reply)?
+    // A server told not to acknowledge doesn't count either.
+    if alone && own.get("w") == .Some(.Int32(0)) { 1 } else { reply.number("n") }
+}
+
+priv fn Mongodb.apply_one(mut d: Mongodb, r: Relation, change: RowChange) needs { base.C } fails { base.Fault } {
+    let name = Bson.Str(r.name.clone())
+    match change {
+        .Update { key, values, .. } => {
+            let id = d.id_filter(key)?
+            // The current values decide how the new text is read, so a string stays a string and
+            // a long a long.
+            let .Some(current) = d.find_one(r, id, [v.name.clone() for v in values])? else { fail someone_else() }
+            let fields = BsonDoc {}
+            for v in values { fields.set(v.name, match v.value { .None => .Null, .Some(text) => read_cell(text, current.get(v.name)) }) }
+            let one = bson1("q", .Doc(bson1("_id", id))).with("u", .Doc(bson1("$$set", .Doc(fields))))
+            if d.edit(r, bson1("update", name).with("updates", .Array([.Doc(one)])))? == 0 { fail someone_else() }
+        }
+        .Insert(values) => {
+            // A field left empty is left out: a document without a field is how it has no value.
+            let document = BsonDoc {}
+            for v in values { if v.value is .Some(text) && text != "" { document.set(v.name, read_cell(text, .None)) } }
+            if !document.has("_id") {
+                let whole_document = bson1("_id", .ObjectId(new_object_id()?))
+                whole_document.extend(document)
+                document = whole_document
+            }
+            let _ = d.edit(r, bson1("insert", name).with("documents", .Array([.Doc(document)])))?
+        }
+        .Delete { key, .. } => {
+            let one = bson1("q", .Doc(bson1("_id", d.id_filter(key)?))).with("limit", .Int32(1))
+            if d.edit(r, bson1("delete", name).with("deletes", .Array([.Doc(one)])))? == 0 { fail someone_else() }
+        }
+    }
+}
+
+pub fn Mongodb.apply_changes(mut d: Mongodb, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    if d.read_only { fail needed("this connection is read-only") }
+    if r.kind is .View { fail needed("a view's documents can't be edited; edit the collection it reads") }
+    base.C.flag_set(d.stopped, 0)
+    if d.transactions { d.begin()? }
+    let done: u64 = 0
+    for change in changes {
+        if (try d.apply_one(r, change)) is .Err(e) {
+            if d.transactions { d.abort(); fail e.clone() }
+            // A standalone server has no transactions: changes apply in order, and an error says
+            // how many went through.
+            if done == 0 { fail e.clone() }
+            fail e.context("$done of ${changes.len()} changes were applied before this; the server has no transactions to undo them")
+        }
+        done += 1
+    }
+    if d.transactions { d.commit()? }
+    done
+}
+
+/// Starts a transaction, which the server hears of with its first command.
+priv fn Mongodb.begin(mut d: Mongodb) needs { base.C } fails { base.Fault } {
+    // A connection that went away while idle is found out about before anything depends on it.
+    d.read(.Primary, "admin", bson1("ping", .Int32(1)))?
+    let id = base.random(16)?
+    // A random UUID.
+    id[6] = id[6] & 0x0f | 0x40
+    id[8] = id[8] & 0x3f | 0x80
+    d.transaction += 1
+    d.begun = false
+    d.session = .Some(bson1("lsid", .Doc(bson1("id", .Binary { subtype: 4, bytes: id })))
+        .with("txnNumber", .Int64(d.transaction)).with("autocommit", .Bool(false)))
+}
+
+priv fn Mongodb.commit(mut d: Mongodb) needs { base.C } fails { base.Fault } {
+    defer d.end()
+    if !d.begun { return }
+    let command = bson1("commitTransaction", .Int32(1))
+    let own = d.options.write_concern.clone()
+    if own.fields.len() > 0 { command.set("writeConcern", .Doc(own.clone())) }
+    let first = try d.run(.Primary, "admin", command)
+    if first is .Err(_) && d.passing {
+        // Whether it was committed isn't known; asking again is safe, and says.
+        own.set("w", .Str("majority"))
+        if !own.has("wtimeout") { own.set("wtimeout", .Int32(10_000)) }
+        first = try d.run(.Primary, "admin", bson1("commitTransaction", .Int32(1)).with("writeConcern", .Doc(own)))
+    }
+    check_write(first?)?
+}
+
+priv fn Mongodb.abort(mut d: Mongodb) needs { base.C } {
+    if d.begun && d.main.is_open() { let _ = try d.once(.Primary, "admin", bson1("abortTransaction", .Int32(1))) }
+    d.end()
+}
+
+/// Forgets the transaction, here and on the server.
+priv fn Mongodb.end(mut d: Mongodb) needs { base.C } {
+    let fields = d.session.clone()
+    d.session = .None
+    if fields is .Some(session) && d.main.is_open() && session.get("lsid") is .Some(id) {
+        let _ = try d.once(.Primary, "admin", bson1("endSessions", .Array([id.clone()])))
+    }
+}
+
+/// The statements that make it again: `createCollection` with its options or `createView` with
+/// its pipeline, then each index, as the editor runs them.
+pub fn Mongodb.definition(mut d: Mongodb, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    base.C.flag_set(d.stopped, 0)
+    let database = d.base_of(r)
+    let specs = d.all(.Primary, database, bson1("listCollections", .Int32(1)).with("filter", .Doc(bson1("name", .Str(r.name.clone())))))?
+    if specs.len() == 0 { fail needed("${r.name} is gone") }
+    let name = json_text(r.name)
+    let options = specs[0].doc("options") ?? BsonDoc {}
+    let text = ""
+    if specs[0].text("type") == .Some("view") {
+        let source = options.remove("viewOn") ?? .Str("")
+        let pipeline = options.remove("pipeline") ?? .Array([])
+        text.push("db.createView($name, ${bson_pretty(source)}, ${bson_pretty(pipeline)}")
+        if options.fields.len() > 0 { text.push(", ${bson_pretty(.Doc(options))}") }
+        text.push(")\n")
+        return text
+    }
+    text.push(if options.fields.len() == 0 { "db.createCollection($name)\n" } else { "db.createCollection($name, ${bson_pretty(.Doc(options))})\n" })
+    for found in d.all(.Primary, database, bson1("listIndexes", .Str(r.name.clone())))? {
+        if found.text("name") == .Some("_id_") { continue }
+        let index = found.clone()
+        let keys = index.remove("key") ?? .Doc(BsonDoc {})
+        index.remove("v")
+        index.remove("ns")
+        text.push("db.getCollection($name).createIndex(${bson_compact(keys)}, ${bson_compact(.Doc(index))})\n")
+    }
+    text
+}

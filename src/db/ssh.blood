@@ -1,0 +1,83 @@
+/// SSH tunnels, through the system's `ssh` with `-L`, so `~/.ssh/config`, the agent, keys, known
+/// hosts and jump hosts all work as they do in a terminal. A password or key passphrase reaches
+/// `ssh` through `SSH_ASKPASS`, which runs this same binary: see `askpass`.
+namespace db
+
+/// When the app was started by `ssh` to answer a prompt: prints the secret and returns `true`,
+/// and the app exits.
+pub fn askpass(args: Vec<str>) -> bool needs { base.C, base.Sys } {
+    let .Some(secret) = base.env("SHOKAI_ASKPASS") else { return false }
+    // A host key question gets no; anything else is the password prompt.
+    let prompt = if args.len() > 0 { std.text.lower(args[0]) } else { "" }
+    let _ = base.C.write_out(if prompt.contains("(yes/no") { "no\n" } else { "$secret\n" })
+    true
+}
+
+/// `SHOKAI_SSH`, or the system's ssh.
+priv fn ssh_program() -> str needs { base.C, base.Sys } {
+    if base.env("SHOKAI_SSH") is .Some(program) { return program.clone() }
+    // An app started from the Finder has a short PATH; ssh is in /usr/bin.
+    if std.sys.Fs.exists("/usr/bin/ssh") ?? false { "/usr/bin/ssh" } else { "ssh" }
+}
+
+/// Opens a tunnel to the database's server, or shares one, and returns it with the parameters
+/// that connect through it.
+priv fn open_tunnel(t: SshTunnel, p: ConnectParams) -> (u64, ConnectParams) needs { base.C, base.Sys } fails { base.Fault } {
+    if p.socket != "" { fail base.Fault { msg: "an SSH tunnel goes to a host and port; clear the socket to use one" } }
+    let (host, given) = p.first_host()
+    let port = given ?? p.kind.info().default_port ?? 0
+    if port == 0 { fail base.Fault { msg: "the database's port is needed for an SSH tunnel" } }
+    if host == "" { host = "localhost" }
+    let target = if host.contains(":") { "[$host]" } else { host.clone() }
+    let args: Vec<str> = [
+        ssh_program(), "-N", "-T",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "ConnectTimeout=${p.connect_timeout_ms() / 1000}",
+        // Trust a host on first use, as most clients do, but never one whose key changed.
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-L", "127.0.0.1:{port}:$target:$port",
+    ]
+    if t.port is .Some(n) { args.push("-p"); args.push("$n") }
+    if t.user.trim() != "" { args.push("-l"); args.push(t.user.trim()) }
+    if t.key_path.trim() != "" {
+        args.push("-i")
+        args.push(base.expand_home(t.key_path.trim()))
+        args.push("-o")
+        args.push("IdentitiesOnly=yes")
+    }
+    args.push("-o")
+    // Without a secret there is nothing to answer a prompt with, so fail rather than wait for one.
+    args.push(if t.secret == "" { "BatchMode=yes" } else { "NumberOfPasswordPrompts=1" })
+    args.push("--")
+    args.push(t.host.trim())
+    let key = std.text.join([t.host.trim(), "${t.port}", t.user.clone(), t.key_path.clone(), target, "$port"], "\n")
+    let me = base.c_text { mut out => base.C.exe(mut out) }
+    let id = base.C.tunnel_open(key, std.text.join(args, "\0"), me, t.secret, p.connect_timeout_ms())
+    if id == 0 { fail base.c_fault() }
+    // TLS still checks the certificate against the server's own name.
+    let local = ConnectParams { host: "127.0.0.1", port: .Some(base.C.tunnel_port(id).to_u16()), ssh: .None, tls_host: host, ..p.clone() }
+    (id, local)
+}
+
+/// Opens a connection as `p` says: through its SSH tunnel when it has one, then running its
+/// `init` statements.
+pub fn Conn.open(p: ConnectParams) -> Conn needs { base.C, base.Sys } fails { base.Fault } {
+    let c = match p.ssh {
+        .Some(t) if t.host.trim() != "" && !p.kind.is_file() => {
+            let (tunnel, local) = open_tunnel(t, p)?
+            match (try Conn.open_direct(local)) {
+                .Ok(c) => Conn { tunnel, ..c }
+                .Err(e) => { base.C.tunnel_close(tunnel); fail e.clone() }
+            }
+        }
+        _ => Conn.open_direct(p)?
+    }
+    let init = p.option("init") ?? ""
+    if init.trim() != "" && (try c.execute(init, Limits {})) is .Err(e) {
+        c.close()
+        fail e.context("the connection's init statements failed")
+    }
+    c
+}

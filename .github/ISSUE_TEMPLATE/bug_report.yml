@@ -30,11 +30,11 @@ body:
       placeholder: "0.1.0"
     validations:
       required: true
-  - type: dropdown
+  - type: input
     id: os
     attributes:
       label: Operating system
-      options: [macOS, Windows, Linux]
+      placeholder: "Ubuntu 24.04, NixOS, …"
     validations:
       required: true
   - type: input
@@ -51,5 +51,5 @@ body:
     id: logs
     attributes:
       label: Log excerpt
-      description: Logs are in the `logs` folder of the config directory (`~/Library/Application Support/dev.shokai.shokai` on macOS, `~/.config/shokai` on Linux). Run with `SHOKAI_LOG=debug` for more. Logs never contain passwords or row values, but check before pasting.
+      description: Logs are in the `logs` folder of the config directory (`~/.config/shokai`). Run with `SHOKAI_LOG=debug` for more. Logs never contain passwords or row values, but check before pasting.
       render: text

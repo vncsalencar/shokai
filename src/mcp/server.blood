@@ -1,0 +1,394 @@
+/// `shokai mcp`: a Model Context Protocol server on stdin and stdout, so an AI assistant (Claude
+/// Code, Claude Desktop, Cursor, Zed…) can look at and query the connections saved in the app.
+///
+/// The assistant starts this process and talks JSON-RPC to it, one message a line; nothing
+/// listens on the network. Connections are read from the app's store on every call, so ones saved
+/// in the app are there without a restart.
+///
+/// Reading is the default: `query` refuses statements that write, and connections are opened
+/// read-only where the engine can be asked to. `--allow-writes` adds an `execute` tool, which
+/// still refuses connections whose safety asks first or is read-only, since nobody is there to
+/// ask.
+namespace mcp
+
+pub struct Options {
+    pub connections: Vec<str>
+    pub projects: Vec<str>
+    pub allow_writes: bool
+    pub max_rows: u64
+    /// Seconds a statement may run.
+    pub timeout: u64
+}
+
+priv const INSTRUCTIONS: str = "Shōkai's saved database connections. Start with `list_connections` to see what there is, then `list_tables` and `describe_table` to learn a schema before writing a query. Notebooks keep SQL cells and their past runs per connection: `list_notebooks`, `read_notebook`, `diff_runs` and `run_cell` work with them, and `query_history` lists what ran before. `query` runs statements that only read; SQL engines take SQL, Redis and MongoDB take their own commands as in their shells. Results are capped, so filter and aggregate in the query rather than fetching whole tables. Values come back as text, with NULL as null."
+
+/// Versions of the protocol. The last one has no session: each request says its version.
+priv const VERSIONS: [str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+priv const NEWEST_WITH_SESSION: str = "2025-11-25"
+priv const SESSIONLESS: str = "2026-07-28"
+
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const ABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+
+// ---- Messages -----------------------------------------------------------------------------------
+
+/// A line from the client. An id is kept as its JSON.
+priv enum Message {
+    Request { id: str, method: str, params: std.json.Value }
+    Notice { method: str, params: std.json.Value }
+    Reply
+    /// JSON that is none of these.
+    Invalid
+    Nothing
+}
+
+priv fn id_of(v: std.json.Value) -> Option<str> { id_text(v.get_view("id")?) }
+
+priv fn id_text(id: std.json.Value) -> Option<str> {
+    match id {
+        .Str { value } => .Some(store.json_text(value))
+        .Number { value } => if id.as_i64() is .Some(_) { .Some(value.text.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn read_message(line: str) -> Message {
+    let text = base.after(line, "\u{feff}") ?? line
+    text = text.trim()
+    if text == "" { return .Nothing }
+    let v = match (try std.json.decode_value_bytes(text, std.json.MAX_DEPTH)) { .Ok(v) => v.clone(), .Err(_) => return .Nothing }
+    if (text_in(v, "jsonrpc") ?? "") != "2.0" { return .Invalid }
+    if v.get_view("method") is .Some(name) {
+        let .Some(method) = name.as_str() else { return .Invalid }
+        let params = v.get("params") ?? std.json.Value.Null
+        let id = id_of(v)
+        if id is .Some(it) {
+            if !(params.is_null() || params.is_object()) { return .Invalid }
+            if params.get_view("_meta") is .Some(meta) && !(meta.is_null() || meta.is_object()) { return .Invalid }
+            return .Request { id: it, method, params }
+        }
+        return .Notice { method, params }
+    }
+    if v.get_view("result") is .Some(_) { return if id_of(v) is .Some(_) { .Reply } else { .Invalid } }
+    if v.get_view("error") is .Some(e) && e.get_view("code") is .Some(code) && code.as_i64() is .Some(_) && e.get_view("message") is .Some(m) && m.is_str() { return .Reply }
+    .Invalid
+}
+
+/// What a request says about itself in its `_meta`, for the protocol without sessions.
+priv struct Meta { version: Option<str> = .None, abilities: bool = false }
+
+priv fn Meta.of(params: std.json.Value) -> Meta {
+    let .Some(meta) = params.get_view("_meta") else { return Meta {} }
+    Meta {
+        version: match meta.get_view(VERSION_KEY) { .Some(v) => v.as_str(), .None => .None }
+        abilities: match meta.get_view(ABILITIES_KEY) { .Some(v) => v.is_object(), .None => false }
+    }
+}
+
+/// Why a request can't be told what it needs to be, when it can't.
+priv fn Meta.missing(m: Meta) -> Option<str> {
+    let keys: Vec<str> = []
+    if m.version is .None { keys.push(VERSION_KEY.clone()) }
+    if !m.abilities { keys.push(ABILITIES_KEY.clone()) }
+    if keys.len() == 0 { .None } else { .Some("request _meta is missing or has malformed required fields: ${std.text.join(keys, ", ")}") }
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> Option<str> { (v.get_view(key)?).as_str() }
+
+/// The protocol version a well-formed `initialize` asks for.
+priv fn asked_version(params: std.json.Value) -> Option<str> {
+    let version = text_in(params, "protocolVersion")?
+    let client = params.get_view("clientInfo")?
+    if !(params.get_view("capabilities")?).is_object() || text_in(client, "name") is .None || text_in(client, "version") is .None { return .None }
+    .Some(version)
+}
+
+priv fn server_info() -> str {
+    let o = cmd.Object.new()
+    o.text("name", "shokai")
+    o.text("title", "Shōkai")
+    o.text("version", cmd.VERSION)
+    o.done()
+}
+
+priv fn welcome(version: str) -> str {
+    let o = cmd.Object.new()
+    o.text("protocolVersion", if version != SESSIONLESS && known_version(version) { version } else { NEWEST_WITH_SESSION })
+    o.put("capabilities", "{\"tools\":{}}")
+    o.put("serverInfo", server_info())
+    o.text("instructions", INSTRUCTIONS)
+    o.done()
+}
+
+priv fn known_version(v: str) -> bool { for k in VERSIONS { if k == v { return true } }; false }
+
+priv fn versions_json() -> str { cmd.json_texts([v.clone() for v in VERSIONS]) }
+
+// ---- Answering ----------------------------------------------------------------------------------
+
+/// What the tasks share. Requests that are being worked on are kept by id: one that the client
+/// cancels is taken out, and its answer isn't sent.
+priv struct Counter { pool: std.sync.Mutex<Pool>, open: std.sync.Mutex<Vec<str>>, out: std.sync.Mutex<u64>, calls: std.sync.Channel<Call> }
+
+priv fn Counter.send(d: Counter, line: str) needs { base.C } { d.out.with { mut n => { n += 1; let _ = base.C.stdout_write("$line\n") } } }
+
+priv fn Counter.result(d: Counter, id: str, json: str) needs { base.C } { d.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$json}") }
+
+/// `quiet` keeps it out of the log: a client that is still finding out how to begin isn't in trouble.
+priv fn Counter.error(d: Counter, id: str, code: i64, message: str, data: str, quiet: bool = false) needs { base.C, base.Sys } {
+    if !quiet { base.log(.Warn, "mcp: response error id=$id code=$code message=${store.json_text(message)}") }
+    let o = cmd.Object.new()
+    o.put("code", "$code")
+    o.text("message", message)
+    if data != "" { o.put("data", data) }
+    d.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":${o.done()}}")
+}
+
+/// A result with what the protocol without sessions adds to it.
+priv fn dressed(modern: bool, scope: str, key: str, json: str) -> str {
+    let o = cmd.Object.new()
+    if modern {
+        o.text("resultType", "complete")
+        if scope != "" { o.put("ttlMs", "0"); o.text("cacheScope", scope) }
+    }
+    o.put(key, json)
+    o.done()
+}
+
+/// A tool's answer, or why there is none, which is an answer too.
+priv fn tool_result(modern: bool, done: Result<str, base.Fault>) -> str {
+    let text = match done { .Ok(t) => t.clone(), .Err(e) => e.msg.clone() }
+    let block = cmd.Object.new()
+    block.text("type", "text")
+    block.text("text", text)
+    let o = cmd.Object.new()
+    if modern { o.text("resultType", "complete") }
+    o.put("content", "[${block.done()}]")
+    o.put("isError", "${done is .Err(_)}")
+    o.done()
+}
+
+/// A call that goes on in a task of its own.
+priv struct Call { id: str, modern: bool, job: Job }
+
+/// Answers a request, or returns the work it takes.
+priv fn Server.answer(s: Server, d: Counter, id: str, method: str, params: std.json.Value, modern: bool) -> Option<Call> needs { base.C, base.Sys } {
+    match method {
+        "ping" if !modern => d.result(id, "{}")
+        "initialize" if asked_version(params) is .Some(_) => d.result(id, welcome(asked_version(params) ?? ""))
+        "server/discover" if modern => {
+            let meta = cmd.Object.new()
+            meta.put("io.modelcontextprotocol/serverInfo", server_info())
+            let o = cmd.Object.new()
+            o.text("resultType", "complete")
+            o.put("supportedVersions", versions_json())
+            o.put("capabilities", "{\"tools\":{}}")
+            o.text("instructions", INSTRUCTIONS)
+            o.put("ttlMs", "0")
+            o.text("cacheScope", "private")
+            o.put("_meta", meta.done())
+            d.result(id, o.done())
+        }
+        "tools/list" => d.result(id, dressed(modern, "public", "tools", cmd.json_list([t.json() for t in s.offered_tools()])))
+        "prompts/list" => d.result(id, dressed(modern, "private", "prompts", "[]"))
+        "resources/list" => d.result(id, dressed(modern, "private", "resources", "[]"))
+        "resources/templates/list" => d.result(id, dressed(modern, "private", "resourceTemplates", "[]"))
+        "completion/complete" if can_complete(params) => d.result(id, dressed(modern, "", "completion", "{\"values\":[]}"))
+        "tools/call" => {
+            let given = params.get_view("arguments")
+            let fits = match given { .Some(v) => v.is_null() || v.is_object(), .None => true }
+            let name = text_in(params, "name") ?? ""
+            if !fits || text_in(params, "name") is .None { d.error(id, -32601, method, ""); return .None }
+            let .Some(tool) = s.offered_tools().find { t => t.name == name } else { d.error(id, -32602, "tool not found", ""); return .None }
+            match (try s.begin(tool, params)) {
+                .Err(e) => d.result(id, tool_result(modern, .Err(e.clone())))
+                .Ok(step) => match step {
+                    .Answer(text) => d.result(id, tool_result(modern, .Ok(text.clone())))
+                    .Work(job) => return .Some(Call { id: id.clone(), modern, job: job.clone() })
+                }
+            }
+        }
+        _ => d.error(id, -32601, method, "")
+    }
+    .None
+}
+
+priv fn Server.begin(s: Server, tool: Tool, params: std.json.Value) -> Step needs { base.C, base.Sys } fails { base.Fault } {
+    s.start(tool.name, tool.read(params.get("arguments") ?? .Null)?)?
+}
+
+priv fn Server.offered_tools(s: Server) -> Vec<Tool> { [t.clone() for t in tools() if s.allow_writes || t.name != "execute"] }
+
+priv fn can_complete(params: std.json.Value) -> bool {
+    let .Some(what) = params.get_view("ref") else { return false }
+    let .Some(argument) = params.get_view("argument") else { return false }
+    let known = match text_in(what, "type") ?? "" {
+        "ref/prompt" => text_in(what, "name") is .Some(_)
+        "ref/resource" => text_in(what, "uri") is .Some(_)
+        _ => false
+    }
+    known && text_in(argument, "name") is .Some(_) && text_in(argument, "value") is .Some(_)
+}
+
+// ---- Calls on a connection ----------------------------------------------------------------------
+
+/// What a worker leaves for the call that waits for it.
+priv struct Pending { done: std.sync.Mutex<Option<Result<Outcome, base.Fault>>>, ready: std.sync.WaitFlag, given_up: std.sync.Atomic<bool> }
+
+/// Does a call's work, giving up after the timeout: the statement is cancelled and its connection
+/// closed.
+priv fn Server.work(s: Server, d: Counter, c: Call) needs { base.C, base.Sys, std.tasks.Tasks } {
+    let w = Pending { done: std.sync.Mutex.new(.None), ready: std.sync.WaitFlag.new(), given_up: std.sync.Atomic.new(false) }
+    let seconds = if s.timeout > 1_000_000_000 { 1_000_000_000 } else { s.timeout }
+    scope {
+        let worker = fork { s.labour(d, c.job, w) }
+        let in_time = w.ready.wait_timeout(seconds * 1_000_000_000)
+        let canceller: Option<db.Canceller> = .None
+        let done: Result<Outcome, base.Fault> = .Err(base.Fault { msg: "cancelled after ${s.timeout} seconds; narrow the query or add a LIMIT" })
+        if in_time {
+            if (w.done.with { mut slot => std.mem.take(mut slot) }) is .Some(got) { done = got.clone() }
+        } else {
+            w.given_up.store(true, std.sync.Ordering.Release)
+            canceller = d.pool.with { mut p => p.abandon(c.job.saved.id) }
+        }
+        let text = tool_result(c.modern, try c.job.finish(done))
+        let wanted = d.open.with { mut open => { let had = open.contains(c.id); open.retain { id => id != c.id }; had } }
+        if wanted { d.result(c.id, text) }
+        if canceller is .Some(stop) { let _ = try stop.cancel() }
+        std.tasks.Task.join_ok(move worker)
+    }
+    let Pending { done, ready, given_up } = move w
+    let _ = std.sync.Mutex.into_inner(move done)
+    std.sync.WaitFlag.close(move ready)
+    let _ = std.sync.Atomic.into_inner(move given_up)
+}
+
+priv fn Server.labour(s: Server, d: Counter, job: Job, w: Pending) needs { base.C, base.Sys } {
+    let got = try with_connection(d.pool, job.saved, !s.allow_writes, w.given_up, job.work)
+    w.done.with { mut slot => { slot = .Some(got.clone()) } }
+    w.ready.notify_all()
+}
+
+// ---- The session --------------------------------------------------------------------------------
+
+/// How long calls that are still running may take once the client has gone.
+priv const LAST_CALLS_US: u64 = 5_000_000
+
+/// Reads lines from standard input.
+priv struct Lines { held: std.bytes.Bytes, at: u64 = 0, ended: bool = false }
+
+priv fn Lines.next(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
+    let looked = l.at
+    loop {
+        let end = l.held.len()
+        for i in looked..end {
+            if l.held.view_of()[i] != 0x0a { continue }
+            let line = std.text.from_utf8_lossy(l.held.view_of()[l.at..i])
+            l.at = i + 1
+            return .Some(line)
+        }
+        looked = end
+        if l.ended {
+            if l.at == end { return .None }
+            let line = std.text.from_utf8_lossy(l.held.view_of()[l.at..end])
+            l.at = end
+            return .Some(line)
+        }
+        if l.at == end { l.held.truncate(0); l.at = 0; looked = 0 }
+        if ((try std.sys.Stdio.read_in(mut l.held)).ok() ?? 0) == 0 { l.ended = true }
+    }
+}
+
+priv enum Stage { Waiting, Session, Sessionless }
+
+pub fn serve(o: Options) needs { base.C, base.Sys, std.sys.Stdio, std.tasks.Tasks } fails { base.Fault } {
+    let s = Server {
+        scope: Scope.new(o)?
+        allow_writes: o.allow_writes
+        max_rows: if o.max_rows < 1 { 1 } else { o.max_rows }
+        timeout: if o.timeout < 1 { 1 } else { o.timeout }
+    }
+    base.log(.Info, "mcp: serving on stdio")
+    let failure: Option<base.Fault> = .None
+    let d = Counter { pool: std.sync.Mutex.new(Pool {}), open: std.sync.Mutex.new([]), out: std.sync.Mutex.new(0), calls: std.sync.Channel.new(0) }
+    failure = (try s.converse(d)).err()
+    let Counter { pool, open, out, calls } = move d
+    let _ = std.sync.Mutex.into_inner(move pool)
+    let _ = std.sync.Mutex.into_inner(move open)
+    let _ = std.sync.Mutex.into_inner(move out)
+    std.sync.Channel.release(move calls)
+    if failure is .Some(e) { fail e.context("the MCP client didn't start a session") }
+}
+
+/// Reads messages until the client closes its end. Fails when it never starts a session.
+priv fn Server.converse(s: Server, d: Counter) needs { base.C, base.Sys, std.sys.Stdio, std.tasks.Tasks } fails { base.Fault } {
+    let lines = Lines { held: std.bytes.Bytes.new() }
+    let stage = Stage.Waiting
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let why: Option<str> = .None
+        loop {
+            let .Some(line) = lines.next() else {
+                if stage is .Waiting { why = .Some("connection closed: initialize request") }
+                break
+            }
+            match read_message(line) {
+                .Nothing => {}
+                .Invalid => d.send("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}")
+                .Reply => if stage is .Waiting { why = .Some("expect initialized request, but received: a response"); break }
+                .Notice { method, params } => {
+                    if stage is .Waiting { why = .Some("expect initialized request, but received: $method"); break }
+                    if method == "notifications/cancelled" && params.get_view("requestId") is .Some(which) && id_text(which) is .Some(id) {
+                        d.open.with { mut open => open.retain { o => o != id } }
+                    }
+                }
+                .Request { id, method, params } => {
+                    let starts = method == "initialize" && asked_version(params) is .Some(_)
+                    let meta = Meta.of(params)
+                    let modern = false
+                    if starts {
+                        if stage is .Waiting { stage = .Session }
+                    } else if !(stage is .Waiting && method == "ping" && meta.version is .None) {
+                        // A session vouches for what its requests leave out.
+                        let lacking: Option<str> = if stage is .Session && meta.version is .None { .None } else { meta.missing() }
+                        if lacking is .Some(what) { d.error(id, -32602, what, "", stage is .Waiting); continue }
+                        if meta.version is .Some(v) {
+                            if !known_version(v) {
+                                let data = cmd.Object.new()
+                                data.text("requested", v)
+                                data.put("supported", versions_json())
+                                d.error(id, -32022, "Unsupported protocol version", data.done(), stage is .Waiting)
+                                continue
+                            }
+                            modern = v == SESSIONLESS
+                        }
+                        if stage is .Waiting { stage = .Sessionless }
+                    }
+                    if s.answer(d, id, method, params, modern) is .Some(call) {
+                        d.open.with { mut open => open.push(id.clone()) }
+                        // It has no limit and nobody closes it, so it takes every one.
+                        let _ = d.calls.try_send(call)
+                        threads.push_linear(fork { if (try d.calls.recv()) is .Ok(c) { s.work(d, c) } })
+                    }
+                }
+            }
+        }
+        if why is .None { d.leave() }
+        for t in move threads { std.tasks.Task.join_ok(move t) }
+        if why is .Some(what) { fail base.Fault { msg: what } }
+    }
+}
+
+/// Lets calls that are running finish, for a while, and ends the process.
+priv fn Counter.leave(d: Counter) needs { base.C, base.Sys } {
+    let until = base.C.now_us() + LAST_CALLS_US
+    while !(d.open.with { mut open => open.is_empty() }) && base.C.now_us() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    // Nobody reads the answers of what is stopped now.
+    d.open.with { mut open => open.clear() }
+    let (idle, busy) = d.pool.with { mut p => p.empty() }
+    for c in busy { let _ = try c.cancel() }
+    for c in move idle { c.close() }
+    base.C.exit_now(0)
+}
+
+// ---- Tests --------------------------------------------------------------------------------------

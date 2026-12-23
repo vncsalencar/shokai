@@ -1,0 +1,208 @@
+/// `shokai query`, `tables`, `describe` and `databases`: reading a database from the command
+/// line. The MCP server answers with the same helpers.
+namespace cmd
+
+/// What a command connects to: a saved connection, or a URL used once.
+struct Target { saved: Option<store.Saved>, params: db.ConnectParams }
+
+/// A saved connection's name or id, or else a URL or file path.
+fn Target.resolve(wanted: str) -> Target needs { base.C, std.sys.Host } fails { base.Fault } {
+    match (try store.Store.load().find(wanted)) {
+        .Ok(saved) => Target { params: saved.connect_params(), saved: .Some(saved.clone()) }
+        .Err(e) => {
+            if !wanted.contains("://") && !((try std.sys.Fs.exists(wanted)).ok() ?? false) { fail e.clone() }
+            Target { saved: .None, params: db.ConnectParams.parse(wanted)? }
+        }
+    }
+}
+
+fn Target.name(t: Target) -> str { match t.saved { .Some(s) => s.name.clone(), .None => store.default_name(t.params) } }
+fn Target.connect(t: Target) -> db.Conn needs { base.C, std.sys.Host } fails { base.Fault } { cmd.connect(t.saved, t.params)? }
+
+/// Connects with a saved connection's stored secrets filled in, and `SHOKAI_PASSWORD` for a
+/// password that isn't stored. Blocks.
+pub fn connect(saved: Option<store.Saved>, params: db.ConnectParams) -> db.Conn needs { base.C, base.Sys } fails { base.Fault } {
+    let p = params.clone()
+    if saved is .Some(s) && s.save_password { store.fill_secrets(mut p, s.id)? }
+    if p.password == "" { p.password = base.env("SHOKAI_PASSWORD") ?? "" }
+    db.Conn.open(p)?
+}
+
+/// All of standard input, or its first line.
+fn read_input(line_only: bool) -> str needs { std.sys.Host } fails { base.Fault } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let from = bytes.len()
+        let n = match (try std.sys.Stdio.read_in(mut bytes)) {
+            .Ok(n) => n
+            // Started with standard input closed: there is nothing to read.
+            .Err(e) => if e.kind is .Other { code } && code == 9 { 0 } else { fail base.Fault { msg: store.os_words(e) } }
+        }
+        if n == 0 { break }
+        if line_only { for i in from..bytes.len() { if bytes.view_of()[i] == 0x0a { bytes.truncate(i + 1); return utf8(bytes.view_of())? } } }
+    }
+    utf8(bytes.view_of())?
+}
+
+fn utf8(bytes: [u8]) -> str fails { base.Fault } {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => text.clone()
+        .Err(_) => fail base.Fault { msg: "stream did not contain valid UTF-8" }
+    }
+}
+
+fn read_file(path: str) -> str needs { std.sys.Host } fails { base.Fault } {
+    match (try std.sys.Fs.read(path)) { .Ok(bytes) => utf8(bytes)?, .Err(e) => fail base.Fault { msg: store.os_words(e) } }
+}
+
+fn query(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let target = Target.resolve(m.need("connection"))?
+    let text = ""
+    if m.one("sql") is .Some(sql) {
+        text = sql
+    } else if m.one("file") is .Some(path) {
+        match (try read_file(path)) { .Ok(t) => { text = t.clone() }, .Err(e) => fail e.context("couldn't read $path") }
+    } else {
+        if std.sys.Stdio.is_tty(0) { fail base.Fault { msg: "nothing to run: pass it as an argument, with --file, or on standard input" } }
+        match (try read_input(false)) { .Ok(t) => { text = t.clone() }, .Err(e) => fail e.context("couldn't read standard input") }
+    }
+    if text.trim() == "" { fail base.Fault { msg: "nothing to run" } }
+    let c = target.connect()?
+    defer c.close()
+    let care: store.Safety = match target.saved { .Some(s) => s.care(), .None => .Off }
+    if !(care is .Off) && c.writes(text) {
+        if care is .ReadOnly { fail base.Fault { msg: "${target.name()} is read-only, and this would change it" } }
+        if !m.has("yes") { confirm(target.name())? }
+    }
+    let result = c.execute(text, db.Limits { max_rows: m.count("max-rows") })?
+    print_result(result, m.need("format"))?
+}
+
+/// Asks on the terminal before running something that writes on a connection that asks first.
+/// Without a terminal to ask on, `--yes` is the only way through.
+fn confirm(name: str) needs { base.C, std.sys.Host } fails { base.Fault } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        fail base.Fault { msg: "$name asks before anything that writes; pass --yes to run this" }
+    }
+    let _ = base.C.write_err("This changes data or schema on $name. Run it? [y/N] ")
+    let answer = std.text.ascii_lower_str(read_input(true)?.trim())
+    if answer != "y" && answer != "yes" { fail base.Fault { msg: "not run" } }
+}
+
+fn tables(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let c = Target.resolve(m.need("connection"))?.connect()?
+    defer c.close()
+    let schema = m.one("schema")
+    let relations: Vec<db.Relation> = [r.clone() for r in c.relations()? if schema is .None || r.schema == schema]
+    if m.has("json") { print_json(json_list([relation_json(r) for r in relations]))?; return }
+    let table = Table.new(["SCHEMA", "NAME", "KIND"])
+    for r in relations { table.rows.push([(r.schema ?? "").clone(), r.name.clone(), r.kind.name()]) }
+    table.print()
+}
+
+fn describe(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let c = Target.resolve(m.need("connection"))?.connect()?
+    defer c.close()
+    let relation = find_relation(mut c, m.need("table"))?
+    let structure = c.structure(relation)?
+    if m.has("json") { print_json(structure_json(relation, structure).done())?; return }
+    print("${relation.display_name()} (${relation.kind.name()})")
+    let columns = Table.new(["COLUMN", "TYPE", "NULL", "DEFAULT", "KEY"])
+    for k in structure.columns {
+        columns.rows.push([k.name.clone(), k.data_type.clone(), if k.nullable { "yes" } else { "no" }, (k.default ?? "").clone(), if k.primary_key { "PK" } else { "" }])
+    }
+    columns.print()
+    if structure.indexes.len() > 0 {
+        print("")
+        let indexes = Table.new(["INDEX", "COLUMNS", "UNIQUE"])
+        for i in structure.indexes {
+            indexes.rows.push([i.name.clone(), std.text.join(i.columns, ", "), if i.primary { "primary" } else if i.unique { "yes" } else { "" }])
+        }
+        indexes.print()
+    }
+    if structure.foreign_keys.len() > 0 {
+        print("")
+        let keys = Table.new(["FOREIGN KEY", "COLUMNS", "REFERENCES"])
+        for k in structure.foreign_keys {
+            keys.rows.push([k.name.clone(), std.text.join(k.columns, ", "), "${k.target().display_name()}(${std.text.join(k.ref_columns, ", ")})"])
+        }
+        keys.print()
+    }
+}
+
+fn databases(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let c = Target.resolve(m.need("connection"))?.connect()?
+    defer c.close()
+    for name in c.databases()? { print(name) }
+}
+
+pub fn relation_json(r: db.Relation) -> str { relation_object(r).done() }
+
+fn relation_object(r: db.Relation) -> Object {
+    let o = Object {}
+    o.put("schema", json_maybe(r.schema))
+    o.text("name", r.name)
+    o.text("kind", r.kind.name())
+    o
+}
+
+pub fn structure_json(r: db.Relation, s: db.TableStructure) -> Object {
+    let o = relation_object(r)
+    let columns: Vec<str> = []
+    for c in s.columns {
+        let v = Object {}
+        v.text("name", c.name)
+        v.text("type", c.data_type)
+        v.put("nullable", "${c.nullable}")
+        v.put("default", json_maybe(c.default))
+        v.put("primary_key", "${c.primary_key}")
+        columns.push(v.done())
+    }
+    o.put("columns", json_list(columns))
+    let indexes: Vec<str> = []
+    for i in s.indexes {
+        let v = Object {}
+        v.text("name", i.name)
+        v.put("columns", json_texts(i.columns))
+        v.put("unique", "${i.unique}")
+        v.put("primary", "${i.primary}")
+        indexes.push(v.done())
+    }
+    o.put("indexes", json_list(indexes))
+    let keys: Vec<str> = []
+    for k in s.foreign_keys {
+        let to = Object {}
+        to.put("schema", json_maybe(k.ref_schema))
+        to.text("table", k.ref_table)
+        to.put("columns", json_texts(k.ref_columns))
+        let v = Object {}
+        v.text("name", k.name)
+        v.put("columns", json_texts(k.columns))
+        v.put("references", to.done())
+        keys.push(v.done())
+    }
+    o.put("foreign_keys", json_list(keys))
+    o
+}
+
+/// The schemas engines put things in by default.
+priv const DEFAULT_SCHEMAS: [str; 4] = ["public", "dbo", "main", "default"]
+
+/// A relation by `name` or `schema.name`, as the connection lists it. A name in several schemas
+/// is an error naming them, unless one is the engine's default schema.
+pub fn find_relation(mut c: db.Conn, name: str) -> db.Relation needs { base.C } fails { base.Fault } {
+    let relations = c.relations()?
+    let exact: Vec<db.Relation> = [r.clone() for r in relations if r.name == name]
+    if exact.len() == 1 { return exact[0].clone() }
+    if exact.len() > 1 {
+        for r in exact {
+            let .Some(schema) = r.schema else { return r.clone() }
+            if (DEFAULT_SCHEMAS.any { d => d == schema }) { return r.clone() }
+        }
+        fail base.Fault { msg: "“$name” is in several schemas; name one: ${std.text.join([r.display_name() for r in exact], ", ")}" }
+    }
+    if base.cut(name, ".") is .Some(c) {
+        for r in relations { if r.schema == .Some(c.0.clone()) && r.name == c.1 { return r.clone() } }
+    }
+    fail base.Fault { msg: "no table or view named “$name”" }
+}

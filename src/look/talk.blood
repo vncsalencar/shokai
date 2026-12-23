@@ -1,0 +1,141 @@
+/// How the screens talk to the app around them. A screen changes its own state, and puts what only
+/// the app can do in `Ctx.wishes`: the window's clipboard and dialogs, other tabs, messages. What
+/// comes back arrives at every tab's `hear`, which takes what carries a number it is waiting for.
+namespace look
+
+/// An open connection, as every tab on it sees it.
+pub struct Link {
+    pub source: logic.Source
+    /// What `Desk.ask` takes for the connection's shared work, such as reading tables. A tab whose
+    /// statements hold state on the server asks for a number of its own with `Desk.number`.
+    pub conn: u64
+    pub credentials: work.Credentials
+    pub supports: db.Supports
+    /// The server's version, once it is open.
+    pub description: str = ""
+    pub relations: Vec<db.Relation> = []
+    /// For the editors on this connection. Starts over when the relations are read again.
+    pub words: logic.Completions
+    /// The structure of every table, once a diagram has read them, for the next one.
+    pub structures: Option<Vec<logic.DiagramTable>> = .None
+}
+
+pub enum Tone { Info, Success, Warning, Error }
+
+pub enum Wish {
+    Copy { text: str }
+    /// Answered by `Pasted`.
+    Paste { ask: u64 }
+    /// Answered by `Files`, with none when it was called off.
+    PickFile { ask: u64, dialog: ui.FileDialog }
+    /// Answered by `Agreed`.
+    Ask { ask: u64, question: logic.Confirmation }
+    /// Asks for a name in a small dialog. Answered by `Named`, unless it is called off.
+    AskName { ask: u64, title: str, current: str }
+    Say { tone: Tone, text: str }
+
+    // Tabs, on the connection with this id.
+    OpenQuery { on: str, name: str, sql: str, run: bool }
+    OpenTable { on: str, relation: db.Relation, filters: Vec<db.Filter>, preview: bool }
+    OpenNotebook { on: str, id: str }
+    OpenDiagram { on: str, scope: logic.DiagramScope }
+    /// Closes the tab that asks, whose number is `Ctx.tab`.
+    CloseTab { tab: u64 }
+    ShowHistory
+    ShowPalette
+    ShowPreferences
+    /// Reads a connection's relations again.
+    Reload { on: str }
+    /// `Ctx.settings` changed: save them, and redraw everything with them.
+    SaveSettings
+    /// Something the saved layout holds changed, such as a tab's name or text.
+    SaveLayout
+    /// Writes the layout, and what every tab has pending, at once: `:w`.
+    SaveNow
+    /// Puts the `shokai` command where a terminal finds it, as in Preferences.
+    InstallCommand
+    /// Shows a connection's notebook, or starts its first one: `:nb`.
+    PickNotebook { on: str }
+}
+
+pub enum Answer {
+    Reply(work.Reply)
+    Pasted { ask: u64, text: str }
+    Files { ask: u64, paths: Vec<str> }
+    Agreed { ask: u64, yes: bool }
+    Named { ask: u64, name: str }
+    /// One of the app's shortcuts or menus is about this tab. The others leave it alone.
+    Do { tab: u64, what: Task }
+}
+
+/// What the app asks of a tab. A tab that has no use for one ignores it.
+pub enum Task {
+    /// Runs the selection or everything, or the notebook's cell in use: Ctrl+Enter.
+    Run
+    /// Saves the file, or commits a table's changes: Ctrl+S.
+    Save
+    SaveAs
+    /// Shows, or puts away, a table's filters: Ctrl+F.
+    Filter
+    /// Shows, or puts away, the value panel: Ctrl+I.
+    ValuePanel
+    /// Picks this one of the lines its `menu` gives.
+    Menu { ix: u64 }
+    /// Stops being a preview.
+    Pin
+    /// Writes what is pending now, rather than after its usual delay.
+    Flush
+    /// The text it was opened with is this file's, and is saved there.
+    Bind { path: str, text: str }
+}
+
+/// What the app lends a screen while it draws or changes. Plain data, so a test can make one with
+/// `Ctx.new` and read what was asked for.
+pub struct Ctx {
+    pub look: Look
+    pub settings: store.Settings = store.Settings {}
+    pub links: Vec<Link> = []
+    pub desk: work.Desk = work.Desk.new()
+    pub wishes: Vec<Wish> = []
+    /// The tab being changed or drawn, and the key of the node it draws in: `cx.here.child("sql")`
+    /// is what `Cmds.focus` takes for a node of its own.
+    pub tab: u64 = 0
+    pub here: ui.Id = ui.Id.root()
+    /// The same for what its `over` draws.
+    pub over: ui.Id = ui.Id.root()
+    /// The tab the app's shortcuts go to. Several show in a split, and a `v.key` of any of them
+    /// answers for the whole window, so a tab declares its own only when this is its number.
+    pub front: u64 = 0
+    /// Unix seconds, for "3 min ago".
+    pub now: u64 = 0
+    /// Whether the window has the keyboard: carets don't blink in one that hasn't.
+    pub active: bool = true
+}
+
+pub fn Ctx.new(move look: Look) -> Ctx { Ctx { look } }
+
+pub fn Ctx.link(c: Ctx, id: str) -> Option<u64> { c.links.find_index { l => l.source.id == id } }
+/// A number for something asked, which its answer carries.
+pub fn Ctx.number(mut c: Ctx) -> u64 { c.desk.number() }
+pub fn Ctx.wish(mut c: Ctx, move w: Wish) { c.wishes.push(move w) }
+pub fn Ctx.say(mut c: Ctx, move tone: Tone, text: str) { c.wishes.push(.Say { tone, text: text.clone() }) }
+/// A shortcut as the platform writes it.
+pub fn Ctx.keys(c: Ctx, key: str) -> str { logic.shortcut(key) }
+
+/// Gives a screen's commands on to the app, with its messages wrapped as the app's. `Cmds.scope`
+/// does the same but its block can't change anything of the caller's.
+pub fn pass<Msg, Child>(mut to: ui.Cmds<Msg>, move from: ui.Cmds<Child>, wrap: |move Child| -> Msg) {
+    from.drain { move e =>
+        match move e {
+            .Send { msg } => to.push(.Send { msg: wrap(move msg) })
+            .After { delay_ns, msg } => to.push(.After { delay_ns, msg: wrap(move msg) })
+            .Focus { key } => to.push(.Focus { key })
+            .Scroll { key, to: at } => to.push(.Scroll { key, to: at })
+            .Reveal { key, node } => to.push(.Reveal { key, node })
+            .Animate { key, prop, to: end, token } => to.push(.Animate { key, prop, to: end, token })
+            .Quit => to.push(.Quit)
+            .Fullscreen => to.push(.Fullscreen)
+            .Authority { change } => to.push(.Authority { change })
+        }
+    }
+}

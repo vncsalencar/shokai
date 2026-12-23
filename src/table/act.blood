@@ -1,0 +1,418 @@
+/// What the user does in a table's tab, what comes back for it, and the effects `logic.TableTab`
+/// asks for.
+namespace table
+
+/// What is done to the diagram, which has a context and commands of its own.
+enum ChartDeed { On { m: chart.Msg }, Hear { a: look.Answer }, Refresh, Focus }
+
+fn State.with_chart(mut s: State, move deed: ChartDeed, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.charts.len() == 0 { return }
+    let (here, over) = (cx.here, cx.over)
+    cx.here = here.child("page").child("diagram")
+    cx.over = over.child("chart")
+    let c = ui.Cmds.new<chart.Msg>()
+    match move deed {
+        .On { m } => s.charts[0].on(move m, mut cx, mut c)
+        .Hear { a } => s.charts[0].hear(a, mut cx, mut c)
+        .Refresh => s.charts[0].refresh(mut cx, mut c)
+        .Focus => s.charts[0].focus(mut cx, mut c)
+    }
+    look.pass(mut cmds, move c, { move m: chart.Msg => .Chart { m: move m } })
+    cx.here = here
+    cx.over = over
+}
+
+pub fn State.on(mut s: State, move msg: Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match move msg {
+        .View { to } => { s.t.set_view(to); if !(to is .Structure) { s.focus(mut cx, mut cmds) } }
+        .Grid { m } => s.grid_on(move m, mut cx, mut cmds)
+        .Aside { m } => {
+            let c = ui.Cmds.new<aside.Msg>()
+            for e in s.side.on(mut s.t.panel, move m, side_at(cx), mut cx, mut c) { s.t.on_panel_event(e) }
+            look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+            s.t.panel_mode = cx.settings.value_panel.mode.clone()
+        }
+        .Chart { m } => s.with_chart(.On { m: move m }, mut cx, mut cmds)
+        .Text { m } => {
+            let c = ui.Cmds.new<pen.Msg>()
+            let _ = s.text.on(move m, .None, mut cx, mut c)
+            look.pass(mut cmds, move c, { move m: pen.Msg => .Text { m: move m } })
+        }
+        .Filter { m } => s.filter_on(move m)
+        .OpenMenu { what, at } => s.open_menu(what, at.x, at.y + at.h + 4.0)
+        .Menu { m } => s.menu_on(m, cx, mut cmds)
+        .Filters => s.t.toggle_filters()
+        .Panel => s.t.toggle_panel(s.side.inside)
+        .Import => s.t.import_csv()
+        .AddRow => s.t.add_row()
+        .EditDefinition => s.t.edit_definition()
+        .Reload => s.t.reload()
+        .Discard => { s.t.discard(); s.sheet.close_edit() }
+        .Commit => s.t.commit(s.side.text())
+        .Glow { count } => s.glow(count, mut cmds)
+        .Slide { ix, x } => { while s.slid.len() <= ix { s.slid.push(0.0) }; s.slid[ix] = x }
+        .Scroll { id, to } => cmds.scroll(id, to)
+    }
+    s.settle(mut cx, mut cmds)
+}
+
+/// The columns as the grid takes them.
+fn State.cols(s: State) -> Vec<sheet.Col> {
+    let g = s.t.grid
+    [
+        sheet.Col { name: g.names[i].clone(), width: g.widths[i], sorted: match g.sort_of(i) { .None => .None, .Ascending => .Up, .Descending => .Down } }
+        for i in 0..std.num.min(g.names.len(), g.widths.len())
+    ]
+}
+
+fn State.grid_on(mut s: State, move m: sheet.Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let c = ui.Cmds.new<sheet.Msg>()
+    let cols = s.cols()
+    for e in s.sheet.on(move m, s.t.grid.rows.len(), cols, cx.look, grid_at(cx), mut c) {
+        match e {
+            .Selected => s.t.selected = s.sheet.cell(s.t.grid.rows.len(), cols.len())
+            .Open { row, col } => s.t.start_edit(row, col)
+            .OpenAside { row, col } => s.t.edit_in_panel(row, col)
+            .Sort { col } => { let before = s.t.grid.generation; s.t.sort_clicked(col); if s.t.grid.generation != before { s.sheet.y = 0.0 } }
+            .Resized { col, width } => s.t.grid.widths[col] = width
+            .Menu { row, col, x, y } => s.open_menu(.Cell { row, col }, x, y)
+            .NearEnd => s.t.load_more()
+            .Zoom { by } => {
+                let old = cx.settings.appearance.table_font_size
+                let new = std.f32.clamp(old + by, 8.0, 28.0)
+                if new != old { cx.settings.appearance.table_font_size = new; cx.wish(.SaveSettings) }
+            }
+            .Typed { text } => s.t.type_edit(text)
+            .Keep => s.t.finish_edit()
+            .KeepAndMove { back } => {
+                let at = s.t.selected
+                if back { s.t.finish_edit(); if at is .Some((row, col)) && col > 0 { s.t.selected = .Some((row, col - 1)) } } else { s.t.commit_edit_and_move() }
+            }
+            .CallOff => s.t.cancel_edit()
+            .Left => { s.t.commit_edit(); s.sheet.close_edit() }
+        }
+    }
+    look.pass(mut cmds, move c, { move m: sheet.Msg => .Grid { m: move m } })
+}
+
+fn State.focus_grid(mut s: State, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<sheet.Msg>()
+    s.sheet.end_edit(mut c, grid_at(cx))
+    look.pass(mut cmds, move c, { move m: sheet.Msg => .Grid { m: move m } })
+}
+
+// ---- a changed cell lights up
+
+fn State.glow(mut s: State, count: u64, mut cmds: ui.Cmds<Msg>) needs { base.C } {
+    if !(s.t.grid.flash is .Some(f) && f.count == count) { return }
+    s.lit_ms = (base.C.now_us() - s.lit_us) / 1000
+    if s.lit_ms >= look.FLASH_MS { s.t.flash_done(count) } else { cmds.after(std.time.millis(33), .Glow { count }) }
+}
+
+// ---- menus
+
+fn State.open_menu(mut s: State, what: About, x: f32, y: f32) {
+    let items: Vec<look.Item> = []
+    let place = (x, y)
+    match what {
+        .Nothing => return
+        .Cell { row, col } => {
+            let reference: Option<str> = match s.t.reference_at(row, col) { .Some(r) => .Some(r.label.clone()), .None => .None }
+            for part in logic.grid_menu(s.t.grid.is_editable(), reference) {
+                for i in 0..part.len() { items.push(look.Item { label: part[i].1.clone(), line: i == 0 && items.len() > 0 }) }
+            }
+        }
+        .Key => {
+            let .Some(picker) = s.t.key_picker() else { return }
+            items.push(look.Item { label: logic.KEY_MENU_TITLE.clone(), off: true })
+            for name in s.t.grid.names { items.push(look.Item { label: name.clone(), icon: if picker.chosen.contains(name) { "check" } else { "" } }) }
+            if picker.chosen.len() > 0 { items.push(look.Item { label: logic.KEY_MENU_CLEAR.clone(), line: true }) }
+        }
+        .Export => for f in store.FORMATS { items.push(look.Item { label: f.label() }) }
+        .Column { ix } => if ix < s.t.filter_bar.conditions.len() {
+            let now = s.t.filter_bar.conditions[ix].column.clone()
+            for name in s.t.filter_bar.columns { items.push(look.Item { label: name.clone(), icon: if name == now { "check" } else { "" } }) }
+        }
+        .Op { ix } => if ix < s.t.filter_bar.conditions.len() {
+            let now = s.t.filter_bar.conditions[ix].op
+            for op in db.FILTER_OPS { items.push(look.Item { label: op.label(), icon: if op == now { "check" } else { "" } }) }
+        }
+    }
+    if items.len() == 0 { return }
+    s.about = what
+    s.menu = .Some(look.Menu { x: place.0, y: place.1, items })
+}
+
+fn State.menu_on(mut s: State, m: look.MenuMsg, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C } {
+    let .Some(menu) = std.mem.replace(mut s.menu, .None) else { return }
+    let picked = menu.on(m)
+    if picked is .Nothing { s.menu = .Some(menu); return }
+    let about = s.about
+    s.about = .Nothing
+    s.sheet.outlined = .None
+    // The keys go back to where they came from, unless what was picked moves them.
+    match about {
+        .Column { ix } | .Op { ix } => cmds.focus(value_at(cx, ix))
+        _ => s.focus_grid(cx, mut cmds)
+    }
+    let .Item { ix: i } = picked else { return }
+    match about {
+        .Nothing => {}
+        .Cell { row, col } => {
+            let n: u64 = 0
+            for part in logic.grid_menu(s.t.grid.is_editable(), .Some("")) {
+                for (action, _) in part {
+                    // The line for a foreign key is only there for one.
+                    if action is .OpenReference && s.t.reference_at(row, col) is .None { continue }
+                    if n == i { s.t.run_action(action, row, col); return }
+                    n += 1
+                }
+            }
+        }
+        .Key => {
+            let names = s.t.grid.names.clone()
+            if i == 0 { return }
+            if i <= names.len() { s.t.toggle_key_column(names[i - 1]) } else { s.t.choose_key([]) }
+        }
+        .Export => s.t.export(store.FORMATS[i])
+        .Column { ix } => if ix < s.t.filter_bar.conditions.len() && i < s.t.filter_bar.columns.len() { s.t.filter_bar.conditions[ix].column = s.t.filter_bar.columns[i].clone() }
+        .Op { ix } => if ix < s.t.filter_bar.conditions.len() { s.t.filter_bar.conditions[ix].op = db.FILTER_OPS[i] }
+    }
+}
+
+// ---- the filter bar
+
+fn State.filter_on(mut s: State, move m: FilterMsg) {
+    let said: Vec<logic.FilterEvent> = []
+    match move m {
+        .Value { ix, change } => if ix < s.values.len() && ix < s.t.filter_bar.conditions.len() {
+            let _ = s.values[ix].apply_change(change)
+            s.t.filter_bar.conditions[ix].value = s.values[ix].value.clone()
+        }
+        .Raw { change } => { let _ = s.raw.apply_change(change); s.t.filter_bar.raw_text = s.raw.value.clone() }
+        .Remove { ix } => {
+            if ix < s.values.len() { let _ = s.values.try_remove(ix) }
+            said = s.t.filter_bar.remove(ix)
+        }
+        .Add => { s.t.filter_bar.add(.None, .Contains, ""); s.t.effects.push(.FocusFilter) }
+        .Mode => { s.t.filter_bar.toggle_raw(); if s.t.filter_bar.raw { s.t.effects.push(.FocusFilter) } }
+        .Clear => said = s.t.filter_bar.clear()
+        .Apply => said = [s.t.filter_bar.apply()]
+    }
+    for e in move said {
+        // The bar goes with the field that had the keys.
+        if e is .Close { s.t.effects.push(.FocusGrid) }
+        s.t.on_filter_event(e)
+    }
+}
+
+/// Makes the fields hold what the conditions say.
+fn State.fill_fields(mut s: State) {
+    let n = s.t.filter_bar.conditions.len()
+    while s.values.len() > n { let _ = s.values.try_pop() }
+    while s.values.len() < n { s.values.push(ui.TextField {}) }
+    for i in 0..n { if s.values[i].value != s.t.filter_bar.conditions[i].value { let text = s.t.filter_bar.conditions[i].value.clone(); s.values[i].set(text) } }
+}
+
+// ---- effects
+
+/// Carries out what the tab asked for, and brings the parts in line with it. Ends every change.
+fn State.settle(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.fill_fields()
+    loop {
+        let effects = s.t.take_effects()
+        if effects.len() == 0 { break }
+        for e in move effects { s.effect(move e, mut cx, mut cmds) }
+    }
+    s.sheet.loading = s.t.grid.loading
+    // The selection moves by the tab's doing too, such as by a field of the value panel.
+    if s.t.selected is .Some((row, col)) && s.sheet.sel != (sheet.Sel.Cell { row, col }) && s.sheet.editing is .None {
+        s.sheet.sel = .Cell { row, col }
+        s.sheet.show_cell(row, col)
+    }
+    s.t.sync_panel()
+    s.side.take(s.t.panel)
+    let _ = s.t.pending_count()
+}
+
+fn State.ask(mut s: State, move job: work.Job, move wait: Wait, mut cx: look.Ctx) -> bool {
+    let .Some(i) = cx.link(s.on) else { return false }
+    s.waits.push((cx.desk.ask_shared(cx.links[i].conn, cx.links[i].credentials, move job), move wait))
+    true
+}
+
+const GONE: str = "The connection is closed."
+
+fn State.effect(mut s: State, move e: logic.TabEffect, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let relation = s.relation.clone()
+    match move e {
+        .LoadPage(job) => {
+            let .Some(i) = cx.link(s.on) else { s.t.page_failed(job, GONE); return }
+            if s.page is .Some((ticket, _)) { cx.desk.call_off(cx.links[i].conn, ticket) }
+            s.page = .Some((cx.desk.ask_shared(cx.links[i].conn, cx.links[i].credentials, .Page { relation, page: job.request.clone() }), job))
+        }
+        .LoadStructure => if !s.ask(.Structure(relation), .Structure, mut cx) { s.t.structure_failed(GONE) }
+        .LoadDefinition => if !s.ask(.Definition(relation), .Definition, mut cx) { s.t.definition_failed(GONE) }
+        .OpenDiagram => {
+            let (here, over) = (cx.here, cx.over)
+            cx.here = here.child("page").child("diagram")
+            cx.over = over.child("chart")
+            let c = ui.Cmds.new<chart.Msg>()
+            s.charts = [chart.State.open(s.on, .Around(relation), mut cx, mut c)]
+            look.pass(mut cmds, move c, { move m: chart.Msg => .Chart { m: move m } })
+            cx.here = here
+            cx.over = over
+        }
+        .FetchWhole(job) => {
+            let ask: work.Job = .Value { relation, key: job.key.clone(), column: job.column.clone() }
+            if !s.ask(move ask, .Whole { job }, mut cx) { s.t.whole_failed(GONE) }
+        }
+        .Apply(changes) => if !s.ask(.Apply { relation, changes }, .Apply, mut cx) { s.t.commit_failed(GONE) }
+        .Ask { question, then } => {
+            let ask = cx.number()
+            s.waits.push((ask, .Agree { then }))
+            cx.wish(.Ask { ask, question })
+        }
+        .PickExport { name, format, request } => {
+            let ask = cx.number()
+            s.waits.push((ask, .ExportTo { format, request }))
+            let dialog = ui.FileDialog { kind: .Save, title: "Export", name, dir: store.export_dir(), filters: [(format.label(), "*.${format.extension()}")] }
+            cx.wish(.PickFile { ask, dialog })
+        }
+        .PickImport { columns } => {
+            let ask = cx.number()
+            s.waits.push((ask, .ImportFrom { columns }))
+            cx.wish(.PickFile { ask, dialog: ui.FileDialog { kind: .Open, title: "Import", filters: [("CSV", "*.csv")] } })
+        }
+        .Import(file) => if !s.ask(.Import { relation, file }, .Import, mut cx) { s.t.import_failed(GONE) }
+        .RememberKey(columns) => logic.remember_key(s.on, relation, columns)
+        .Copy(text) => cx.wish(.Copy { text })
+        .Notify(text) => cx.say(.Success, text)
+        .FlashLater(count) => {
+            s.lit_us = base.C.now_us()
+            s.lit_ms = 0
+            if s.t.grid.flash is .Some(f) && f.count == count { cmds.after(std.time.millis(33), .Glow { count }) }
+        }
+        .ScrollTo(row) => s.sheet.show_row(row)
+        .FocusGrid => s.focus_grid(cx, mut cmds)
+        .FocusCellEditor => if s.t.grid.editing is .Some(at) {
+            let c = ui.Cmds.new<sheet.Msg>()
+            s.t.selected = .Some((at.row, at.col))
+            s.sheet.hint = if at.was_null { "NULL" } else { "" }
+            s.sheet.edit(at.row, at.col, at.text, mut c, grid_at(cx))
+            look.pass(mut cmds, move c, { move m: sheet.Msg => .Grid { m: move m } })
+        }
+        .FocusPanel => {
+            let c = ui.Cmds.new<aside.Msg>()
+            s.side.take(s.t.panel)
+            s.side.focus(mut c, side_at(cx))
+            look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+        }
+        .FocusFilter => {
+            s.fill_fields()
+            match s.t.filter_bar.focus {
+                .Some(.Condition(ix)) => {
+                    // A comparison with nothing has no field: the keys stay with the rows.
+                    if ix < s.values.len() && s.t.filter_bar.conditions[ix].op.takes_value() { s.values[ix].select_all(); cmds.focus(value_at(cx, ix)) }
+                }
+                .Some(.Raw) => cmds.focus(data_at(cx).child("filters").child("row0").child("value").child("text"))
+                .None => {}
+            }
+            s.t.filter_bar.focus = .None
+        }
+        .SavePanelOpen(open) => { cx.settings.value_panel.open = open; cx.wish(.SaveSettings) }
+        .Pinned => cx.wish(.SaveLayout)
+        .OpenQuery(sql) => cx.wish(.OpenQuery { on: s.on.clone(), name: "", sql, run: false })
+        .OpenReference { relation: to, filters } => cx.wish(.OpenTable { on: s.on.clone(), relation: to, filters, preview: false })
+    }
+}
+
+// ---- answers
+
+/// Something asked for has arrived, for this tab or another.
+pub fn State.hear(mut s: State, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.with_chart(.Hear { a: a.clone() }, mut cx, mut cmds)
+    let c = ui.Cmds.new<aside.Msg>()
+    s.side.hear(mut s.t.panel, a, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+    match a {
+        .Reply(r) => {
+            if s.page is .Some((ticket, job)) && ticket == r.ticket {
+                let mine = job.clone()
+                s.page = .None
+                match r.outcome {
+                    .Page(rows) => {
+                        s.t.page_arrived(mine, rows.clone())
+                        if s.sheet.near_end(s.t.grid.rows.len(), s.cols(), cx.look) { s.t.load_more() }
+                    }
+                    .Failed(why) => s.t.page_failed(mine, why)
+                    _ => {}
+                }
+            } else if s.take_wait(r.ticket) is .Some(wait) { s.reply(wait, r.outcome, mut cx) } else { return }
+        }
+        .Agreed { ask, yes } => {
+            let .Some(.Agree { then }) = s.take_wait(ask) else { return }
+            if yes { s.t.confirmed(then) }
+        }
+        .Files { ask, paths } => {
+            let .Some(wait) = s.take_wait(ask) else { return }
+            if paths.len() == 0 { return }
+            let path = paths[0].clone()
+            match wait {
+                .ExportTo { format, request } => {
+                    s.t.export_started()
+                    if !s.ask(.Export { relation: s.relation.clone(), page: request.clone(), format, path: path.clone() }, .Export { path }, mut cx) { s.t.export_failed(GONE) }
+                }
+                .ImportFrom { columns } => if !s.ask(.ReadCsv { path, columns: columns.clone() }, .Csv, mut cx) { s.t.import_failed(GONE) }
+                _ => {}
+            }
+        }
+        .Do { tab, what } => {
+            if tab != cx.tab { return }
+            match what {
+                .Save => s.t.commit(s.side.text())
+                .Filter => s.t.toggle_filters()
+                .ValuePanel => s.t.toggle_panel(s.side.inside)
+                .Pin => s.t.pin()
+                _ => return
+            }
+        }
+        _ => {}
+    }
+    s.settle(mut cx, mut cmds)
+}
+
+fn State.take_wait(mut s: State, ticket: u64) -> Option<Wait> {
+    let i = s.waits.find_index { w => w.0 == ticket }?
+    let (_, wait) = s.waits.try_remove(i)?
+    .Some(wait)
+}
+
+fn State.reply(mut s: State, wait: Wait, o: work.Outcome, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let why: Option<str> = match o { .Failed(why) => .Some(why.clone()), .Dropped => .Some("It was called off."), _ => .None }
+    if why is .Some(text) {
+        match wait {
+            .Structure => s.t.structure_failed(text)
+            .Definition => s.t.definition_failed(text)
+            .Whole { .. } => s.t.whole_failed(text)
+            .Apply => s.t.commit_failed(text)
+            .Export { .. } => s.t.export_failed(text)
+            .Csv | .Import => s.t.import_failed(text)
+            _ => {}
+        }
+        return
+    }
+    match wait {
+        .Structure => if o is .Structure(found) { s.t.structure_loaded(found.clone(), logic.chosen_key(s.on, s.relation)) }
+        .Definition => if o is .Definition(text) {
+            s.t.definition_loaded(text)
+            s.text.set_text(text)
+        }
+        .Whole { job } => if o is .Value(value) { s.t.whole_arrived(job, value) }
+        .Apply => s.t.commit_done()
+        .Export { path } => if o is .Applied(rows) { s.t.export_done(rows, path) }
+        .Csv => if o is .Csv(file) { s.t.import_read(file.clone()) }
+        .Import => if o is .Applied(rows) { s.t.import_done(rows) }
+        _ => {}
+    }
+}

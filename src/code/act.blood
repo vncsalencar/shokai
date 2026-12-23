@@ -1,0 +1,278 @@
+/// What the user does over an `Editor`, as `Act`s for the owner's update, which may look at each
+/// one before the editor does: that is where modal keys, completion lists and shortcuts come in.
+namespace code
+
+pub enum What {
+    Press { at: u64, button: ui.Button, clicks: u32, x: f32, y: f32 }
+    Drag { at: u64, row: u64, cell: u64 }
+    Release
+    /// The pointer went over another part.
+    Over { on: Over }
+    /// The scrollbar was pressed or dragged, this far down.
+    Grab { y: f32 }
+    Fold { first: u64, last: u64 }
+    Scroll { dx: f32, dy: f32 }
+    /// The wheel with Ctrl, or Cmd on a Mac: the text is to be this many steps bigger.
+    Zoom { dy: f32, precise: bool }
+    Key { key: ui.KeyIn }
+    Text { text: str }
+    Composing { text: str }
+    Focus
+    Blur
+}
+
+/// `me` is the node that listens, which `Cmds.focus` takes.
+pub struct Act { pub what: What, pub mods: ui.Mods, pub seen: Seen, pub me: ui.Id = ui.Id.root() }
+
+/// What the editor can't do for itself.
+@derive(Eq)
+pub enum Want { Nothing, Copy { text: str }, Paste, Find { replace: bool } }
+
+/// The keys the owner wants beside those an editor has a use for.
+@derive(Copy)
+pub struct Keys {
+    /// Every key without Ctrl, and Ctrl+R, as Vim's Normal mode needs. The rest still reach
+    /// `View.key`, so the app's shortcuts work.
+    pub all: bool = false
+    pub escape: bool = true
+    /// Shift and Alt with Enter are the screen's.
+    pub leave_enter: bool = false
+}
+
+/// The keys an editor has a use for; others are left to the app's own shortcuts.
+fn takes(key: ui.KeyIn, mods: ui.Mods, keys: Keys) -> bool {
+    if mods.ctrl { return false }
+    if key == .Enter && keys.leave_enter && (mods.shift || mods.opt) { return false }
+    if keys.all && (!mods.cmd || key == .Char { ch: 'r' }) { return true }
+    match key {
+        .Left | .Right | .Up | .Down | .Home | .End | .Backspace | .Delete => true
+        .PageUp | .PageDown | .Tab | .Enter | .Space => !mods.cmd
+        .Escape => keys.escape
+        .Char { ch } => {
+            // Ctrl+Y is the app's history.
+            mods.cmd && !mods.opt && ch < 128u32 && (if mods.shift { ch == 'z' } else { std.text.find_byte_in("acxvz/fh[]", 0u64, 10u64, ch.to_u8()) < 10u64 })
+        }
+        _ => false
+    }
+}
+
+/// Makes the node just closed, named `key`, the one that answers for the editor painted in it.
+pub fn listen<Msg>(mut v: ui.View<Msg>, key: str, e: Editor, s: Seen, foldable: Vec<Fold>, keys: Keys, msg: |move Act| -> Msg) {
+    let me = v.scope_id().child(key)
+    v.on_input { move i =>
+        let mods = i.mods
+        // The text may be only a part of the node.
+        let x = i.rect.x + i.x - s.x
+        let y = i.rect.y + i.y - s.y
+        let bar = x >= s.w - BAR && x <= s.w && y >= 0.0 && y <= s.h && e.thumb(s) is .Some(_)
+        let what: Option<What> = match i.kind {
+            .Down { button, clicks } => if bar && button is .Left { .Some(.Grab { y }) } else {
+                let line = e.row_at(e.hit(s, 0.0, y))
+                let number = e.row(line).line
+                match (foldable.find_index { f => f.first == number }) {
+                    .Some(k) if x < s.left && x > s.left - FOLDS - EDGE && button is .Left => .Some(.Fold { first: number, last: foldable[k].last })
+                    _ => .Some(.Press { at: e.hit(s, x, y), button, clicks, x: x + s.x, y: y + s.y })
+                }
+            }
+            .Move => {
+                let on: Over = if bar { .Bar } else if x < s.left { .Numbers } else { .Text }
+                if e.grab is .Some(_) { .Some(.Grab { y }) }
+                else if e.dragging { let (row, cell) = e.spot(s, x, y); .Some(.Drag { at: e.hit(s, x, y), row, cell }) }
+                else if on != e.over { .Some(.Over { on }) } else { .None }
+            }
+            .Leave => if e.over is .Away { .None } else { .Some(.Over { on: .Away }) }
+            .Up { .. } | .Cancel => if e.dragging || e.grab is .Some(_) { .Some(.Release) } else { .None }
+            .Wheel { dx, dy, precise } => {
+                if mods.cmd { .Some(.Zoom { dy, precise }) } else {
+                    // A notch is three lines.
+                    let by = if precise { 1.0 } else { s.line * 3.0 / 24.0 }
+                    let (dx, dy): (f32, f32) = if mods.shift && dx == 0.0 { (dy * by, 0.0) } else { (dx * by, dy * by) }
+                    let (was_x, was_y) = e.scrolled(s)
+                    let still = (dy == 0.0 || was_y + dy < 0.0 && was_y == 0.0 || dy > 0.0 && was_y >= e.furthest(s)) && (e.wrap || dx == 0.0 || dx < 0.0 && was_x == 0.0)
+                    // Past the end the wheel is for what the editor is in.
+                    if still && !s.snug { .None } else { .Some(.Scroll { dx, dy }) }
+                }
+            }
+            .Key { key, .. } => if takes(key, mods, keys) { .Some(.Key { key }) } else { .None }
+            .Text { text } => .Some(.Text { text: text.clone() })
+            .Composing { text, .. } => .Some(.Composing { text: text.clone() })
+            .Focus => .Some(.Focus)
+            .Blur => .Some(.Blur)
+            _ => .None
+        }
+        match move what { .Some(w) => .Send(msg(Act { what: move w, mods, seen: s, me })), .None => .Pass }
+    }
+    // The caret is told in the points of the node, which `s` says nothing of.
+    let at = v.placed(key) ?? ui.Rect.new(s.x, s.y, s.w, s.h)
+    let c = e.caret_box(s, e.caret)
+    v.text_input(ui.Rect.new(c.x + s.x - at.x, c.y + s.y - at.y, c.w, c.h))
+}
+
+/// Does what the user asked. The owner copies, pastes (`paste`) and takes `changes` afterwards.
+pub fn Editor.act(mut e: Editor, a: Act) -> Want {
+    let s = a.seen
+    if !e.fits(s) { e.lay_rows(if e.wrap { s.cols } else { 0u64 }) }
+    if e.undos.len() > HISTORY + 200u64 { e.undos.drop_front(200u64) }
+    let (x, y) = e.scrolled(s)
+    e.scroll_x = x
+    e.scroll_y = y
+    let shift = a.mods.shift
+    match a.what {
+        .Press { at, button, clicks, .. } => {
+            let (from, to) = e.range()
+            if button is .Middle || button is .Right && from < to && at >= from && at <= to { return .Nothing }
+            e.clicks = if button is .Left { clicks } else { 1u32 }
+            e.dragging = button is .Left
+            e.block = .None
+            if a.mods.opt && button is .Left {
+                if shift { let (row, cell) = e.spot(s, a.x() - s.x, a.y() - s.y); e.block = .Some((row, cell)); let _ = e.one_cursor(); e.go(at, false) } else { e.add_cursor(at) }
+                return .Nothing
+            }
+            let _ = e.one_cursor()
+            if shift && clicks == 1u32 { e.go(at, true); return .Nothing }
+            let (g0, g1) = e.unit(at)
+            e.grip_from = g0
+            e.grip_to = g1
+            e.select(g0, g1)
+        }
+        .Drag { at, row, cell } => {
+            if e.block is .Some(from) { e.select_columns(from, (row, cell)); return .Nothing }
+            if e.clicks % 3u32 == 1u32 { e.go(at, true); return .Nothing }
+            let (g0, g1) = e.unit(at)
+            if g0 < e.grip_from { let to = e.grip_to; e.select(to, g0) } else { let from = e.grip_from; e.select(from, if g1 > e.grip_to { g1 } else { e.grip_to }) }
+        }
+        .Release => { e.dragging = false; e.grab = .None; e.block = .None }
+        .Over { on } => e.over = on
+        .Grab { y } => {
+            let .Some((at, long)) = e.thumb(s) else { return .Nothing }
+            // A press beside the thumb brings its middle there.
+            let held = e.grab ?? (if y >= at && y <= at + long { y - at } else { long / 2.0 })
+            e.grab = .Some(held)
+            e.follow = false
+            e.scroll_y = (y - held) / (s.h - long) * e.furthest(s)
+            let (_, y) = e.scrolled(s)
+            e.scroll_y = y
+        }
+        .Fold { first, last } => { e.toggle_fold(first, last); e.follow = false }
+        .Scroll { dx, dy } => {
+            e.follow = false
+            e.scroll_x += dx
+            e.scroll_y += dy
+            let (x, y) = e.scrolled(s)
+            e.scroll_x = x
+            e.scroll_y = y
+        }
+        .Zoom { .. } => {}
+        .Text { text } => { e.preedit = ""; if !e.read_only { if e.more.is_empty() { e.type_sign(text) } else { e.each { mut e => e.type_text(text) } } } }
+        .Composing { text } => if !e.read_only { e.preedit = text.clone(); e.follow = true }
+        .Focus => e.focused = true
+        .Blur => { e.focused = false; e.dragging = false; e.grab = .None; e.preedit = "" }
+        .Key { key } => return e.press(key, a.mods, s)
+    }
+    .Nothing
+}
+
+/// The steps undo keeps.
+const HISTORY: u64 = 1000
+
+fn Act.x(a: Act) -> f32 { if a.what is .Press { x, .. } { x } else { 0.0 } }
+fn Act.y(a: Act) -> f32 { if a.what is .Press { y, .. } { y } else { 0.0 } }
+
+/// What a click of this many presses selects at `at`.
+priv fn Editor.unit(e: Editor, at: u64) -> (u64, u64) {
+    let line = e.line_at(at)
+    match e.clicks % 3u32 {
+        2u32 => e.word(at)
+        0u32 => (e.line_from(line), if line + 1u64 < e.line_count() { e.line_from(line + 1u64) } else { e.line_to(line) })
+        _ => (at, at)
+    }
+}
+
+/// The editor's own keys. Cmd on a Mac and Ctrl elsewhere are both `mods.cmd`.
+pub fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, s: Seen) -> Want {
+    let shift = mods.shift
+    let word = mods.cmd || mods.opt && (key is .Left | .Right)
+    let page = (s.h / s.line).to_i64()
+    match key {
+        .Up | .Down => {
+            let down = key is .Down
+            let by = if down { 1i64 } else { -1i64 }
+            if mods.opt && shift { e.add_row_cursor(down) }
+            else if mods.opt { if !e.read_only { let _ = e.one_cursor(); e.move_lines(down) } }
+            else { e.each { mut e => e.go_rows(by, shift) } }
+        }
+        .Left | .Right | .PageUp | .PageDown | .Home | .End => e.each { mut e => e.travel(key, word, shift, page) }
+        .Escape => { let _ = e.one_cursor() }
+        .Char { ch } => return e.command(ch, shift)
+        .Backspace | .Delete | .Enter | .Space | .Tab => {
+            if e.read_only { return .Nothing }
+            let last: Option<u64> = .None
+            e.each { mut e =>
+                match key {
+                    .Backspace => if word { let to = e.word_left(e.caret); e.erase(to, .None) } else { e.back() }
+                    .Delete => { let to = if word { e.word_right(e.caret) } else { e.next(e.caret) }; e.erase(to, if word { .None } else { .Delete }) }
+                    .Enter => e.new_line()
+                    // The toolkit names the space bar and sends no text for it.
+                    .Space => e.type_text(" ")
+                    _ => {
+                        // Two carets on a line move it once.
+                        let line = e.line_at(e.caret)
+                        if !shift && e.anchor == e.caret || last != .Some(line) { e.tab(shift) }
+                        last = .Some(line)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    .Nothing
+}
+
+/// Moves a caret, or the end of its selection with `extend`.
+priv fn Editor.travel(mut e: Editor, key: ui.KeyIn, word: bool, extend: bool, page: i64) {
+    let (a, b) = e.range()
+    match key {
+        .Left => { let to = if word { e.word_left(e.caret) } else if a < b && !extend { a } else { e.prev(e.caret) }; e.go(to, extend) }
+        .Right => { let to = if word { e.word_right(e.caret) } else if a < b && !extend { b } else { e.next(e.caret) }; e.go(to, extend) }
+        .PageUp => e.go_rows(0i64 - page, extend)
+        .PageDown => e.go_rows(page, extend)
+        // The ends of the row, then of the line when it is there already.
+        .Home => {
+            let r = e.row(e.row_at(e.caret))
+            e.go(if word { 0u64 } else if e.caret == r.from { e.line_from(r.line) } else { r.from }, extend)
+        }
+        .End => {
+            let r = e.row(e.row_at(e.caret))
+            let line = e.line_to(r.line)
+            // The end of a wrapped row is the start of the next one, so it stops a character short.
+            let edge = if r.to < line { e.prev(r.to) } else { r.to }
+            e.go(if word { e.text.len() } else if e.caret == edge { line } else { edge }, extend)
+        }
+        _ => {}
+    }
+}
+
+/// The keys with Ctrl.
+priv fn Editor.command(mut e: Editor, ch: u32, shift: bool) -> Want {
+    match ch {
+        'a' => { let _ = e.one_cursor(); let n = e.text.len(); e.select(0u64, n); e.follow = false; return .Nothing }
+        'f' => return .Find { replace: false }
+        'h' => return .Find { replace: true }
+        'c' | 'x' => {
+            let text = e.picked()
+            if text.is_empty() { return .Nothing }
+            if ch == 'x' && !e.read_only { e.each { mut e => if e.anchor != e.caret { e.insert("") } } }
+            return .Copy { text: move text }
+        }
+        _ => {}
+    }
+    if e.read_only { return .Nothing }
+    match ch {
+        'v' => return .Paste
+        'z' => { let _ = if shift { e.redo() } else { e.undo() } }
+        '/' => { let _ = e.one_cursor(); e.toggle_comment() }
+        '[' | ']' => { let _ = e.one_cursor(); e.shift_lines(ch == '[') }
+        _ => {}
+    }
+    .Nothing
+}

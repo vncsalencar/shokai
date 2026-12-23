@@ -1,0 +1,121 @@
+/// Colours as themes write them, and the arithmetic their derived colours use.
+namespace theme
+
+/// An sRGB colour, each part from 0 to 1, not premultiplied.
+@derive(Copy, Eq)
+pub struct Color { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 0.0 }
+
+/// Hue, saturation and lightness, each from 0 to 1.
+priv fn Color.hsl(c: Color) -> (f32, f32, f32) {
+    let max = if c.r > c.g { c.r } else { c.g }
+    if c.b > max { max = c.b }
+    let min = if c.r < c.g { c.r } else { c.g }
+    if c.b < min { min = c.b }
+    let l = (max + min) / 2.0
+    let d = max - min
+    if d == 0.0 { return (0.0, 0.0, l) }
+    let s = if l < 0.5 { d / (2.0 * l) } else { d / (2.0 - 2.0 * l) }
+    let h = if max == c.r { (c.g - c.b) / d + (if c.g < c.b { 6.0 } else { 0.0 }) } else if max == c.g { (c.b - c.r) / d + 2.0 } else { (c.r - c.g) / d + 4.0 }
+    (h / 6.0, s, l)
+}
+
+priv fn channel(p: f32, q: f32, t: f32) -> f32 {
+    let t = if t < 0.0 { t + 1.0 } else if t > 1.0 { t - 1.0 } else { t }
+    if t * 6.0 < 1.0 { return p + (q - p) * 6.0 * t }
+    if t * 2.0 < 1.0 { return q }
+    if t * 3.0 < 2.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn from_hsl(h: f32, s: f32, l: f32, a: f32) -> Color {
+    let l = if l > 1.0 { 1.0 } else { l }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    Color { r: channel(p, q, h + 1.0 / 3.0), g: channel(p, q, h), b: channel(p, q, h - 1.0 / 3.0), a }
+}
+
+/// The colour with its alpha multiplied by `by`.
+pub fn Color.opacity(c: Color, by: f32) -> Color { Color { a: c.a * by, ..c } }
+
+/// `over` laid on the colour.
+pub fn Color.under(c: Color, over: Color) -> Color {
+    if over.a >= 1.0 { return over }
+    let k = 1.0 - over.a
+    Color { r: c.r * k + over.r * over.a, g: c.g * k + over.g * over.a, b: c.b * k + over.b * over.a, a: c.a }
+}
+
+pub fn Color.darken(c: Color, by: f32) -> Color {
+    let (h, s, l) = c.hsl()
+    from_hsl(h, s, l * (1.0 - by), c.a)
+}
+
+pub fn Color.lighten(c: Color, by: f32) -> Color {
+    let (h, s, l) = c.hsl()
+    from_hsl(h, s, l * (1.0 + by), c.a)
+}
+
+/// No more opaque than `most`.
+pub fn Color.at_most(c: Color, most: f32) -> Color { if c.a > most { Color { a: most, ..c } } else { c } }
+
+/// The named colours themes may use, such as `neutral-200`.
+pub struct Names { priv lines: str }
+
+pub fn Names.load() -> Names needs { base.C } { Names { lines: asset("palette") } }
+
+priv fn asset(name: str) -> str needs { base.C } { base.c_text { mut out => base.C.asset(name, mut out) } }
+
+/// Reads `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, or a name with a scale and an opacity in percent, both
+/// optional: `red`, `red-400`, `red-400/50`. Of a gradient, its first colour is taken.
+pub fn Names.parse(n: Names, text: str) -> Option<Color> {
+    let text = text.trim()
+    if base.after(text, "linear-gradient(") is .Some(inside) {
+        for part in base.after(inside, ",")?.split(",") {
+            let word = base.cut(part.trim(), " ")
+            if n.parse(match word { .Some((w, _)) => w, .None => part.trim() }) is .Some(c) { return .Some(c) }
+        }
+        return .None
+    }
+    if base.after(text, "#") is .Some(hex) { return from_hex(hex) }
+    let (name, opacity) = match base.cut(text, "/") {
+        .Some((name, percent)) => (name.clone(), (base.parse_u64(percent)?).to_f32())
+        .None => (text.clone(), 100.0f32)
+    }
+    if opacity > 100.0 { return .None }
+    let key = if name.contains("-") || name == "white" || name == "black" { name } else { "$name-500" }
+    for line in n.lines.lines() {
+        if base.cut(line, " ") is .Some((k, hex)) && k == key { return .Some(from_hex(base.tail(hex, 1))?.opacity(opacity / 100.0)) }
+    }
+    .None
+}
+
+priv fn from_hex(hex: str) -> Option<Color> {
+    let digits: Vec<f32> = []
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        let d: u8 = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { return .None }
+        digits.push(d.to_f32())
+    }
+    match digits.len() {
+        3 | 4 => .Some(Color { r: digits[0] / 15.0, g: digits[1] / 15.0, b: digits[2] / 15.0, a: if digits.len() == 4 { digits[3] / 15.0 } else { 1.0 } })
+        6 | 8 => .Some(Color {
+            r: (digits[0] * 16.0 + digits[1]) / 255.0
+            g: (digits[2] * 16.0 + digits[3]) / 255.0
+            b: (digits[4] * 16.0 + digits[5]) / 255.0
+            a: if digits.len() == 8 { (digits[6] * 16.0 + digits[7]) / 255.0 } else { 1.0 }
+        })
+        _ => .None
+    }
+}
+
+/// `#rrggbb`, with `aa` when it isn't opaque.
+pub fn Color.hex(c: Color) -> str {
+    let out = "#"
+    let parts = [c.r, c.g, c.b, c.a]
+    for i in 0..4 {
+        let n = (parts[i] * 255.0 + 0.5).to_u64()
+        if i < 3 || n < 255 { out.push(base.part("0123456789abcdef", n / 16, n / 16 + 1)); out.push(base.part("0123456789abcdef", n % 16, n % 16 + 1)) }
+    }
+    out
+}
+
+priv fn seen(text: str) -> str needs { base.C } { match Names.load().parse(text) { .Some(c) => c.hex(), .None => "none" } }

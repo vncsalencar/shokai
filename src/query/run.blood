@@ -1,0 +1,106 @@
+/// Running statements: whether the connection's safety setting lets them, their rows as they come,
+/// and how it ended. Also what is done with the rows once they are here.
+namespace query
+
+/// Runs the selection, or all of the text when nothing is selected.
+fn State.run(mut s: State, mut cx: look.Ctx) {
+    s.pen.hush()
+    if s.tab.is_running() || s.going is .Asking { .. } { return }
+    let .Some(sql) = logic.query_to_run(s.pen.e.text, s.pen.selected()) else { return }
+    let .Some(i) = cx.link(s.on) else { return }
+    if !cx.links[i].source.checks_writes() { s.execute(sql, mut cx); return }
+    let ticket = cx.desk.ask(s.conn, cx.links[i].credentials, .Writes(sql.clone()))
+    s.going = .Checking { ticket, sql }
+}
+
+/// Runs what the safety setting has let through.
+fn State.execute(mut s: State, sql: str, mut cx: look.Ctx) {
+    let .Some(i) = cx.link(s.on) else { return }
+    if !s.tab.start(sql) { return }
+    s.begun = false
+    let ticket = cx.desk.ask(s.conn, cx.links[i].credentials, .Run { text: sql.clone(), limits: cx.settings.results.limits() })
+    s.going = .Running { ticket, conn: s.conn }
+}
+
+/// Asks the server to stop. The run then ends with the server's own error, as any other.
+fn State.cancel(mut s: State, mut cx: look.Ctx) { if s.going is .Running { ticket, conn } { cx.desk.call_off(conn, ticket) } }
+
+/// Whether the reply was for this tab's runs or files.
+fn State.replied(mut s: State, r: work.Reply, mut cx: look.Ctx) -> bool needs { base.C, base.Sys } {
+    if (s.exports.find_index { e => e.0 == r.ticket }) is .Some(i) {
+        match r.outcome {
+            .Exported(n) => cx.say(.Info, logic.query_exported_note(n, s.exports[i].1))
+            .Failed(why) => cx.say(.Error, logic.query_export_failed_note(why))
+            _ => {}
+        }
+        let _ = try s.exports.remove(i)
+        return true
+    }
+    if s.going is .Checking { ticket, sql } && ticket == r.ticket {
+        let sql = sql.clone()
+        s.going = .No
+        s.checked(sql, if r.outcome is .Writes(writes) { writes } else { true }, mut cx)
+        return true
+    }
+    if s.going is .Running { ticket, .. } && ticket == r.ticket { s.ran(r.outcome, mut cx); return true }
+    false
+}
+
+/// The connection said whether the text writes. One that couldn't say counts as a yes.
+fn State.checked(mut s: State, sql: str, writes: bool, mut cx: look.Ctx) {
+    let .Some(i) = cx.link(s.on) else { return }
+    match logic.guard(cx.links[i].source, writes) {
+        .Run => s.execute(sql, mut cx)
+        .Refuse(why) => s.tab.refuse(why)
+        .Ask(question) => {
+            let ask = cx.number()
+            s.going = .Asking { ask, sql: sql.clone() }
+            cx.wish(.Ask { ask, question: question.clone() })
+        }
+    }
+}
+
+fn State.ran(mut s: State, outcome: work.Outcome, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let wide = logic.table_char_width(cx.settings.appearance)
+    match outcome {
+        .Columns(names) => {
+            s.begun = true
+            s.rows.begin(names.clone(), wide)
+            s.tab.on_columns()
+            // They may still come.
+            s.grid.empty = ""
+            s.grid.reset()
+            s.show_selected(cx)
+        }
+        .Rows(rows) => {
+            let _ = s.rows.append(rows.clone(), wide)
+            s.tab.on_rows(s.rows.rows.len())
+        }
+        .Affected(n) => s.tab.on_affected(n)
+        .Ran { elapsed_us, truncated } => {
+            // Rows of an earlier run may still be in the grid. They aren't this one's.
+            let end = s.tab.finish(if s.begun { s.rows.rows.len() } else { 0 }, truncated, elapsed_us, cx.now)
+            s.ended(end, cx)
+        }
+        .Failed(why) => { let end = s.tab.fail(why, cx.now); s.ended(end, cx) }
+        .Dropped => { let end = s.tab.fail("The query was cancelled before it started.", cx.now); s.ended(end, cx) }
+        _ => {}
+    }
+}
+
+fn State.ended(mut s: State, end: logic.QueryFinish, cx: look.Ctx) needs { base.C, base.Sys } {
+    s.grid.empty = "No rows"
+    s.going = .No
+    if end.clear { s.rows.clear(); s.grid.reset(); s.show_selected(cx) }
+    store.remember(s.on, end.entry)
+}
+
+/// Saves the rows to a file, off the UI's thread and apart from the tab's own connection, which may
+/// be busy. Only the rows fetched are saved; a result cut short says so over the grid.
+fn State.export(mut s: State, format: store.Format, path: str, mut cx: look.Ctx) {
+    let .Some(i) = cx.link(s.on) else { return }
+    let conn = cx.desk.number()
+    let job: work.Job = .Save { format, names: s.rows.names.clone(), rows: s.rows.rows.clone(), path: path.clone() }
+    s.exports.push((cx.desk.ask(conn, cx.links[i].credentials, move job), path.clone()))
+    cx.desk.close(conn)
+}

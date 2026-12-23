@@ -1,0 +1,151 @@
+/// What every screen draws with: the theme's colours as the kit takes them, the fonts and sizes of
+/// the user's preferences, and the icons.
+namespace look
+
+/// The faces the app fills with the user's fonts; see `app.window`.
+pub const FACE_UI: u8 = 16
+pub const FACE_MEDIUM: u8 = 17
+pub const FACE_BOLD: u8 = 18
+pub const FACE_TABLE: u8 = 19
+pub const FACE_CODE: u8 = 20
+pub const FACE_CODE_BOLD: u8 = 21
+pub const FACE_UI_ITALIC: u8 = 22
+pub const FACE_TABLE_ITALIC: u8 = 23
+
+pub struct Look {
+    pub t: theme.Theme
+    /// The base text size. Everything else is a part of it, as `rem` is on the web.
+    pub rem: f32 = 16.0
+    pub line: f32 = 1.3
+    pub table_size: f32 = 13.0
+    pub table_line: f32 = 1.6
+    pub code_size: f32 = 14.0
+    pub code_line: f32 = 1.5
+    /// The desktop asks for little motion. `app` sets it; `motion.blood` heeds it.
+    pub still: bool = false
+    /// Of this look's window: another window needs its own.
+    pub icons: Vec<(str, ui.ImageId)> = []
+}
+
+/// A theme's colour as the kit wants it. The kit mixes see-through colours in linear light, where
+/// themes mean them as browsers do: lay one on what is under it with `theme.Color.under` first
+/// where that is known.
+pub fn tint(c: theme.Color) -> ui.Color {
+    ui.Color.srgb((c.r * 255.0 + 0.5).to_u8(), (c.g * 255.0 + 0.5).to_u8(), (c.b * 255.0 + 0.5).to_u8(), c.a)
+}
+
+/// A colour that lets the page through, mixed with it. The kit mixes light instead, which comes out
+/// paler than themes mean it.
+pub fn Look.wash(l: Look, c: theme.Color) -> ui.Color { tint(l.t.background.under(c)) }
+
+/// The same for what lies over a page with things on it, which have to show: the colour and the
+/// least opacity that come out as `wash` over the bare page.
+pub fn Look.veil(l: Look, c: theme.Color) -> ui.Color {
+    let page = l.t.background
+    let want = page.under(c)
+    let pairs = [(light(page.r), light(want.r)), (light(page.g), light(want.g)), (light(page.b), light(want.b))]
+    let a: f32 = 0.01
+    for (p, w) in pairs {
+        let need = if w < p { 1.0 - w / p } else if w > p { (w - p) / (1.0 - p) } else { 0.0 }
+        a = std.f32.max(a, need)
+    }
+    let out: Vec<f32> = []
+    for (p, w) in pairs { out.push(shade(std.f32.clamp((w - p * (1.0 - a)) / a, 0.0, 1.0))) }
+    tint(theme.Color { r: out[0], g: out[1], b: out[2], a })
+}
+
+/// How much light a channel of a colour stands for, and back.
+fn light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+fn shade(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 } }
+
+/// The zoom as a factor, held to what the app offers.
+pub fn zoom(scale: f32) -> f32 { std.f32.max(0.5, std.f32.min(scale, 2.5)) }
+
+/// The look the settings ask for. The icons stay those it had. Zoom is a matter of text sizes, as in
+/// the Rust version: lengths given in points, such as the sidebar's width, stay.
+pub fn Look.apply(mut l: Look, a: store.Appearance, themes: theme.Themes, system_dark: bool) {
+    let dark = match a.theme_mode { "dark" => true, "light" => false, _ => system_dark }
+    l.t = themes.get(if dark { a.dark_theme } else { a.light_theme }, dark)
+    let by = zoom(a.ui_scale)
+    l.rem = a.ui_font_size * by
+    l.line = a.ui_line_height
+    l.table_size = a.table_font_size * by
+    l.table_line = a.table_line_height
+    l.code_size = a.editor_font_size * by
+    l.code_line = a.editor_line_height
+}
+
+/// Text sizes, after Tailwind's names: `lg` for headings, `sm` for most text, `xs` for asides.
+pub fn Look.lg(l: Look) -> f32 { l.rem * 1.125 }
+pub fn Look.base(l: Look) -> f32 { l.rem }
+pub fn Look.sm(l: Look) -> f32 { l.rem * 0.875 }
+pub fn Look.xs(l: Look) -> f32 { l.rem * 0.75 }
+
+pub fn ink(c: theme.Color, size: f32, face: u8 = FACE_UI) -> ui.Style {
+    ui.Style { color: .Some(tint(c)), font: ui.Font.sized(size, face) }
+}
+
+/// The colour of a connection's tag, or none for one without. The same in every theme: they are
+/// there to be told apart.
+pub fn Look.tag(l: Look, tag: store.Tag) -> Option<theme.Color> {
+    match tag {
+        .None => .None
+        .Local => .Some(rgb(0x22, 0xc5, 0x5e))
+        .Development => .Some(rgb(0x3b, 0x82, 0xf6))
+        .Staging => .Some(rgb(0xf5, 0x9e, 0x0b))
+        .Production => .Some(rgb(0xef, 0x44, 0x44))
+    }
+}
+
+/// The colour of a connection's dot: its tag's, or its engine's.
+pub fn Look.dot(l: Look, s: logic.Source) -> theme.Color {
+    if l.tag(s.tag) is .Some(c) { return c }
+    l.engine(s.kind)
+}
+
+pub fn Look.engine(l: Look, kind: db.DriverKind) -> theme.Color {
+    match kind {
+        .Postgres => l.t.blue
+        .Mysql => l.t.yellow
+        .Sqlite => l.t.cyan
+        .Redis => l.t.red
+        .Mongodb => l.t.green
+        .SqlServer => l.t.magenta
+        .Clickhouse | .Duckdb => rgb(0xf9, 0x73, 0x16)
+    }
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> theme.Color { theme.Color { r: r.to_f32() / 255.0, g: g.to_f32() / 255.0, b: b.to_f32() / 255.0, a: 1.0 } }
+
+/// How the code editor draws with this look.
+pub fn Look.code(l: Look) -> code.Look {
+    let t = l.t
+    code.Look {
+        face: FACE_CODE, size: l.code_size, line: l.code_size * l.code_line
+        text: tint(t.editor_foreground), faint: tint(t.muted_foreground), caret: tint(t.caret)
+        selection: tint(t.selection), current_line: tint(t.editor_active_line), back: tint(t.editor)
+        guide: tint(t.border.opacity(0.85)), thumb: tint(t.scrollbar_thumb), thumb_over: tint(t.scrollbar_thumb_hover)
+    }
+}
+
+/// Draws the built-in icons at twice the size they are shown at, for the window given.
+pub fn load_icons(mut w: ui.Window) -> Vec<(str, ui.ImageId)> needs { base.C, ui.WindowHost } {
+    let out: Vec<(str, ui.ImageId)> = []
+    for line in std.text.lines(base.c_text { mut out => base.C.asset("icons", mut out) }) {
+        let .Some((name, text)) = base.cut(line, "\t") else { continue }
+        if (try svg.render(text, ICON_PIXELS, ICON_PIXELS)) is .Ok(pic) {
+            out.push((name.clone(), w.upload_image(pic.pixels, ICON_PIXELS, ICON_PIXELS)))
+        }
+    }
+    out
+}
+const ICON_PIXELS: u64 = 40
+
+/// An icon by its Lucide name, such as `refresh-cw`. A leaf: `v.on_click` may follow it.
+pub fn Look.icon<Msg>(l: Look, mut v: ui.View<Msg>, key: str, name: str, size: f32, c: theme.Color) {
+    for (n, id) in l.icons {
+        if n == name { v.image_tinted(key, ui.Size { w: size, h: size }, id, tint(c)); return }
+    }
+    // Without a window, as in tests, there are none: keep its place.
+    v.rect(key, ui.Box { w: .Fixed(size), h: .Fixed(size) })
+}

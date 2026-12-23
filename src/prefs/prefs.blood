@@ -1,0 +1,250 @@
+/// The Preferences window. Every change applies and is saved at once.
+namespace prefs
+
+pub enum Msg {
+    Search { change: ui.FieldChange }
+    Page { ix: u64 }
+    /// A group's name was pressed: `group` is where it is drawn, down `area`.
+    Group { page: u64, area: ui.Id, group: ui.Id }
+    Reveal { area: ui.Id, group: ui.Id }
+    Side { dx: f32, done: bool }
+    Scroll { area: ui.Id, to: f32 }
+    Number { n: Num, what: look.Number }
+    Choose { p: Pick, what: look.Choosing, list: ui.Id }
+    Flip { f: Flag }
+    ResetPage
+    ResetAll
+    OpenFile
+    OpenThemes
+    Command { what: work.Command }
+}
+
+pub struct State {
+    pub search: ui.TextField = ui.TextField {}
+    pub page: u64 = 0
+    /// The pages whose groups are listed.
+    pub unfolded: Vec<u64> = []
+    pub side: f32 = 180.0
+    /// How wide the sidebar was when its edge was taken.
+    pub side_from: Option<f32> = .None
+    /// What the number fields say, in the order of `NUMS`.
+    pub numbers: Vec<ui.TextField> = []
+    /// The list that is open, and where.
+    pub picking: Pick = .Mode
+    pub choice: look.Choice = look.Choice {}
+    pub light: Vec<str> = []
+    pub dark: Vec<str> = []
+    pub fonts: Vec<str> = []
+    /// `settings.json` and the folder of the user's themes.
+    pub file: Option<str> = .None
+    pub themes_dir: Option<str> = .None
+    /// The `shokai` command: where it is, once known, what was last said of it whether that was
+    /// a failure, and whether it is being changed.
+    pub known: bool = false
+    pub installed: Option<str> = .None
+    pub said: Option<str> = .None
+    pub failed: bool = false
+    pub busy: bool = false
+    /// The number it was asked on, and its ticket.
+    pub asked: Option<(u64, u64)> = .None
+}
+
+pub fn State.open(themes: theme.Themes, fonts: Vec<ui.FontFamily>, mut cx: look.Ctx) -> State needs { base.C, base.Sys } {
+    let s = State { themes_dir: theme.user_dir() }
+    if base.config_dir() is .Some(dir) { s.file = .Some("$dir/settings.json") }
+    for f in fonts { if !s.fonts.contains(f.name) { s.fonts.push(f.name.clone()) } }
+    for _ in NUMS { s.numbers.push(ui.TextField {}) }
+    s.themed(themes)
+    for n in NUMS { s.numbers[n.ix()].set(written(n.get(cx.settings))) }
+    s.ask(.Find, mut cx)
+    s
+}
+
+/// What outlives the window: what was said of the command, and an install that still runs.
+pub fn State.follow(mut s: State, old: State) {
+    s.said = old.said.clone()
+    s.failed = old.failed
+    if old.busy { s.asked = old.asked; s.busy = true }
+}
+
+/// The themes were read, perhaps again.
+pub fn State.themed(mut s: State, themes: theme.Themes) {
+    s.light = [t.name.clone() for t in themes.all if !t.is_default && t.mode == .Light]
+    s.dark = [t.name.clone() for t in themes.all if !t.is_default && t.mode == .Dark]
+}
+
+/// The settings changed, here or elsewhere: number fields that say something else say it now. One
+/// being typed in, whose number is not there yet, is left alone.
+pub fn State.sync(mut s: State, settings: store.Settings) needs { base.C } {
+    for n in NUMS {
+        if n.ix() >= s.numbers.len() { return }
+        let now = n.get(settings)
+        if s.typed(n) is .Some(x) && x != now { s.numbers[n.ix()].set(written(now)) }
+    }
+}
+
+/// The number a field's text stands for, within its bounds.
+priv fn State.typed(s: State, n: Num) -> Option<f64> needs { base.C } {
+    match base.parse_f64(std.text.trim(s.numbers[n.ix()].value)) { .Some(x) => if x == x { .Some(n.clamp(x)) } else { .None }, .None => .None }
+}
+
+priv fn State.ask(mut s: State, what: work.Command, mut cx: look.Ctx) {
+    let conn = cx.number()
+    let none = work.Credentials { params: db.ConnectParams.new(.Sqlite) }
+    s.asked = .Some((conn, cx.desk.ask(conn, none, .Command(what))))
+    s.busy = !(what is .Find)
+}
+
+/// What a list offers. The first is the default, where there is one.
+pub fn State.offers(s: State, p: Pick) -> Vec<str> {
+    let (first, rest): (str, Vec<str>) = match p {
+        .Mode => return ["Follow the system", "Light", "Dark"]
+        .Keys => return ["Standard", "Vim", "Helix"]
+        .Light => ("Default", s.light.clone())
+        .Dark => ("Default", s.dark.clone())
+        .UiFont => ("System default", s.fonts.clone())
+        .TableFont | .CodeFont => ("Default monospace", s.fonts.clone())
+    }
+    let out = [first.clone()]
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+priv const MODES: [str; 3] = ["system", "light", "dark"]
+priv const KEYS: [str; 3] = ["standard", "vim", "helix"]
+
+priv fn saved(p: Pick, a: store.Appearance) -> str {
+    match p {
+        .Mode => a.theme_mode.clone(), .Keys => a.editor_keys.clone(), .Light => a.light_theme.clone(), .Dark => a.dark_theme.clone()
+        .UiFont => a.ui_font.clone(), .TableFont => a.table_font.clone(), .CodeFont => a.editor_font.clone()
+    }
+}
+
+/// Which of the offers is in use. What isn't offered, such as a font that is gone, is the default.
+pub fn State.chosen(s: State, p: Pick, a: store.Appearance) -> u64 {
+    let now = saved(p, a)
+    match p {
+        .Mode => MODES.find_index { m => m == now } ?? 0
+        .Keys => KEYS.find_index { k => k == now } ?? 0
+        _ => if now == "" { 0 } else { s.offers(p).find_index { o => o == now } ?? 0 }
+    }
+}
+
+fn State.choose(s: State, p: Pick, ix: u64, mut a: store.Appearance) {
+    let offers = s.offers(p)
+    if ix >= offers.len() { return }
+    let name = if ix == 0 { "" } else { offers[ix].clone() }
+    match p {
+        .Mode => a.theme_mode = MODES[ix].clone(), .Keys => a.editor_keys = KEYS[ix].clone()
+        .Light => a.light_theme = name, .Dark => a.dark_theme = name
+        .UiFont => a.ui_font = name, .TableFont => a.table_font = name, .CodeFont => a.editor_font = name
+    }
+}
+
+pub fn flag(f: Flag, a: store.Appearance) -> bool { match f { .Reopen => a.reopen_on_launch, .Notebook => a.open_notebook_on_connect } }
+
+/// The page on show: the one picked, or the first a search leaves.
+pub fn State.shown(s: State, pages: Vec<Page>) -> Option<u64> {
+    if pages.is_empty() { return .None }
+    .Some(pages.find_index { p => p.ix == s.page } ?? 0)
+}
+
+/// Whether `Reset All` would change something on a page.
+pub fn changed(p: Page, settings: store.Settings) -> bool {
+    let plain = store.Settings {}
+    p.groups.any { g => g.items.any { i => i.kind is .Number { n } && n.get(settings) != n.get(plain) } }
+}
+
+/// How high a line of an open list is.
+priv fn line(cx: look.Ctx) -> f32 { cx.look.rem * 1.375 }
+
+/// Changes `cx.settings` and wishes for `SaveSettings`.
+pub fn State.on(mut s: State, move msg: Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let before = cx.settings.clone()
+    match move msg {
+        .Search { change } => { let _ = s.search.apply_change(change) }
+        .Page { ix } => {
+            if s.page == ix && s.unfolded.contains(ix) { s.unfolded.retain { p => p != ix } }
+            else if !s.unfolded.contains(ix) { s.unfolded.push(ix) }
+            s.page = ix
+        }
+        // A page not on show yet has to be drawn first.
+        .Group { page, area, group } => if s.page == page { cmds.reveal(area, group) } else { s.page = page; cmds.after(std.time.millis(50), .Reveal { area, group }) }
+        .Reveal { area, group } => cmds.reveal(area, group)
+        .Side { dx, done } => {
+            let from = s.side_from ?? s.side
+            s.side = std.f32.max(160.0, std.f32.min(360.0, from + dx))
+            s.side_from = if done { .None } else { .Some(from) }
+        }
+        .Scroll { area, to } => cmds.scroll(area, to)
+        .Number { n, what } => match move what {
+            .Type { change } => {
+                let _ = s.numbers[n.ix()].apply_change(change)
+                if s.typed(n) is .Some(x) { n.put(mut cx.settings, x) }
+            }
+            .Step { up } => {
+                let b = n.bounds()
+                let x = n.clamp(n.get(cx.settings) + if up { b.step } else { -b.step })
+                n.put(mut cx.settings, x)
+                s.numbers[n.ix()].set(written(x))
+            }
+            .Leave => s.numbers[n.ix()].set(written(n.get(cx.settings)))
+        }
+        .Choose { p, what, list } => match move what {
+            .Open { at } => {
+                let lit = s.chosen(p, cx.settings.appearance)
+                s.picking = p
+                s.choice = look.Choice { open: .Some(at), lit }
+                // The keys are the list's now, not the button's.
+                cmds.focus(ui.Id.none())
+                // The list scrolls once it is there to scroll.
+                cmds.after(std.time.millis(30), .Scroll { area: list, to: std.f32.max(0.0, (lit.to_f32() - 4.0) * line(cx)) })
+            }
+            .Light { ix } => { s.choice.lit = ix; cmds.scroll(list, std.f32.max(0.0, (ix.to_f32() - 4.0) * line(cx))) }
+            .Pick { ix } => { s.choice.open = .None; s.choose(p, ix, mut cx.settings.appearance) }
+            .Close => s.choice.open = .None
+        }
+        .Flip { f } => match f {
+            .Reopen => cx.settings.appearance.reopen_on_launch = !cx.settings.appearance.reopen_on_launch
+            .Notebook => cx.settings.appearance.open_notebook_on_connect = !cx.settings.appearance.open_notebook_on_connect
+        }
+        .ResetPage => {
+            let plain = store.Settings {}
+            let all = found(s.search.value)
+            if s.shown(all) is .Some(at) {
+                for g in all[at].groups { for i in g.items { if i.kind is .Number { n } { n.put(mut cx.settings, n.get(plain)) } } }
+            }
+        }
+        .ResetAll => cx.settings.appearance = store.Appearance {}
+        .OpenFile => if s.file is .Some(path) {
+            // There is none before the first change.
+            if base.modified(path) == 0 { cx.settings.save() }
+            open(path, mut cx)
+        }
+        .OpenThemes => if s.themes_dir is .Some(path) { open(path, mut cx) }
+        .Command { what } => if !s.busy { s.ask(what, mut cx) }
+    }
+    if cx.settings != before { s.sync(cx.settings); cx.wish(.SaveSettings) }
+}
+
+priv fn open(path: str, mut cx: look.Ctx) needs { base.C } {
+    if !base.open_with_system(path) { cx.say(.Error, "Couldn't open $path: ${base.c_error()}") }
+}
+
+pub fn State.hear(mut s: State, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Reply(r) = a else { return }
+    let .Some((conn, ticket)) = s.asked else { return }
+    if r.ticket != ticket { return }
+    s.asked = .None
+    s.busy = false
+    cx.desk.close(conn)
+    if r.outcome is .Command { installed, said, failed } {
+        s.known = true
+        s.installed = installed.clone()
+        if said is .Some(text) {
+            s.said = .Some(text.clone())
+            s.failed = failed
+            cx.say(if failed { .Error } else { .Success }, text)
+        }
+    }
+}

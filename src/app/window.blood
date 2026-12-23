@@ -1,0 +1,195 @@
+/// The windows and their loop: the one place that has them in hand.
+namespace app
+
+fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) needs { base.C } {
+    let b = a.bounds
+    let motion = a.cx.look.motion()
+    sh.window_with(.Main, "Shōkai", ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.app.Size { w: b.width, h: b.height }, initial_origin: if b.placed() { .Some(ui.app.Point { x: b.x, y: b.y }) } else { .None }
+        min: .Some(ui.app.Size { w: 720.0, h: 480.0 })
+    }, motion })
+    sh.on_close(.Quit)
+    sh.on_change { info: ui.WindowInfo => .Sized { info } }
+    if a.prefs_open {
+        let kind: ui.app.WindowKind = .Standard { initial_size: ui.app.Size { w: 920.0, h: 680.0 }, min: .Some(ui.app.Size { w: 680.0, h: 460.0 }) }
+        sh.window_with(.Prefs, "Preferences", ui.app.WindowSpec { kind, motion })
+        sh.on_close(.Preferences { open: false })
+    }
+    // Readable when a worker has replied: the loop sleeps until then.
+    sh.fd(base.C.wake_fd(), .Woke)
+    if a.scheme is .Some(fd) { sh.fd(fd, .Scheme { fd }) }
+    for (ask, fd) in a.dialogs { sh.fd(fd, .Picked { ask, fd }) }
+    if a.theme_files is .Some(fd) { sh.fd(fd, .Themes { fd }) }
+    if a.busy() { sh.every("beat", std.time.millis(600), .Beat) }
+}
+
+/// Nothing was saved yet when it is all noughts, and the desktop finds a place itself.
+fn store.WindowSettings.placed(w: store.WindowSettings) -> bool { w.x != NOWHERE }
+const NOWHERE: f32 = -100000.0
+
+/// Where the window opens: as it was left, unless that is too small to be true.
+fn first_bounds(s: store.Settings) -> store.WindowSettings {
+    if s.window is .Some(w) && w.width >= 200.0 && w.height >= 200.0 { return w.clone() }
+    store.WindowSettings { x: NOWHERE, y: NOWHERE, width: 1280.0, height: 820.0 }
+}
+
+fn fill_fonts(mut r: ui.app.Runner<Win, Msg>, a: store.Appearance, all: Vec<ui.FontFamily>) needs { ui.WindowHost } {
+    let text = ui_font(a, all)
+    r.font(look.FACE_UI, text)
+    r.font(look.FACE_MEDIUM, text, 1u8)
+    r.font(look.FACE_BOLD, text, 2u8)
+    r.font(look.FACE_UI_ITALIC, "$text:italic")
+    let mono = mono_family(all)
+    let table = if a.table_font.is_empty() { mono.clone() } else { a.table_font.clone() }
+    r.font(look.FACE_TABLE, table)
+    r.font(look.FACE_TABLE_ITALIC, "$table:italic")
+    let code = if a.editor_font.is_empty() { mono } else { a.editor_font.clone() }
+    r.font(look.FACE_CODE, code)
+    r.font(look.FACE_CODE_BOLD, code, 2u8)
+}
+
+fn ui_font(a: store.Appearance, all: Vec<ui.FontFamily>) -> str { if a.ui_font.is_empty() { text_family(all) } else { a.ui_font.clone() } }
+
+/// The first of these that is installed. The desktop's own choice isn't asked for.
+fn text_family(all: Vec<ui.FontFamily>) -> str {
+    for name in ["IBM Plex Sans", "Helvetica", "Segoe UI", "Ubuntu", "Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans", "Arial"] { if all.any({ f => f.name == name }) { return name.clone() } }
+    "sans-serif"
+}
+fn mono_family(all: Vec<ui.FontFamily>) -> str {
+    for name in ["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Ubuntu Mono", "Menlo", "Consolas"] { if all.any({ f => f.name == name }) { return name.clone() } }
+    for f in all { if f.mono { return f.name.clone() } }
+    "monospace"
+}
+
+/// Opens the window, connecting to `initial`, a URL or a file, when given. Returns the exit code.
+pub fn run(initial: Option<str>) -> u8 needs { base.C, base.Sys, std.sys.Host, std.tasks.Tasks, ui.WindowHost } {
+    // The window belongs to this thread, and the compiler refuses its service in a closure handed
+    // to something that forks, so the threads start here and not in `work.run`.
+    let _ = base.C.wake_fd()
+    let code: u8 = 0
+    let orders: std.sync.Channel<work.Order> = std.sync.Channel.new(0)
+    let replies: std.sync.Channel<work.Reply> = std.sync.Channel.new(0)
+    scope {
+        let supervisor = fork { work.attend(orders, replies.sink()) }
+        let sink = orders.sink()
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        let settings = store.Settings.load()
+        let fonts = ui.font_families()
+        fill_fonts(mut r, settings.appearance, fonts)
+        let themes = theme.Themes.load()
+        let dark = ui.color_scheme() is .Dark
+        let l = look.Look { t: themes.get("", dark) }
+        l.apply(settings.appearance, themes, dark)
+        l.still = ui.reduce_motion()
+        let cx = look.Ctx.new(l.clone())
+        let bounds = first_bounds(settings)
+        let maximise = bounds.maximized
+        cx.settings = settings
+        let a = App { cx, start: start.State {}, initial: initial.clone(), prefs_look: l, themes, dark, fonts, scheme: ui.watch_color_scheme(), size: (bounds.width, bounds.height), bounds }
+        if theme.user_dir() is .Some(dir) {
+            let fd = base.C.watch(dir)
+            if fd >= 0 { a.theme_files = .Some(fd) }
+        }
+        // The first screen opens from the loop, where its commands have somewhere to go.
+        base.C.wake()
+        while (r.next(mut a, shell, draw, { mut a, move msg, mut cmds =>
+            match msg {
+                .Woke => {
+                    base.C.woke()
+                    while replies.try_recv() is .Ok(reply) { a.hear(.Reply(move reply), mut cmds) }
+                    // `follow_focus` may have woken this: the rest follows the tab it put in front.
+                    if a.page is .Space { a.space.sync(mut a.cx, mut cmds) }
+                }
+                .Picked { ask, fd } => {
+                    a.dialogs = [d for d in a.dialogs if d.1 != fd]
+                    let paths: Vec<str> = []
+                    match ui.file_answer(fd) {
+                        .Picked { paths: got } => paths = move got
+                        .Cancelled => {}
+                        .Unavailable => a.cx.say(.Error, "There is no file dialog on this system: install xdg-desktop-portal, zenity or kdialog.")
+                    }
+                    a.hear(.Files { ask, paths }, mut cmds)
+                }
+                .Scheme { fd } => { let _ = ui.read_color_scheme(fd); a.dark = ui.color_scheme() is .Dark; a.cx.look.still = ui.reduce_motion(); a.prefs_look.still = a.cx.look.still; a.restyle(); if a.page is .Space { a.space.refresh(mut a.cx, mut cmds) } }
+                .Themes { fd } => base.C.watched(fd)
+                _ => {}
+            }
+            a.on(move msg, mut cmds)
+        })) {
+            // No display, most likely, and the kit has said why: trying again would never end.
+            if r.has_open_error(.Main) { code = 1; r.request_quit(); continue }
+            for o in move std.mem.replace(mut a.cx.desk.orders, []) { let _ = sink.try_send(move o) }
+            // The first turn has the window; the second one's comes when it opens.
+            if a.cx.look.icons.is_empty() {
+                let _ = r.with_window(.Main) { mut w => a.cx.look.icons = look.load_icons(mut w) }
+                r.invalidate(.Main)
+            }
+            if a.prefs_open { if a.prefs_look.icons.is_empty() && r.is_open(.Prefs) { let _ = r.with_window(.Prefs) { mut w => a.prefs_look.icons = look.load_icons(mut w) }; r.invalidate(.Prefs) } } else { a.prefs_look.icons = [] }
+            if maximise { maximise = false; let _ = r.with_window(.Main) { mut w => let _ = w.set_maximized(true) } }
+            note_bounds(mut r, mut a)
+            follow_focus(r, mut a)
+            for e in move std.mem.replace(mut a.errands, []) { do_errand(mut r, mut a, move e) }
+        }
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        std.tasks.Task.join_ok(move supervisor)
+    }
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move replies)
+    code
+}
+
+/// Keeps where the window is, for the next launch. Its place while it fills the screen isn't one
+/// to come back to.
+fn note_bounds(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { ui.WindowHost } {
+    let size = a.size
+    let _ = r.with_window(.Main) { mut w =>
+        let state = w.state()
+        if state.fullscreen { return }
+        a.bounds.maximized = state.maximized
+        if state.maximized { return }
+        a.bounds.width = size.0
+        a.bounds.height = size.1
+        if w.panel_origin() is .Some((x, y)) { a.bounds.x = x; a.bounds.y = y }
+    }
+}
+
+/// The tab with the keyboard is the one in front: in a split, a press in another pane takes it.
+fn follow_focus(r: ui.app.Runner<Win, Msg>, mut a: App) needs { base.C } {
+    if a.page is .Start { return }
+    for (_, tab) in a.space.dock.shown() {
+        if tab == SIDE || tab == a.space.front { continue }
+        if r.focus_in(.Main, tab_node(tab)) && a.space.tab_at(tab) is .Some(_) { a.space.front = tab; a.cx.front = tab; base.C.wake() }
+    }
+}
+
+fn do_errand(mut r: ui.app.Runner<Win, Msg>, mut a: App, move e: Errand) needs { base.C, base.Sys, std.sys.Host, ui.WindowHost } {
+    match move e {
+        .Copy { text } => { let _ = r.with_window(.Main) { mut w => let _ = w.clipboard_write(text) } }
+        .Paste { ask } => {
+            let got: Option<str> = .None
+            let _ = r.with_window(.Main) { mut w => got = w.clipboard_read() }
+            a.answers.push(.Pasted { ask, text: got ?? "" })
+            base.C.wake()
+        }
+        .PickFile { ask, dialog } => {
+            match dialog.show(r.window_handle(.Main)) {
+                .Some(fd) => a.dialogs.push((ask, fd))
+                .None => { a.cx.say(.Error, "Couldn't open a file dialog."); base.C.wake() }
+            }
+            r.wake_now()
+        }
+        .Fonts => { fill_fonts(mut r, a.cx.settings.appearance, a.fonts); r.invalidate_all() }
+        .Install => {
+            match (try cmd.install(true)) {
+                .Ok(done) => a.cx.say(.Success, "Installed the shokai command at ${done.path}.${if done.note is .Some(more) { "\n$more" } else { "" }}")
+                .Err(e) => if e.msg != "cancelled" { a.cx.say(.Error, "Couldn't install the command: ${e.msg}") }
+            }
+            base.C.wake()
+        }
+        .MoveWindow => { let _ = r.with_window(.Main) { mut w => let _ = w.start_move() } }
+        .Maximise => { let _ = r.with_window(.Main) { mut w => let on = w.state().maximized; let _ = w.set_maximized(!on) } }
+        .Quit => r.request_quit()
+    }
+}

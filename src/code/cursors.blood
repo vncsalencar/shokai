@@ -1,0 +1,270 @@
+/// Typing with several carets, and what typing does beyond the characters: brackets that close
+/// themselves, lines that start as far in as the last, and the clipboard's text.
+namespace code
+
+/// Every caret, from the top of the text down, and the place of the main one among them.
+fn Editor.cursors(e: Editor) -> (Vec<Cursor>, u64) {
+    let main = Cursor { anchor: e.anchor, caret: e.caret, goal: e.goal }
+    let all: Vec<Cursor> = [c for c in e.more]
+    all.push(main)
+    all.sort_by_key { c => (if c.anchor < c.caret { c.anchor } else { c.caret }) }
+    let at = all.find_index { c => c == main } ?? 0u64
+    (all, at)
+}
+
+/// Does `act` at each caret, as one undo step. The others move along with every edit.
+pub fn Editor.each(mut e: Editor, act: |mut Editor| -> ()) {
+    if e.more.is_empty() { act(mut e); return }
+    let (all, main) = e.cursors()
+    let (anchor, caret) = (e.anchor, e.caret)
+    let more: Vec<Cursor> = [c for c in e.more]
+    let run = e.run
+    let ended = run
+    let first = e.undos.len()
+    for i in 0u64..all.len() {
+        e.anchor = all[i].anchor
+        e.caret = all[i].caret
+        e.goal = all[i].goal
+        e.run = run
+        let seen = e.changes.len()
+        act(mut e)
+        ended = e.run
+        for n in seen..e.changes.len() {
+            let c = e.changes[n].clone()
+            for j in 0u64..all.len() {
+                if j != i { all[j] = Cursor { anchor: moved(all[j].anchor, c), caret: moved(all[j].caret, c), goal: all[j].goal } }
+            }
+        }
+        all[i] = Cursor { anchor: e.anchor, caret: e.caret, goal: e.goal }
+    }
+    for n in first..e.undos.len() {
+        if n > first { e.undos[n].join = true } else {
+            // Undo brings all the carets back, so the first step has them as they were.
+            e.undos[n].anchor = anchor
+            e.undos[n].caret = caret
+            e.undos[n].more = [c for c in more]
+        }
+    }
+    e.anchor = all[main].anchor
+    e.caret = all[main].caret
+    e.goal = all[main].goal
+    e.run = ended
+    e.more = [all[i] for i in 0u64..all.len() if i != main]
+    e.merge()
+}
+
+/// Where a place in the text is after a change elsewhere.
+fn moved(at: u64, c: Change) -> u64 {
+    if at < c.at { return at }
+    if at >= c.at + c.removed.len() { return at + c.inserted.len() - c.removed.len() }
+    c.at + c.inserted.len()
+}
+
+/// Makes one of the carets that have met.
+fn Editor.merge(mut e: Editor) {
+    if e.more.is_empty() { return }
+    let (all, main) = e.cursors()
+    let keep: Vec<Cursor> = []
+    let at = 0u64
+    for i in 0u64..all.len() {
+        let c = all[i]
+        let (from, to) = if c.anchor < c.caret { (c.anchor, c.caret) } else { (c.caret, c.anchor) }
+        let n = keep.len()
+        if n > 0u64 {
+            let p = keep[n - 1u64]
+            let (a, b) = if p.anchor < p.caret { (p.anchor, p.caret) } else { (p.caret, p.anchor) }
+            if from < b || from == b && (a == b || from == to) {
+                let end = if to > b { to } else { b }
+                keep[n - 1u64] = if c.caret < c.anchor { Cursor { anchor: end, caret: a } } else { Cursor { anchor: a, caret: end } }
+                if i == main { at = n - 1u64 }
+                continue
+            }
+        }
+        if i == main { at = n }
+        keep.push(c)
+    }
+    e.anchor = keep[at].anchor
+    e.caret = keep[at].caret
+    e.more = [keep[i] for i in 0u64..keep.len() if i != at]
+}
+
+/// Adds a caret here, which becomes the main one.
+pub fn Editor.add_cursor(mut e: Editor, at: u64) {
+    e.more.push(Cursor { anchor: e.anchor, caret: e.caret })
+    e.select(at, at)
+    e.merge()
+}
+
+/// Adds a caret a row above the first one or below the last.
+pub fn Editor.add_row_cursor(mut e: Editor, down: bool) {
+    let (all, _) = e.cursors()
+    let edge = if down { all[all.len() - 1u64] } else { all[0] }
+    let row = e.row_at(edge.caret)
+    if (if down { row + 1u64 >= e.row_count() } else { row == 0u64 }) { return }
+    e.more = [c for c in all]
+    e.anchor = edge.caret
+    e.caret = edge.caret
+    e.goal = edge.goal
+    e.go_rows(if down { 1i64 } else { -1i64 }, false)
+    e.merge()
+}
+
+/// Selects the same columns of each row between two corners, given as a row and a cell.
+pub fn Editor.select_columns(mut e: Editor, from: (u64, u64), to: (u64, u64)) {
+    let (top, end) = if from.0 < to.0 { (from.0, to.0) } else { (to.0, from.0) }
+    let all: Vec<Cursor> = []
+    for i in top..end + 1u64 {
+        if i >= e.row_count() { break }
+        let r = e.row(i)
+        let c = Cursor { anchor: e.byte_at(r.from, r.to, from.1), caret: e.byte_at(r.from, r.to, to.1) }
+        // Rows too short to reach the columns are left out, unless only carets are wanted.
+        if from.1 == to.1 || c.anchor != c.caret { all.push(c) }
+    }
+    if all.is_empty() { return }
+    let last = if to.0 >= from.0 { all.len() - 1u64 } else { 0u64 }
+    e.select(all[last].anchor, all[last].caret)
+    e.more = [all[i] for i in 0u64..all.len() if i != last]
+}
+
+/// Leaves only the main caret. False when it is alone already.
+pub fn Editor.one_cursor(mut e: Editor) -> bool {
+    if e.more.is_empty() { return false }
+    e.more = []
+    e.run = .None
+    true
+}
+
+/// What the carets have selected, a line for each.
+pub fn Editor.picked(e: Editor) -> str {
+    if e.more.is_empty() { return e.selected() }
+    let (all, _) = e.cursors()
+    let out: str = ""
+    for c in all {
+        if c.anchor == c.caret { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(if c.anchor < c.caret { e.text[c.anchor..c.caret] } else { e.text[c.caret..c.anchor] })
+    }
+    out
+}
+
+/// Puts pasted text at the carets: a line at each when there are as many, else all of it at each.
+pub fn Editor.paste(mut e: Editor, text: str) {
+    let lines: Vec<str> = [base.part(l, 0, l.len()) for l in text.split("\n")]
+    if lines.len() != e.more.len() + 1u64 { e.each { mut e => e.insert(text) }; return }
+    let n = 0u64
+    e.each { mut e => e.insert(lines[n]); n += 1u64 }
+}
+
+/// Whether the character after `at` lets a bracket before it close itself.
+priv fn Editor.roomy(e: Editor, at: u64) -> bool {
+    if at >= e.text.len() { return true }
+    let b = std.text.byte(e.text, at)
+    b <= ' ' || ";:.,=}])>".contains(e.text[at..e.next(at)])
+}
+
+priv fn Editor.escaped(e: Editor, at: u64) -> bool {
+    let i = at
+    while i > 0u64 && std.text.byte(e.text, i - 1u64) == '\\' { i -= 1u64 }
+    (at - i) % 2u64 == 1u64
+}
+
+/// The place in `pairs` of a one-byte sign, as an opener or as a closer.
+priv fn Editor.pair(e: Editor, sign: u8, closer: bool) -> Option<u64> {
+    let i = if closer { 1u64 } else { 0u64 }
+    while i < e.pairs.len() {
+        if std.text.byte(e.pairs, i) == sign { return .Some(i) }
+        i += 2u64
+    }
+    .None
+}
+
+/// Typed text, closing the bracket it opens and stepping over the one that is there already.
+pub fn Editor.type_sign(mut e: Editor, with: str) {
+    let (a, b) = e.range()
+    if with.len() != 1u64 || a != b || !e.more.is_empty() || e.pairs.is_empty() { e.type_text(with); return }
+    let sign = std.text.byte(with, 0u64)
+    if e.pair(sign, true) is .Some(i) && a < e.text.len() && std.text.byte(e.text, a) == sign && !e.escaped(a) {
+        let quote = std.text.byte(e.pairs, i - 1u64) == sign
+        if quote || !e.literal { e.go(a + 1u64, false); return }
+    }
+    if e.pair(sign, false) is .Some(i) && !e.literal && e.roomy(a) {
+        let close = std.text.byte(e.pairs, i + 1u64)
+        let after_word = a > 0u64 && e.kind(e.prev(a)) == 1u8
+        if close != sign || !after_word && !e.escaped(a) {
+            let both = e.pairs[i..i + 2u64].clone()
+            e.type_text(both)
+            e.anchor = a + 1u64
+            e.caret = a + 1u64
+            return
+        }
+    }
+    e.type_text(with)
+}
+
+priv fn Editor.lead(e: Editor, from: u64) -> u64 {
+    let n = from
+    while n < e.text.len() && (std.text.byte(e.text, n) == ' ' || std.text.byte(e.text, n) == '\t') { n += 1u64 }
+    n
+}
+
+/// A new line that starts as far in as this one, or as the next when that is deeper, and further
+/// after an opening bracket. Between a pair of them the closing one gets a line of its own.
+pub fn Editor.new_line(mut e: Editor) {
+    let (a, b) = e.range()
+    let line = e.line_at(a)
+    let from = e.line_from(line)
+    let start = e.lead(from)
+    let lead = e.text[from..(if start < a { start } else { a })].clone()
+    let pad = std.text.repeat(" ", e.indent)
+    if !e.pairs.is_empty() {
+        if line + 1u64 < e.line_count() {
+            let next = e.line_from(line + 1u64)
+            let deep = e.lead(next)
+            if deep < e.line_to(line + 1u64) && deep - next > lead.len() { let to = e.text[next..deep].clone(); e.insert("\n$to"); return }
+        }
+        let before = a
+        while before > from && std.text.byte(e.text, before - 1u64) == ' ' { before -= 1u64 }
+        let opens: Option<u64> = if before > from && !e.literal { e.pair(std.text.byte(e.text, before - 1u64), false) } else { .None }
+        if opens is .Some(i) && std.text.byte(e.pairs, i) != std.text.byte(e.pairs, i + 1u64) {
+            let close = std.text.byte(e.pairs, i + 1u64)
+            if a == b && before == a && a < e.text.len() && std.text.byte(e.text, a) == close && e.more.is_empty() {
+                e.insert("\n$lead$pad\n$lead")
+                let at = a + 1u64 + lead.len() + pad.len()
+                e.select(at, at)
+                return
+            }
+            e.insert("\n$lead$pad")
+            return
+        }
+    }
+    e.insert("\n$lead")
+}
+
+/// Removes the selection, or from the caret to `to`. `run` joins it to the last of its kind.
+fn Editor.erase(mut e: Editor, to: u64, run: Run) {
+    let (a, b) = e.range()
+    if a != b { e.insert(""); return }
+    let join = run != .None && e.run == run
+    if to < a { e.replace(to, a, "", join) } else { e.replace(a, to, "", join) }
+    e.run = run
+}
+
+/// Backspace: a character, or an empty pair of brackets around the caret.
+fn Editor.back(mut e: Editor) {
+    let (a, b) = e.range()
+    if a == b && a > 0u64 && a < e.text.len() && e.more.is_empty() {
+        let left = std.text.byte(e.text, a - 1u64)
+        if e.pair(left, false) is .Some(i) && std.text.byte(e.text, a) == std.text.byte(e.pairs, i + 1u64) && !e.escaped(a - 1u64) {
+            e.replace(a - 1u64, a + 1u64, "")
+            return
+        }
+    }
+    let to = e.prev(a)
+    e.erase(to, .Back)
+}
+
+/// Moves the selected lines in by one step, or puts one at the caret.
+fn Editor.tab(mut e: Editor, out: bool) {
+    let (a, b) = e.range()
+    if out || a != b { e.shift_lines(out) } else { let pad = std.text.repeat(" ", e.indent); e.insert(pad) }
+}

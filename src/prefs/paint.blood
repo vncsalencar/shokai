@@ -1,0 +1,226 @@
+/// How the Preferences window looks: the pages at the left, the one on show, and a line about
+/// where all this is kept.
+namespace prefs
+
+/// `l` is this window's look, whose icons are its own.
+pub fn draw(mut v: ui.View<Msg>, s: State, cx: look.Ctx, l: look.Look) {
+    let pages = found(s.search.value)
+    let at = s.shown(pages)
+    let menu = v.scope_id().child("menu")
+    v.stack("window", ui.Box.fill()) { mut v =>
+        v.col("all", ui.Box.fill()) { mut v =>
+            v.row("body", ui.Box.fill()) { mut v =>
+                let main = v.scope_id().child("main")
+                s.sidebar(mut v, l, pages, at, main)
+                v.col("main", ui.Box.fill()) { mut v =>
+                    if at is .Some(i) { s.page_draw(mut v, cx, l, pages[i], menu.child("place").child("pane").child("list")) }
+                }
+            }
+            s.footer(mut v, l)
+        }
+    }
+    if s.choice.open is .Some(r) {
+        // The list ends where its button does.
+        let offers = s.offers(s.picking)
+        let w: f32 = 120.0
+        for o in offers { w = std.f32.max(w, v.measure_text(o, ui.Font.sized(l.sm(), look.FACE_UI)) + 48.0) }
+        let c = look.Choice { open: .Some(ui.Rect { x: r.x + r.w - w, ..r }), lit: s.choice.lit }
+        let p = s.picking
+        let list = menu.child("place").child("pane").child("list")
+        l.choices(mut v, "menu", c, offers, .Some(s.chosen(p, cx.settings.appearance)), w, { move what => .Choose { p, what: move what, list } })
+    }
+}
+
+priv fn edge(l: look.Look, mut v: ui.View<Msg>, key: str, down: bool) {
+    let style = v.style(ui.Style { bg: .Some(look.tint(l.t.border)) })
+    v.rect(key, if down { ui.Box { w: .Fixed(1.0), h: .Fill, style } } else { ui.Box { h: .Fixed(1.0), style } })
+}
+
+// ---- the sidebar
+
+/// `main` is where the page is drawn, to find its groups in.
+fn State.sidebar(s: State, mut v: ui.View<Msg>, l: look.Look, pages: Vec<Page>, at: Option<u64>, main: ui.Id) {
+    let t = l.t
+    v.stack("side", ui.Box { w: .Fixed(s.side), h: .Fill, style: v.style(ui.Style { bg: .Some(look.tint(t.sidebar)), clip_children: true }) }) { mut v =>
+        v.col("list", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            l.input(mut v, "search", s.search, look.Field { hint: "Search...", icon: "search", clear: true }, { move change => .Search { change: move change } })
+            v.scroll("pages", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..pages.len() {
+                    v.col_ix(pages[i].ix, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                        s.page_line(mut v, l, pages[i], at == .Some(i), main)
+                    }
+                }
+            }
+        }
+        v.row("edge-place", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.row("edge", ui.Box { w: .Fixed(5.0), h: .Fill, justify: .End }) { mut v =>
+                v.on_drag { e => .Some(.Side { dx: e.dx, done: e.kind is .End | .Cancel }) }
+                v.cursor(.ResizeEW)
+                edge(l, mut v, "line", true)
+            }
+        }
+    }
+}
+
+fn State.page_line(s: State, mut v: ui.View<Msg>, l: look.Look, p: Page, on: bool, main: ui.Id) {
+    let t = l.t
+    let tall = l.rem * 1.75
+    let many = p.groups.len() > 1
+    let open = many && s.unfolded.contains(p.ix)
+    let style = v.style(ui.Style {
+        radius: t.radius, pad: ui.Insets.xy(8.0, 0.0), bg: if on { .Some(look.tint(t.sidebar_accent)) } else { .None }
+        hover_bg: .Some(look.tint(if on { t.sidebar_accent } else { t.sidebar_accent.opacity(0.8) }))
+    })
+    v.row("page", ui.Box { h: .Fixed(tall), align: .Center, justify: .SpaceBetween, style }) { mut v =>
+        v.on_click(.Page { ix: p.ix })
+        v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, p.title)
+        v.text("title", p.title, v.style(look.ink(t.sidebar_foreground, l.sm(), if on { look.FACE_MEDIUM } else { look.FACE_UI })))
+        if many { l.icon(mut v, "fold", if open { "chevron-down" } else { "chevron-right" }, l.sm(), t.sidebar_foreground) }
+    }
+    if !many { return }
+    let part = look.slide(mut v, "unfolding", open)
+    if part < 0.01 { return }
+    let each = tall + 3.0
+    let whole = each * p.groups.len().to_f32()
+    v.row("groups", ui.Box { h: .Fixed(whole * part), pad: ui.Insets { left: 13.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true, opacity: part }) }) { mut v =>
+        edge(l, mut v, "line", true)
+        v.col("names", ui.Box { pad: ui.Insets { left: 10.0, top: 3.0, right: 0.0, bottom: 0.0 }, gap: 3.0 }) { mut v =>
+            let area = main.child("area ${p.ix}").child("scroll")
+            for i in 0..p.groups.len() {
+                let style = v.style(ui.Style { radius: t.radius, pad: ui.Insets.xy(8.0, 0.0), hover_bg: .Some(look.tint(t.sidebar_accent.opacity(0.8))) })
+                v.row_ix(i, ui.Box { h: .Fixed(tall), align: .Center, style }) { mut v =>
+                    v.on_click(.Group { page: p.ix, area, group: area.child("content").child("group $i") })
+                    v.describe(ui.SELECTABLE, p.groups[i].title)
+                    v.text("title", p.groups[i].title, v.style(look.ink(t.sidebar_foreground, l.sm())))
+                }
+            }
+        }
+    }
+}
+
+// ---- a page
+
+fn State.page_draw(s: State, mut v: ui.View<Msg>, cx: look.Ctx, l: look.Look, p: Page, list: ui.Id) {
+    let t = l.t
+    v.row("head", ui.Box { h: .Fixed(l.rem * 1.3 + 32.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.text("title", p.title, v.style(look.ink(t.foreground, l.base())))
+        if changed(p, cx.settings) { l.button(mut v, "reset", look.Button { icon: "undo-2", kind: .Ghost, small: true, tip: "Reset All" }, .ResetPage) }
+    }
+    edge(l, mut v, "line", false)
+    let wide = v.vp().w - s.side - 32.0
+    l.scroll_area(mut v, "area ${p.ix}", ui.Box.fill(), { area, to => .Scroll { area, to } }) { mut v =>
+        for i in 0..p.groups.len() {
+            let g = p.groups[i]
+            v.col("group $i", ui.Box { pad: ui.Insets.all(16.0), gap: 16.0 }) { mut v =>
+                v.col("head", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("title", g.title, v.style(look.ink(t.muted_foreground, l.base())))
+                    if g.about != "" { v.text("about", g.about, v.style(look.ink(t.muted_foreground, l.sm()))) }
+                }
+                for item in g.items {
+                    match item.kind {
+                        .ThemesNote => s.themes_note(mut v, l)
+                        .Shortcuts => shortcuts_draw(mut v, l)
+                        .Command => s.command_draw(mut v, l)
+                        _ => s.item(mut v, cx, l, item, wide, list)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn words(mut v: ui.View<Msg>, l: look.Look, item: Item, w: f32) {
+    v.col("words", ui.Box { w: .Fixed(w), gap: 2.0 }) { mut v =>
+        v.text("title", item.title, v.style(look.ink(l.t.foreground, l.sm())))
+        if item.about != "" { v.text("about", item.about, v.style(look.ink(l.t.muted_foreground, l.sm()))) }
+    }
+}
+
+/// A setting: what it is at the left and its control at the right, or below when there is no room.
+fn State.item(s: State, mut v: ui.View<Msg>, cx: look.Ctx, l: look.Look, item: Item, wide: f32, list: ui.Id) {
+    let t = l.t
+    let narrow = wide + 32.0 <= 480.0
+    let w = if narrow { wide } else { s.control_width(mut v, cx, l, item, wide) }
+    let half = if narrow { wide } else { std.f32.min(wide * 0.6, wide - w - 16.0) }
+    if narrow {
+        v.col(item.title, ui.Box { gap: 8.0 }) { mut v => words(mut v, l, item, half); s.control(mut v, cx, l, item, w, list) }
+    } else {
+        v.row(item.title, ui.Box { align: .Center, justify: .SpaceBetween }) { mut v => words(mut v, l, item, half); s.control(mut v, cx, l, item, w, list) }
+    }
+}
+
+/// How wide a setting's control is: a list is as wide as what it says, up to half the page, and a
+/// number has room for the longest it takes, whatever the size of the text.
+fn State.control_width(s: State, mut v: ui.View<Msg>, cx: look.Ctx, l: look.Look, item: Item, wide: f32) -> f32 {
+    let font = ui.Font.sized(l.sm(), look.FACE_UI)
+    match item.kind {
+        .Pick { p } => std.f32.min(wide * 0.5, v.measure_text(s.offers(p)[s.chosen(p, cx.settings.appearance)], font) + l.sm() + 32.0)
+        .Number { n } => std.f32.max(l.rem * 8.0, v.measure_text(written(n.bounds().most), font) + l.rem * 3.0 + 24.0)
+        _ => l.rem * 2.25
+    }
+}
+
+fn State.control(s: State, mut v: ui.View<Msg>, cx: look.Ctx, l: look.Look, item: Item, w: f32, list: ui.Id) {
+    match item.kind {
+        .Pick { p } => v.row("control", ui.Box { w: .Fixed(w) }) { mut v =>
+            l.select(mut v, "pick", s.offers(p)[s.chosen(p, cx.settings.appearance)], "", false, { move what => .Choose { p, what: move what, list } })
+        }
+        .Number { n } => l.number(mut v, "number", s.numbers[n.ix()], w, { move what => .Number { n, what: move what } })
+        .Switch { f } => l.switch(mut v, "switch", item.title, flag(f, cx.settings.appearance), .Flip { f })
+        _ => {}
+    }
+}
+
+fn State.themes_note(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let dir = s.themes_dir.clone() ?? "the config directory"
+    let text = "Your own themes go in $dir. Files use the gpui-kit theme format and are picked up as soon as they change."
+    v.text("note", text, v.style(look.ink(l.t.muted_foreground, l.xs())))
+}
+
+fn shortcuts_draw(mut v: ui.View<Msg>, l: look.Look) {
+    v.col("shortcuts", ui.Box { gap: 16.0 }) { mut v =>
+        for (keys, text) in shortcuts() {
+            v.row(text, ui.Box { gap: 16.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                v.col("keys", ui.Box { w: .Fixed(150.0) }) { mut v => v.text("text", keys, v.style(look.ink(l.t.foreground, l.sm(), look.FACE_CODE))) }
+                v.col("does", ui.Box {}) { mut v => v.text("text", text, v.style(look.ink(l.t.muted_foreground, l.sm()))) }
+            }
+        }
+    }
+}
+
+priv const HINTS: [str; 4] = ["shokai query <connection> \"select …\"", "shokai connection add <url> --name <name>", "claude mcp add shokai -- shokai mcp", "shokai --help"]
+
+fn State.command_draw(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    v.col("command", ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let status = if s.installed is .Some(path) { "Installed at $path." } else if s.known { "Not installed." } else { "Checking…" }
+            // It takes what the buttons leave, and a long path goes on below.
+            v.col("status", ui.Box {}) { mut v => v.text("text", status, v.style(look.ink(t.foreground, l.sm()))) }
+            if s.installed is .Some(_) { l.button(mut v, "remove", look.Button { label: "Remove", kind: .Ghost, small: true, busy: s.busy }, .Command { what: .Remove }) }
+            l.button(mut v, "install", look.Button { label: if s.installed is .Some(_) { "Reinstall" } else { "Install" }, small: true, busy: s.busy }, .Command { what: .Install })
+        }
+        if s.said is .Some(text) {
+            v.col("said $text", ui.Box { style: v.style(look.enter(ui.Style {})) }) { mut v =>
+                v.text("text", text, v.style(look.ink(if s.failed { t.danger } else { t.muted_foreground }, l.xs())))
+            }
+        }
+        v.col("hints", ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..HINTS.len() { v.text(HINTS[i], HINTS[i], v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_CODE))) }
+        }
+    }
+}
+
+// ---- the bottom
+
+fn State.footer(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    edge(l, mut v, "foot-line", false)
+    v.row("foot", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        let text = if s.file is .Some(path) { "Saved to $path" } else { "No config directory; settings won't be saved." }
+        v.text_box("where", text, .Fill, .Fixed(l.xs() * 1.5), v.style(look.ink(t.muted_foreground, l.xs())))
+        if s.file is .Some(_) { l.button(mut v, "file", look.Button { label: "Open settings.json", kind: .Ghost, tiny: true }, .OpenFile) }
+        if s.themes_dir is .Some(_) { l.button(mut v, "themes", look.Button { label: "Themes folder", kind: .Ghost, tiny: true }, .OpenThemes) }
+        l.button(mut v, "reset", look.Button { label: "Reset everything", kind: .Ghost, tiny: true }, .ResetAll)
+    }
+}

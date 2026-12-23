@@ -1,0 +1,71 @@
+/// SCRAM (RFC 5802), which Postgres and MongoDB check passwords with: neither side sends the
+/// password, and the server proves it knows it too.
+namespace db
+
+pub struct Scram {
+    /// The hash, as `base.digest` numbers them.
+    priv alg: i32
+    /// The channel binding header the client starts with, `n,,` when there is none.
+    priv header: str
+    /// The hash of the server's certificate, for the header that asks for it.
+    priv binding: Vec<u8>
+    priv first: str
+    priv nonce: str
+    priv proof: str = ""
+}
+
+/// `binding` is the server certificate's hash, to tie the login to this TLS connection, or empty.
+pub fn Scram.new(alg: i32, user: str, binding: Vec<u8>) -> Scram needs { base.C } fails { base.Fault } {
+    Scram.with_nonce(alg, user, binding, base.base64(base.random(18)?))
+}
+
+priv fn Scram.with_nonce(alg: i32, user: str, binding: Vec<u8>, nonce: str) -> Scram {
+    Scram {
+        alg
+        header: if binding.len() > 0 { "p=tls-server-end-point,," } else { "n,," }
+        binding: binding.clone()
+        first: "n=${user.replace("=", "=3D").replace(",", "=2C")},r=$nonce"
+        nonce: nonce.clone()
+    }
+}
+
+/// The client's first message.
+pub fn Scram.hello(s: Scram) -> str { "${s.header}${s.first}" }
+
+/// The value of an attribute in a server message, such as `r=…`.
+priv fn attribute(message: str, name: str) -> str {
+    for part in message.split(",") { if base.after(part, "$name=") is .Some(value) { return value.clone() } }
+    ""
+}
+
+/// The client's second message, which answers the server's first.
+pub fn Scram.answer(mut s: Scram, challenge: str, password: str) -> str needs { base.C } fails { base.Fault } {
+    let nonce = attribute(challenge, "r")
+    let salt = base.unbase64(attribute(challenge, "s"))?
+    let rounds = base.parse_u64(attribute(challenge, "i")) ?? 0
+    if !nonce.starts_with(s.nonce) || salt.len() == 0 || rounds == 0 || rounds > 100_000_000 {
+        fail base.Fault { msg: "the server's login challenge doesn't make sense" }
+    }
+    let size: u64 = if s.alg == 2 { 20 } else { 32 }
+    let salted = Vec.zeroed_u8(size)
+    if base.C.pbkdf2(s.alg, password, salt, rounds.to_i32(), mut salted.slice_mut(0, size)) == 0 { fail base.c_fault() }
+    let bound: Vec<u8> = []
+    bound.push_str(s.header)
+    bound.push_bytes(s.binding)
+    let last = "c=${base.base64(bound)},r=$nonce"
+    let signed = "${s.first},$challenge,$last"
+    let client_key = base.hmac(s.alg, salted, "Client Key")
+    let signature = base.hmac(s.alg, base.digest(s.alg, client_key), signed)
+    for i in 0..client_key.len() { client_key[i] = client_key[i] ^ signature[i] }
+    s.proof = base.base64(base.hmac(s.alg, base.hmac(s.alg, salted, "Server Key"), signed))
+    "$last,p=${base.base64(client_key)}"
+}
+
+/// Checks the server's last message, which only one that knows the password can make.
+pub fn Scram.check(s: Scram, message: str) fails { base.Fault } {
+    let error = attribute(message, "e")
+    if error != "" { fail base.Fault { msg: "the server refused the login: $error" } }
+    if s.proof == "" || attribute(message, "v") != s.proof {
+        fail base.Fault { msg: "the server couldn't prove it knows the password" }
+    }
+}

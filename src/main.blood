@@ -1,0 +1,19 @@
+namespace shokai
+
+pub fn main() -> u8 {
+    provide { base.C, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let words: Vec<str> = []
+        let i: u64 = 0
+        while std.sys.Env.arg_bytes(i) is .Some(word) {
+            // Names a file system would take are close enough: everything said about them is text.
+            words.push(std.text.from_utf8_lossy(word.view_of()))
+            i += 1
+        }
+        // Started by ssh to answer a password prompt for a tunnel.
+        if db.askpass(words) { return 0 }
+        // Writing to a program that has gone away (`shokai query … | head`) is an error to
+        // report rather than a silent death.
+        std.sys.Process.ignore_sigpipe()
+        cmd.main(words)
+    }
+}

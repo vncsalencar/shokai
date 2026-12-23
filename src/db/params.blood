@@ -1,0 +1,343 @@
+/// What a connection is opened with, and the pieces every driver's URL reader shares: the
+/// authority (`user:pass@host:port`), several hosts, query parameters and percent-decoding.
+namespace db
+
+@derive(Copy, Eq, Hash)
+pub enum SslMode {
+    Disable
+    /// Use TLS when the server offers it, without verifying the certificate.
+    Prefer
+    /// Always use TLS, without verifying the certificate.
+    Require
+    /// Always use TLS and verify the certificate's chain, but not that it names the host: for
+    /// servers reached by IP, or through a tunnel.
+    VerifyCa
+    /// Always use TLS and verify the certificate and host name.
+    VerifyFull
+}
+
+pub const SSL_MODES: [SslMode; 5] = [
+    SslMode.Disable, SslMode.Prefer, SslMode.Require, SslMode.VerifyCa, SslMode.VerifyFull,
+]
+
+/// The name it is saved under, and libpq's.
+pub fn SslMode.id(m: SslMode) -> str {
+    match m {
+        .Disable => "disable"
+        .Prefer => "prefer"
+        .Require => "require"
+        .VerifyCa => "verify-ca"
+        .VerifyFull => "verify-full"
+    }
+}
+
+/// Reads libpq's names, and the spellings other clients use for them.
+pub fn SslMode.from_name(name: str) -> Option<SslMode> {
+    match std.text.ascii_lower_str(name.trim()).replace("_", "-") {
+        "disable" | "disabled" | "false" | "off" | "0" | "allow" => .Some(.Disable)
+        "prefer" | "preferred" => .Some(.Prefer)
+        "require" | "required" | "true" | "on" | "1" | "skip-verify" | "accept-invalid-certs" => .Some(.Require)
+        "verify-ca" => .Some(.VerifyCa)
+        "verify-full" | "verify-identity" | "strict" => .Some(.VerifyFull)
+        _ => .None
+    }
+}
+
+/// Whether the server's certificate is checked against trusted roots.
+pub fn SslMode.verifies(m: SslMode) -> bool { m is .VerifyCa | .VerifyFull }
+
+/// Certificate files for TLS, as paths to PEM files. All optional: a CA replaces the public roots
+/// when verifying; a certificate and key are sent to servers that ask for one.
+@derive(Eq)
+pub struct TlsFiles {
+    pub ca: str = ""
+    pub cert: str = ""
+    pub key: str = ""
+}
+
+pub fn TlsFiles.is_empty(t: TlsFiles) -> bool { t.ca == "" && t.cert == "" && t.key == "" }
+
+/// An SSH server to reach the database through, as `ssh -L` does.
+@derive(Eq)
+pub struct SshTunnel {
+    /// A host name, or an alias from `~/.ssh/config`, which can carry the user, key, port and
+    /// jump hosts itself.
+    pub host: str = ""
+    pub port: Option<u16> = .None
+    pub user: str = ""
+    /// A private key file. Without one, the SSH agent and the keys `ssh` finds on its own are tried.
+    pub key_path: str = ""
+    /// The SSH password, or the key's passphrase. Kept in the credential store, never in the
+    /// connections file.
+    pub secret: str = ""
+}
+
+/// Everything needed to open a connection. It holds the password, so it has no `Show`.
+@derive(Eq)
+pub struct ConnectParams {
+    pub kind: DriverKind
+    /// The server's host name or address. Postgres takes a list, `a:5432,b:5433`, and tries each
+    /// in turn.
+    pub host: str = ""
+    pub port: Option<u16> = .None
+    pub user: str = ""
+    pub password: str = ""
+    pub database: str = ""
+    pub ssl: SslMode
+    /// The database file, for file engines.
+    pub path: str = ""
+    /// A Unix socket to connect through instead of TCP: a directory for Postgres, the socket file
+    /// for MySQL and Redis.
+    pub socket: str = ""
+    pub tls: TlsFiles = TlsFiles {}
+    pub ssh: Option<SshTunnel> = .None
+    /// Settings particular to a driver, such as Postgres's `search_path`, and two every driver
+    /// understands: `connect_timeout` in seconds, and `init`, statements run right after
+    /// connecting. Sorted by name.
+    pub options: Vec<Setting> = []
+    /// Refuse writes: the server is asked to, where it can be, and the client refuses the rest.
+    pub read_only: bool = false
+    /// The name TLS checks the server's certificate against, when it isn't where the connection
+    /// goes: set for a connection through an SSH tunnel. Never saved.
+    pub tls_host: str = ""
+}
+
+@derive(Eq)
+pub struct Setting { pub key: str, pub value: str }
+
+pub fn ConnectParams.new(kind: DriverKind) -> ConnectParams {
+    let info = kind.info()
+    ConnectParams {
+        kind
+        host: if info.file { "" } else { "localhost" }
+        port: info.default_port
+        ssl: info.default_ssl
+    }
+}
+
+pub fn ConnectParams.option(p: ConnectParams, key: str) -> Option<str> {
+    for o in p.options { if o.key == key { return .Some(o.value.clone()) } }
+    .None
+}
+
+pub fn ConnectParams.set_option(mut p: ConnectParams, key: str, value: str) {
+    p.remove_option(key)
+    let at = p.options.find_index { o => std.text.cmp(o.key, key) is .Greater } ?? p.options.len()
+    let _ = try p.options.insert(at, Setting { key: key.clone(), value: value.clone() })
+}
+
+pub fn ConnectParams.remove_option(mut p: ConnectParams, key: str) { p.options.retain { o => o.key != key } }
+
+/// The `connect_timeout` option in milliseconds, or ten seconds.
+pub fn ConnectParams.connect_timeout_ms(p: ConnectParams) -> i32 {
+    let seconds = base.parse_u64((p.option("connect_timeout") ?? "").trim()) ?? 0
+    if seconds == 0 { 10_000 } else if seconds > 86_400 { 86_400_000 } else { seconds.to_i32() * 1000 }
+}
+
+/// The host and port to reach, or the first of several.
+pub fn ConnectParams.first_host(p: ConnectParams) -> (str, Option<u16>) {
+    let first = p.host.split(",")[0].trim()
+    match (try split_host_port(first)) {
+        .Ok((host, .Some(port))) => (host.clone(), .Some(port))
+        .Ok((host, .None)) => (host.clone(), p.port)
+        .Err(_) => (first.clone(), p.port)
+    }
+}
+
+/// Reads a URL (`postgres://user:pass@host:5432/db`), a connection string a driver knows
+/// (`host=… dbname=…`), or a file path. Each driver reads its own; `jdbc:` in front of a URL is
+/// ignored.
+pub fn ConnectParams.parse(target: str) -> ConnectParams needs { base.C, base.Sys } fails { base.Fault } {
+    let text = target.trim().trim_bytes({ b => b == '"' || b == '\'' }).trim()
+    if text == "" { fail base.Fault { msg: "nothing to connect to" } }
+    text = base.after(text, "jdbc:") ?? text
+    for kind in DRIVERS { if parse_target(kind, text)? is .Some(params) { return params.clone() } }
+    if base.cut(text, "://") is .Some((scheme, _)) { fail base.Fault { msg: "unsupported URL scheme: $scheme://" } }
+    fail base.Fault { msg: "not a connection URL or a database file: $text" }
+}
+
+@derive(Eq)
+pub struct Host { pub name: str, pub port: Option<u16> }
+
+/// A server URL taken apart: `user:password@host:port,host2/path?query#fragment`.
+pub struct UrlParts {
+    pub user: str = ""
+    pub password: str = ""
+    /// One or more hosts, each with its port if it gave one.
+    pub hosts: Vec<Host> = []
+    /// What follows the first `/` after the hosts, percent-decoded.
+    pub path: str = ""
+    /// Query parameters in order, percent-decoded.
+    pub query: Vec<Setting> = []
+    pub fragment: str = ""
+}
+
+/// The value of the last query parameter of any of these names, ignoring case.
+pub fn UrlParts.param(u: UrlParts, names: [str]) -> Option<str> {
+    let found: Option<str> = .None
+    for q in u.query {
+        for n in names { if base.same_ignoring_case(q.key, n) { found = .Some(q.value.clone()) } }
+    }
+    found
+}
+
+/// Fills the parts every server driver shares: credentials, hosts and the database from the path.
+/// A single host goes in `host` and `port`; several go in `host` as `a:1,b:2`.
+pub fn UrlParts.apply(u: UrlParts, mut p: ConnectParams) {
+    if u.user != "" { p.user = u.user.clone() }
+    if u.password != "" { p.password = u.password.clone() }
+    if u.hosts.len() == 1 {
+        if u.hosts[0].name != "" { p.host = u.hosts[0].name.clone() }
+        if u.hosts[0].port is .Some(port) { p.port = .Some(port) }
+    } else if u.hosts.len() > 1 {
+        let all: Vec<str> = [
+            match h.port {
+                .Some(port) => if h.name.contains(":") { "[${h.name}]:$port" } else { "${h.name}:$port" }
+                .None => h.name.clone()
+            } for h in u.hosts
+        ]
+        p.host = std.text.join(all, ",")
+        p.port = .None
+    }
+    p.database = u.path.clone()
+    u.apply_timeout(mut p)
+}
+
+/// `connect_timeout`, in the spellings drivers use.
+pub fn UrlParts.apply_timeout(u: UrlParts, mut p: ConnectParams) {
+    if u.param(["connect_timeout", "connectTimeout", "timeout"]) is .Some(timeout) {
+        // Go and JDBC write durations as `10s`.
+        p.set_option("connect_timeout", timeout.trim_bytes({ b => b == 's' }).trim())
+    }
+}
+
+/// Fills TLS settings from the parameters drivers share: `sslmode` and the libpq certificate files.
+pub fn UrlParts.apply_tls(u: UrlParts, mut p: ConnectParams) {
+    if u.param(["sslmode", "ssl-mode", "ssl_mode"]) is .Some(name) && SslMode.from_name(name) is .Some(mode) {
+        p.ssl = mode
+    }
+    if u.param(["sslrootcert", "ssl-ca", "sslca", "ssl_ca", "tlsCAFile"]) is .Some(ca) { p.tls.ca = ca.clone() }
+    if u.param(["sslcert", "ssl-cert", "ssl_cert"]) is .Some(cert) { p.tls.cert = cert.clone() }
+    if u.param(["sslkey", "ssl-key", "ssl_key"]) is .Some(key) { p.tls.key = key.clone() }
+}
+
+/// Takes apart what follows `scheme://`.
+pub fn split_url(text: str) -> UrlParts fails { base.Fault } {
+    let (whole, fragment) = base.cut(text, "#") ?? (text.clone(), "")
+    let (rest, query) = base.cut(whole, "?") ?? (whole.clone(), "")
+    // The authority ends at the first `/` after the last `@`, since a password can hold a `/`.
+    let from = match (try rest.rfind("@")) { .Ok(i) => i + 1, .Err(_) => 0 }
+    let (authority, path) = match (try rest.find_from("/", from)) {
+        .Ok(i) => (base.part(rest, 0, i), base.tail(rest, i + 1))
+        .Err(_) => (rest.clone(), "")
+    }
+    let parts = UrlParts { path: percent_decode(path), fragment }
+    let hosts = authority.clone()
+    if base.rcut(authority, "@") is .Some((credentials, after_at)) {
+        let (user, password) = base.cut(credentials, ":") ?? (credentials.clone(), "")
+        parts.user = percent_decode(user)
+        parts.password = percent_decode(password)
+        hosts = after_at.clone()
+    }
+    for h in hosts.split(",") {
+        if h == "" { continue }
+        let (name, port) = split_host_port(h)?
+        parts.hosts.push(Host { name: percent_decode(name), port })
+    }
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        let (key, value) = base.cut(pair, "=") ?? (pair.clone(), "")
+        parts.query.push(Setting { key: percent_decode(key), value: percent_decode(value.replace("+", " ")) })
+    }
+    parts
+}
+
+/// `host`, `host:5432`, `[::1]:5432` or `[::1]`.
+pub fn split_host_port(text: str) -> (str, Option<u16>) fails { base.Fault } {
+    let host = text.clone()
+    let port = ""
+    if base.after(text, "[") is .Some(rest) {
+        let .Some((address, tail)) = base.cut(rest, "]") else { fail base.Fault { msg: "unterminated IPv6 address: $text" } }
+        host = address
+        port = base.after(tail, ":") ?? ""
+    } else if text.count(":") == 1 {
+        // A bare IPv6 address has several colons and no port.
+        let (name, number) = base.cut(text, ":") ?? (text.clone(), "")
+        host = name
+        port = number
+    }
+    if port == "" { return (host, .None) }
+    let n = base.parse_u64(port) ?? 65_536
+    if n > 65_535 { fail base.Fault { msg: "not a port number: $port" } }
+    (host, .Some(n.to_u16()))
+}
+
+pub fn percent_decode(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out: Vec<u8> = Vec.with_capacity_u8(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() && hex(text.byte(i + 1)) < 16 && hex(text.byte(i + 2)) < 16 {
+            out.push(hex(text.byte(i + 1)) * 16 + hex(text.byte(i + 2)))
+            i += 3
+        } else {
+            out.push(text.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A hex digit's value, or 16 for anything else.
+pub fn hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    let l = std.text.ascii_lower(b)
+    if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { 16 }
+}
+
+/// Reads `key=value key2='quoted value'` pairs, as libpq's connection strings (separated by
+/// spaces) and ADO.NET's (`key=value;key2=value`) are written.
+pub fn split_keywords(text: str, separator: u8) -> Vec<Setting> fails { base.Fault } {
+    let out: Vec<Setting> = []
+    let n = text.len()
+    let i: u64 = 0
+    loop {
+        while i < n && (std.text.is_ascii_space(text.byte(i)) || text.byte(i) == separator) { i += 1 }
+        if i >= n { return out }
+        let start = i
+        while i < n && text.byte(i) != '=' && !ends_keyword(text.byte(i), separator) { i += 1 }
+        let key = text[start..i].clone().trim()
+        while i < n && text.byte(i) == ' ' { i += 1 }
+        if i >= n || text.byte(i) != '=' { fail base.Fault { msg: "expected key=value, found $key" } }
+        i += 1
+        while i < n && text.byte(i) == ' ' { i += 1 }
+        let value: Vec<u8> = []
+        if i < n && (text.byte(i) == '\'' || text.byte(i) == '"') {
+            let quote: u8 = text.byte(i)
+            i += 1
+            loop {
+                if i >= n { fail base.Fault { msg: "unclosed quote in the value of $key" } }
+                let b: u8 = text.byte(i)
+                if b == '\\' && i + 1 < n {
+                    value.push(text.byte(i + 1))
+                    i += 2
+                } else if b == quote {
+                    // A doubled quote is a quote, as in ADO.NET.
+                    if i + 1 >= n || text.byte(i + 1) != quote { i += 1; break }
+                    value.push(quote)
+                    i += 2
+                } else {
+                    value.push(b)
+                    i += 1
+                }
+            }
+        } else {
+            while i < n && !ends_keyword(text.byte(i), separator) { value.push(text.byte(i)); i += 1 }
+        }
+        out.push(Setting { key, value: std.text.from_utf8_lossy(value).trim_end() })
+    }
+}
+
+priv fn ends_keyword(b: u8, separator: u8) -> bool {
+    if separator == ' ' { std.text.is_ascii_space(b) } else { b == separator }
+}

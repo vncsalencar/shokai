@@ -1,0 +1,381 @@
+/// A connection to one MongoDB server: OP_MSG messages, the greeting, logging in, and finding the
+/// server to talk to among those of a set.
+namespace db
+
+/// What a server is, as its greeting says.
+@derive(Copy, Eq)
+pub enum MongoRole { Standalone, Router, Primary, Secondary, Arbiter, Other, Ghost }
+
+pub fn MongoRole.id(r: MongoRole) -> str {
+    match r {
+        .Standalone => "Standalone"
+        .Router => "Mongos"
+        .Primary => "RsPrimary"
+        .Secondary => "RsSecondary"
+        .Arbiter => "RsArbiter"
+        .Other => "RsOther"
+        .Ghost => "RsGhost"
+    }
+}
+
+pub fn mongo_role(hello: BsonDoc) -> MongoRole {
+    if hello.text("msg") == .Some("isdbgrid") { return .Router }
+    if hello.text("setName") is .None { return if hello.truth("isreplicaset") { .Ghost } else { .Standalone } }
+    if hello.truth("hidden") { return .Other }
+    if hello.truth("isWritablePrimary") || hello.truth("ismaster") { return .Primary }
+    if hello.truth("secondary") { return .Secondary }
+    if hello.truth("arbiterOnly") { .Arbiter } else { .Other }
+}
+
+/// A server that answered.
+pub struct MongoServer {
+    pub at: MongoHost = MongoHost { name: "" }
+    pub role: MongoRole = .Standalone
+    pub hello: BsonDoc = BsonDoc {}
+    /// How long the greeting took, in milliseconds.
+    pub latency: u64 = 0
+}
+
+/// The other members a server of a set names.
+pub fn MongoServer.members(s: MongoServer) -> Vec<MongoHost> {
+    let out: Vec<MongoHost> = []
+    for list in ["hosts", "passives", "arbiters"] {
+        for v in s.hello.array(list) ?? [] {
+            if v is .Str(text) && (try MongoHost.read(text)).ok() is .Some(h) { out.push(h.clone()) }
+        }
+    }
+    out
+}
+
+priv fn MongoServer.last_write(s: MongoServer) -> Option<i64> {
+    let .Some(write) = s.hello.doc("lastWrite") else { return .None }
+    match write.get("lastWriteDate") { .Some(.Date(ms)) => .Some(ms), _ => .None }
+}
+
+pub struct MongoLink {
+    pub net: base.Net = base.Net.none()
+    pub server: MongoServer = MongoServer {}
+    /// Whether this one server was asked for, rather than a set it belongs to.
+    pub single: bool = false
+    priv asked: u32 = 0
+}
+
+pub fn MongoLink.is_open(l: MongoLink) -> bool { l.net.id != 0 }
+pub fn MongoLink.close(mut l: MongoLink) needs { base.C } { l.net.close() }
+
+/// Sends one command and reads its reply, whatever it says. `fails` only when the connection did.
+pub fn MongoLink.exchange(mut l: MongoLink, database: str, command: BsonDoc) -> BsonDoc needs { base.C } fails { base.Fault } {
+    let message: Vec<u8> = []
+    l.asked += 1
+    let request = l.asked
+    let words: Vec<u32> = [0, request, 0, 2013, 0]
+    for word in words { put_u32(mut message, word) }
+    // One section: the command itself.
+    message.push(0)
+    bson_put(mut message, command.clone().with("$$db", .Str(database.clone())))
+    let size = message.len()
+    for i in 0..4 { message[i] = (size >> i * 8 & 0xff).to_u8() }
+    l.net.send(message)?
+    loop {
+        let len = l.net.le(4)?
+        l.net.le(4)?
+        let answers = l.net.le(4)?
+        let kind = l.net.le(4)?
+        if len < 21 || len > 100_000_000 || kind != 2013 { fail base.Fault { msg: "the server's answer isn't MongoDB's" } }
+        l.net.le(4)?
+        let r = BsonReader { data: l.net.bytes(len - 20)?, at: 1 }
+        // An answer to something given up on.
+        if answers != request.to_u64() { continue }
+        if r.data[0] != 0 { fail base.Fault { msg: "the server's answer isn't MongoDB's" } }
+        return r.doc()?
+    }
+}
+priv fn put_u32(mut out: Vec<u8>, v: u32) { for i in 0..4 { out.push((v >> i.to_u32() * 8 & 0xff).to_u8()) } }
+
+/// An error reply as the server put it.
+pub fn mongo_error(reply: BsonDoc) -> str {
+    "${reply.text("codeName") ?? ""} (${reply.number("code")}): ${reply.text("errmsg") ?? ""}"
+}
+
+/// Runs a command that has to work.
+priv fn MongoLink.must(mut l: MongoLink, database: str, command: BsonDoc) -> BsonDoc needs { base.C } fails { base.Fault } {
+    let reply = l.exchange(database, command)?
+    if !reply.truth("ok") { fail base.Fault { msg: mongo_error(reply) } }
+    reply
+}
+
+/// Connects to one server and greets it. The login comes after, once the server is chosen.
+priv fn MongoLink.greet(at: MongoHost, o: MongoOptions, p: ConnectParams, timeout_ms: i32) -> MongoLink needs { base.C } fails { base.Fault } {
+    let l = MongoLink { net: base.Net.open(at.name, at.port, at.path, timeout_ms)?, single: o.direct || o.balanced == .Some(true) }
+    match (try l.greeting(at, o, p)) {
+        .Ok(_) => l
+        .Err(e) => { l.close(); fail e.clone() }
+    }
+}
+
+priv fn MongoLink.greeting(mut l: MongoLink, at: MongoHost, o: MongoOptions, p: ConnectParams) needs { base.C } fails { base.Fault } {
+    // MongoDB has no way to offer TLS on a plain port, so "prefer" connects plainly.
+    if p.ssl is .Require | .VerifyCa | .VerifyFull { start_tls(l.net, ConnectParams { host: at.name.clone(), ..p.clone() })? }
+    let client = bson1("application", .Doc(bson1("name", .Str(o.app.clone()))))
+        .with("driver", .Doc(bson1("name", .Str("shokai")).with("version", .Str("1"))))
+        .with("os", .Doc(bson1("type", .Str("unix"))))
+    let extra = bson1("helloOk", .Bool(true)).with("client", .Doc(client))
+    if o.user != "" && o.mechanism == "" { extra.set("saslSupportedMechs", .Str("${login_source(o)}.${o.user}")) }
+    if o.balanced == .Some(true) { extra.set("loadBalanced", .Bool(true)) }
+    let started = base.C.unix_nanos()
+    let hello = bson1("hello", .Int32(1))
+    hello.extend(extra)
+    let reply = l.exchange("admin", hello)?
+    if !reply.truth("ok") {
+        // Servers before 4.4 know `hello` by its old name.
+        let old = bson1("isMaster", .Int32(1))
+        old.extend(extra)
+        reply = l.must("admin", old)?
+    }
+    let now = base.C.unix_nanos()
+    l.server = MongoServer {
+        at: at.clone()
+        role: if o.balanced == .Some(true) { .Router } else { mongo_role(reply) }
+        latency: if now > started { (now - started) / 1_000_000 } else { 0 }
+        hello: reply.clone()
+    }
+    let newest = reply.number("maxWireVersion")
+    if newest < 9 {
+        fail base.Fault { msg: "Server at ${at.show()} reports wire version $newest, but at least 9 (MongoDB 4.4) is needed" }
+    }
+}
+
+priv fn login_source(o: MongoOptions) -> str { if o.source != "" { o.source.clone() } else { o.default_source() } }
+
+/// Logs in, if there is anyone to log in as.
+priv fn MongoLink.login(mut l: MongoLink, o: MongoOptions) needs { base.C } fails { base.Fault } {
+    if o.user == "" && o.mechanism == "" || l.server.role is .Arbiter { return }
+    let how = o.mechanism.clone()
+    if how == "" {
+        // SCRAM-SHA-256 when the server has it for this user, or else what every server knows.
+        how = "SCRAM-SHA-1"
+        for m in l.server.hello.array("saslSupportedMechs") ?? [] { if m is .Str(name) && name == "SCRAM-SHA-256" { how = "SCRAM-SHA-256" } }
+    }
+    let source = login_source(o)
+    let done = match how {
+        "SCRAM-SHA-256" | "SCRAM-SHA-1" => try l.scram(o, how, source)
+        "MONGODB-X509" => try {
+            let command = bson1("authenticate", .Int32(1)).with("mechanism", .Str(how.clone()))
+            if o.user != "" { command.set("user", .Str(o.user.clone())) }
+            l.ask_login("$$external", command)?
+            {}
+        }
+        "PLAIN" => try {
+            let bytes: Vec<u8> = [0]
+            bytes.push_str(o.user)
+            bytes.push(0)
+            bytes.push_str(o.password)
+            l.ask_login(source, bson1("saslStart", .Int32(1)).with("mechanism", .Str(how.clone())).with("payload", .Binary { subtype: 0, bytes }))?
+            {}
+        }
+        "MONGODB-OIDC" => fail base.Fault { msg: "authentication failed: MONGODB-OIDC failure: no callback or mechanism properties provided for OIDC authentication" }
+        _ => fail base.Fault { msg: "authentication failed: $how is deprecated and not supported by this driver. Use SCRAM for password-based authentication instead" }
+    }
+    let name = if how.starts_with("SCRAM") { "SCRAM" } else { how.clone() }
+    if done is .Err(e) { fail base.Fault { msg: "authentication failed: $name failure: ${e.msg}" } }
+}
+
+/// Runs a step of a login; an error is the server's words alone.
+priv fn MongoLink.ask_login(mut l: MongoLink, source: str, command: BsonDoc) -> BsonDoc needs { base.C } fails { base.Fault } {
+    let reply = l.exchange(source, command)?
+    if !reply.truth("ok") { fail base.Fault { msg: reply.text("errmsg") ?? "" } }
+    reply
+}
+
+priv fn MongoLink.scram(mut l: MongoLink, o: MongoOptions, how: str, source: str) needs { base.C } fails { base.Fault } {
+    // SCRAM-SHA-1 logs in with a digest that older servers stored in place of the password.
+    let old = how == "SCRAM-SHA-1"
+    let password = o.password.clone()
+    if old {
+        let bytes: Vec<u8> = []
+        bytes.push_str("${o.user}:mongo:${o.password}")
+        password = std.text.to_hex(base.digest(1, bytes))
+    }
+    let s = Scram.new(if old { 2 } else { 3 }, o.user, [])?
+    let start = bson1("saslStart", .Int32(1)).with("mechanism", .Str(how.clone())).with("payload", sasl_text(s.hello()))
+        .with("options", .Doc(bson1("skipEmptyExchange", .Bool(true))))
+    let first = l.ask_login(source, start)?
+    let answer = s.answer(sasl_payload(first), password)?
+    let step = bson1("saslContinue", .Int32(1)).with("conversationId", first.get("conversationId") ?? .Int32(1))
+    let second = l.ask_login(source, step.clone().with("payload", sasl_text(answer)))?
+    s.check(sasl_payload(second))?
+    if !second.truth("done") && !l.ask_login(source, step.with("payload", sasl_text("")))?.truth("done") {
+        fail base.Fault { msg: "the login didn't end" }
+    }
+}
+priv fn sasl_text(s: str) -> Bson { let bytes: Vec<u8> = []; bytes.push_str(s); .Binary { subtype: 0, bytes } }
+priv fn sasl_payload(d: BsonDoc) -> str {
+    match d.get("payload") { .Some(.Binary { bytes, .. }) => std.text.from_utf8_lossy(bytes), .Some(.Str(s)) => s.clone(), _ => "" }
+}
+
+/// A command with the read preference the server has to be told.
+pub fn MongoLink.preferring(l: MongoLink, move command: BsonDoc, read: ReadPreference) -> BsonDoc {
+    let role = l.server.role
+    if role is .Standalone { return command }
+    if !(read.mode is .Primary) { return command.with("$$readPreference", .Doc(read.document())) }
+    // One member of a set, asked for by name, answers whether or not it is the primary.
+    if l.single && !(role is .Router) { return command.with("$$readPreference", .Doc(bson1("mode", .Str("primaryPreferred")))) }
+    command
+}
+
+/// What is known of the servers being looked through.
+priv struct MongoSearch {
+    links: Vec<MongoLink> = []
+    /// Where to look next.
+    queue: Vec<MongoHost> = []
+    seen: Vec<MongoHost> = []
+    set_name: str = ""
+    /// Why the last server that didn't do was passed over.
+    reason: Option<base.Fault> = .None
+    answered: bool = false
+}
+
+priv fn MongoSearch.want(mut s: MongoSearch, h: MongoHost, first: bool) {
+    if s.seen.contains(h) { return }
+    s.queue.retain { q => q != h }
+    let _ = try s.queue.insert(if first { 0 } else { s.queue.len() }, h.clone())
+}
+priv fn MongoSearch.close(mut s: MongoSearch) needs { base.C } { for i in 0..s.links.len() { s.links[i].close() } }
+
+/// Takes in a server that answered. `true` when it is one to choose from.
+priv fn MongoSearch.learn(mut s: MongoSearch, server: MongoServer, o: MongoOptions, single: bool) -> bool {
+    let name = server.hello.text("setName") ?? ""
+    if single {
+        if o.set_name != "" && name != o.set_name {
+            let got = if name == "" { "<none>" } else { json_text(name) }
+            s.reason = .Some(base.Fault { msg: "Connection string replicaSet name ${json_text(o.set_name)} does not match actual name $got" })
+            return false
+        }
+        return true
+    }
+    s.answered = true
+    match server.role {
+        .Ghost => return false
+        // Several servers that aren't a set can't be told apart, so none will do.
+        .Standalone => return s.set_name == "" && o.hosts.len() == 1
+        .Router => return s.set_name == ""
+        _ => {}
+    }
+    if s.set_name == "" { s.set_name = name.clone() }
+    if name != s.set_name { return false }
+    let members = server.members()
+    for h in members { s.want(h, false) }
+    if server.role is .Primary {
+        // The primary knows who belongs.
+        s.queue.retain { q => members.contains(q) }
+        return members.contains(server.at)
+    }
+    if server.hello.text("primary") is .Some(primary) && (try MongoHost.read(primary)).ok() is .Some(h) { s.want(h, true) }
+    match server.hello.text("me") { .Some(me) => std.text.lower(me) == server.at.show(), .None => true }
+}
+
+/// Connects to the server that should answer, looking through the set as far as needed.
+pub fn mongo_reach(o: MongoOptions, p: ConnectParams, read: ReadPreference) -> MongoLink needs { base.C } fails { base.Fault } {
+    let timeout = p.connect_timeout_ms().to_u64()
+    let started = base.C.unix_nanos()
+    let single = o.direct || o.balanced == .Some(true)
+    loop {
+        let s = MongoSearch { queue: o.hosts.clone(), set_name: o.set_name.clone() }
+        let found: Option<u64> = .None
+        while s.queue.len() > 0 && found is .None {
+            let at = s.queue[0].clone()
+            s.queue.drop_front(1)
+            s.seen.push(at.clone())
+            let spent = (base.C.unix_nanos() - started) / 1_000_000
+            if spent >= timeout { break }
+            // With others to ask, one that never answers doesn't get all the time there is.
+            let left = timeout - spent
+            let share = timeout / (s.queue.len() + 1)
+            let most = if share < 2000 { 2000 } else { share }
+            match (try MongoLink.greet(at, o, p, (if left < most { left } else { most }).to_i32())) {
+                .Err(e) => s.reason = .Some(e.clone())
+                .Ok(l) => {
+                    let link = l
+                    if s.learn(link.server, o, single) {
+                        // Nothing further to look for once the primary is found, if it is wanted.
+                        let enough = single || link.server.role is .Standalone || link.server.role is .Primary && read.mode is .Primary | .PrimaryPreferred
+                        if enough { found = .Some(s.links.len()) }
+                        s.links.push(link)
+                    } else { link.close() }
+                }
+            }
+        }
+        if found is .None { found = choose_server([l.server.clone() for l in s.links], read, o)? }
+        if found is .Some(i) {
+            let l = (try s.links.swap_remove(i)).ok() ?? MongoLink {}
+            s.close()
+            if (try l.login(o)) is .Err(e) { l.close(); fail e.clone() }
+            // A command takes as long as it takes.
+            base.C.net_timeout(l.net.id, 0)
+            return l
+        }
+        s.close()
+        // A set may be choosing a new primary; servers that can't be reached aren't waited for.
+        if !s.answered && s.reason is .Some(why) { fail why.clone() }
+        if (base.C.unix_nanos() - started) / 1_000_000 + 500 >= timeout {
+            let servers = std.text.join(["{ Address: ${l.server.at.show()}, Type: ${l.server.role.id()} }" for l in s.links], ", ")
+            let set = if s.set_name != "" { ", Set Name: ${s.set_name}" } else { "" }
+            fail base.Fault { msg: "Server selection timeout: None of the available servers suitable for criteria ReadPreference(${read.mode.id()})$set. Servers: [ $servers ]" }
+        }
+        base.C.nap(500)
+    }
+}
+
+priv fn has_tags(server: MongoServer, tags: BsonDoc) -> bool {
+    let own = server.hello.doc("tags") ?? BsonDoc {}
+    for t in tags.fields { if own.text(t.name) != tags.text(t.name) { return false } }
+    true
+}
+
+/// The server to use among those that answered, as the read preference says: one at random of
+/// those about as near as the nearest.
+pub fn choose_server(servers: Vec<MongoServer>, read: ReadPreference, o: MongoOptions) -> Option<u64> needs { base.C } fails { base.Fault } {
+    let fit: Vec<u64> = []
+    let primary: Option<u64> = .None
+    for i in 0..servers.len() {
+        match servers[i].role {
+            .Router | .Standalone => fit.push(i)
+            .Primary => { primary = .Some(i); if read.mode is .Nearest { fit.push(i) } }
+            .Secondary => if !(read.mode is .Primary) { fit.push(i) }
+            _ => {}
+        }
+    }
+    if read.mode is .Primary | .PrimaryPreferred && primary is .Some(_) { return primary }
+    let routers = servers.len() > 0 && servers[0].role is .Router
+    if !routers {
+        if read.staleness > 0 { fit = fresh_enough(servers, fit, primary, read.staleness, o.heartbeat) }
+        if read.tags.len() > 0 {
+            let tagged: Vec<u64> = []
+            for tags in read.tags {
+                if tagged.len() > 0 { break }
+                tagged = [i for i in fit if has_tags(servers[i], tags)]
+            }
+            fit = tagged
+        }
+    }
+    if fit.len() == 0 { return if read.mode is .SecondaryPreferred { primary } else { .None } }
+    let nearest = servers[fit[0]].latency
+    for i in fit { if servers[i].latency < nearest { nearest = servers[i].latency } }
+    let near: Vec<u64> = [i for i in fit if servers[i].latency <= nearest + o.threshold]
+    .Some(near[base.random(1)?[0].to_u64() % near.len()])
+}
+
+/// Those whose data isn't too far behind the primary's, or the newest secondary's.
+priv fn fresh_enough(servers: Vec<MongoServer>, fit: Vec<u64>, primary: Option<u64>, staleness: u64, heartbeat: u64) -> Vec<u64> {
+    let newest: Option<i64> = .None
+    if primary is .Some(i) { newest = servers[i].last_write() } else {
+        for s in servers { if s.last_write() is .Some(ms) && ms > (newest ?? -1) { newest = .Some(ms) } }
+        if newest is .None { return fit.clone() }
+    }
+    let out: Vec<u64> = []
+    for i in fit {
+        if servers[i].role is .Primary { out.push(i); continue }
+        if newest is .Some(top) && servers[i].last_write() is .Some(ms) && top - ms + heartbeat.to_i64() <= staleness.to_i64() * 1000 { out.push(i) }
+    }
+    out
+}

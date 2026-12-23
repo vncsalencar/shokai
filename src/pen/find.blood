@@ -1,0 +1,173 @@
+/// Find and replace, in a bar over the text.
+namespace pen
+
+pub enum FindMsg {
+    Query { change: ui.FieldChange }
+    With { change: ui.FieldChange }
+    Step { back: bool }
+    Exact
+    Mode
+    /// Tab: to the other field.
+    Other { with: bool }
+    Replace
+    ReplaceAll
+    Shut
+    Nothing
+}
+
+pub struct Finding {
+    pub open: bool = false
+    pub replace: bool = false
+    pub query: ui.TextField = ui.TextField {}
+    pub with: ui.TextField = ui.TextField {}
+    /// Whether case counts.
+    pub exact: bool = false
+    pub hits: Vec<(u64, u64)> = []
+    /// The one the counter is on.
+    pub at: u64 = 0
+}
+
+/// Looks for the query again, after it or the text changed. The current one is the first from the
+/// caret on.
+fn Finding.search(mut f: Finding, e: code.Editor) {
+    if !f.open { return }
+    f.hits = e.find(f.query.value, f.exact)
+    let (from, _) = e.range()
+    f.at = f.hits.find_index { h => h.0 >= from } ?? 0
+}
+
+fn Pen.find_open(mut p: Pen, replace: bool, mut cmds: ui.Cmds<Msg>) {
+    p.finding.open = true
+    p.finding.replace = replace && !p.e.read_only
+    let picked = p.e.selected()
+    if !picked.is_empty() && !picked.contains("\n") { p.finding.query.set(picked) }
+    p.finding.query.select_all()
+    p.finding.search(p.e)
+    cmds.focus(p.me.child("find").child("row").child("box").child("query"))
+}
+
+fn Pen.find_on(mut p: Pen, move m: FindMsg, mut cmds: ui.Cmds<Msg>) {
+    match move m {
+        .Query { change } => if p.finding.query.apply_change(change) is .Changed { p.finding.search(p.e) }
+        .With { change } => { let _ = p.finding.with.apply_change(change) }
+        .Exact => { p.finding.exact = !p.finding.exact; p.finding.search(p.e) }
+        .Mode => {
+            p.finding.replace = !p.finding.replace && !p.e.read_only
+            if !p.finding.replace { cmds.focus(p.me.child("find").child("row").child("box").child("query")) }
+        }
+        .Other { with } => if p.finding.replace {
+            cmds.focus(if with { p.me.child("find").child("second").child("box").child("with") } else { p.me.child("find").child("row").child("box").child("query") })
+        }
+        .Step { back } => p.find_step(back)
+        .Replace => {
+            if p.finding.at >= p.finding.hits.len() || p.e.read_only { return }
+            let (from, to) = p.finding.hits[p.finding.at]
+            let _ = p.e.one_cursor()
+            p.e.replace(from, to, p.finding.with.value)
+            // The search that follows the change starts at the caret, so it finds the next one.
+        }
+        .ReplaceAll => {
+            if p.finding.hits.is_empty() || p.e.read_only { return }
+            let from = p.finding.hits[0].0
+            let to = p.finding.hits[p.finding.hits.len() - 1].1
+            let out: str = ""
+            let at = from
+            for (a, b) in p.finding.hits { out.push(p.e.text[at..a]); out.push(p.finding.with.value); at = b }
+            let _ = p.e.one_cursor()
+            p.e.replace(from, to, out)
+            p.e.go(0, false)
+        }
+        .Shut => { p.finding.open = false; p.finding.hits = []; cmds.focus(p.me) }
+        .Nothing => {}
+    }
+}
+
+/// Selects the next hit, or the current one when the caret isn't on it yet.
+fn Pen.find_step(mut p: Pen, back: bool) {
+    let n = p.finding.hits.len()
+    if n == 0 { return }
+    let (a, b) = p.e.range()
+    if p.finding.hits[p.finding.at] == (a, b) || back { p.finding.at = (p.finding.at + (if back { n - 1 } else { 1 })) % n }
+    let (from, to) = p.finding.hits[p.finding.at]
+    let _ = p.e.one_cursor()
+    p.e.select(from, to)
+}
+
+/// The hits in sight. The current one looks selected, though the field has the keys.
+fn Finding.marks(f: Finding, t: theme.Theme, from: u64, to: u64) -> Vec<code.Mark> {
+    let out: Vec<code.Mark> = []
+    if !f.open { return out }
+    let faint = look.tint(dull(t.selection))
+    for i in 0..f.hits.len() {
+        let (a, b) = f.hits[i]
+        if b < from { continue }
+        if a > to { break }
+        out.push(code.Mark { from: a, to: b, color: faint, under: .Fill })
+        if i == f.at { out.push(code.Mark { from: a, to: b, color: look.tint(t.selection), under: .Fill }) }
+    }
+    out
+}
+
+/// The colour with a tenth of the full saturation.
+fn dull(c: theme.Color) -> theme.Color {
+    let high = std.f32.max(c.r, std.f32.max(c.g, c.b))
+    let low = std.f32.min(c.r, std.f32.min(c.g, c.b))
+    let l = (high + low) / 2.0
+    let room = 1.0 - std.f32.abs(2.0 * l - 1.0)
+    if high - low <= 0.1 * room { return c }
+    let by = 0.1 * room / (high - low)
+    theme.Color { r: l + (c.r - l) * by, g: l + (c.g - l) * by, b: l + (c.b - l) * by, a: c.a }
+}
+
+fn find_height(f: Finding, l: look.Look) -> f32 {
+    let line = l.sm() * 1.75
+    line + 17.0 + (if f.replace { line + 4.0 } else { 0.0 })
+}
+
+fn Finding.bar(f: Finding, mut v: ui.View<FindMsg>, l: look.Look, read_only: bool) {
+    let t = l.t
+    let line = l.sm() * 1.75
+    let pane = v.style(ui.Style { bg: .Some(look.tint(t.popover)), pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0 } })
+    let none = f.hits.is_empty()
+    v.row("row", ui.Box { h: .Fixed(line + 16.0), gap: 4.0, align: .Center, style: pane }) { mut v =>
+        f.field(mut v, l, "query", "Search...", f.query, line, true)
+        if !read_only { l.button(mut v, "mode", look.Button { icon: "replace", kind: .Ghost, small: true, on: f.replace, tip: "Replace" }, .Mode) }
+        l.button(mut v, "back", look.Button { icon: "chevron-left", kind: .Ghost, small: true, off: none, tip: "Previous" }, .Step { back: true })
+        l.button(mut v, "next", look.Button { icon: "chevron-right", kind: .Ghost, small: true, off: none, tip: "Next" }, .Step { back: false })
+        let count = if none { "0/0" } else { "${f.at + 1}/${f.hits.len()}" }
+        v.row("count", ui.Box { w: .Fixed(std.f32.max(64.0, count.len().to_f32() * l.sm() * 0.65)), h: .Fill, align: .Center }) { mut v =>
+            v.text("count", count, v.style(look.ink(if none { t.muted_foreground } else { t.foreground }, l.sm())))
+        }
+        v.space()
+        l.button(mut v, "close", look.Button { icon: "x", kind: .Ghost, small: true, tip: "Close" }, .Shut)
+    }
+    v.on_input { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Take } else { .Pass } }
+    if f.replace {
+        let pane = v.style(ui.Style { bg: .Some(look.tint(t.popover)), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 8.0 } })
+        v.row("second", ui.Box { h: .Fixed(line + 8.0), gap: 4.0, align: .Center, style: pane }) { mut v =>
+            f.field(mut v, l, "with", "Replace", f.with, line, false)
+            l.button(mut v, "one", look.Button { label: "Replace", small: true, off: none }, .Replace)
+            l.button(mut v, "all", look.Button { label: "Replace All", small: true, off: none }, .ReplaceAll)
+        }
+        v.on_input { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Take } else { .Pass } }
+    }
+    v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(t.border)) }) })
+}
+
+/// One of the two fields, the first with the switch for case in it.
+fn Finding.field(f: Finding, mut v: ui.View<FindMsg>, l: look.Look, key: str, label: str, text: ui.TextField, line: f32, query: bool) {
+    let t = l.t
+    let edge = v.style(ui.Style { bg: .Some(look.tint(t.background)), border: .Some(look.tint(t.input)), border_w: 1.0, radius: t.radius, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("box", ui.Box { h: .Fixed(line), align: .Center, style: edge }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0), focus_for: ui.Id.none(), caret_ink: .Some(look.tint(t.caret)), ..look.ink(if text.value.is_empty() { t.muted_foreground } else { t.foreground }, l.sm()) })
+        v.text_field(key, label, text, ui.FieldSpec { h: .Fixed(l.sm() * 1.4), style }, { move change => if query { .Query { change: move change } } else { .With { change: move change } } })
+        v.on_key(.Enter, ui.Mods {}, if query { .Step { back: false } } else { .Replace })
+        v.on_key(.Enter, ui.Mods { shift: true }, .Step { back: true })
+        v.on_key(.Escape, ui.Mods {}, .Shut)
+        v.on_key(.Tab, ui.Mods {}, .Other { with: query })
+        v.on_key(.Tab, ui.Mods { shift: true }, .Other { with: query })
+        v.on_key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .Mode)
+        v.on_key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Nothing)
+        if query { l.button(mut v, "exact", look.Button { icon: "case-sensitive", kind: .Ghost, small: true, on: f.exact, tip: "Match case" }, .Exact) }
+    }
+}

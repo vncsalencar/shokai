@@ -1,0 +1,674 @@
+/// Moving about a text for the Vim and Helix keys of `modal.blood`: characters, lines, words,
+/// paragraphs, brackets, searches and text objects, all as byte offsets into the text and without
+/// copying it. From the second half of `workspace/modal.rs`.
+namespace logic
+
+/// What `char_at` gives past the end of the text: no character has this number.
+pub const NO_CHAR: u32 = 0x11_0000
+
+/// A stretch of text, from a byte up to but not including another.
+@derive(Copy, Eq)
+pub struct Span { pub from: u64, pub to: u64 }
+
+pub fn Span.is_empty(s: Span) -> bool { s.from >= s.to }
+
+@derive(Copy, Eq)
+pub enum FindKind { Forward, Back, TillForward, TillBack }
+
+pub fn FindKind.reversed(k: FindKind) -> FindKind {
+    match k {
+        .Forward => .Back
+        .Back => .Forward
+        .TillForward => .TillBack
+        .TillBack => .TillForward
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Motion {
+    Left
+    Right
+    Up
+    Down
+    WordForward
+    WordBack
+    WordEnd
+    BigWordForward
+    BigWordBack
+    BigWordEnd
+    LineStart
+    LineEnd
+    FirstNonBlank
+    ParagraphBack
+    ParagraphForward
+    DocEnd
+    MatchBracket
+    Find { kind: FindKind, c: u32 }
+    SearchNext
+    SearchPrev
+}
+
+@derive(Copy, Eq)
+pub enum TextObject {
+    Word
+    BigWord
+    Paren
+    Bracket
+    Brace
+    Angle
+    DoubleQuote
+    SingleQuote
+    Backtick
+    Paragraph
+}
+
+/// The object a key names after `i` or `a`.
+pub fn TextObject.from_char(c: u32) -> Option<TextObject> {
+    if c >= 128 { return .None }
+    match c.to_u8() {
+        'w' => .Some(.Word)
+        'W' => .Some(.BigWord)
+        '(' | ')' | 'b' => .Some(.Paren)
+        '[' | ']' => .Some(.Bracket)
+        '{' | '}' | 'B' => .Some(.Brace)
+        '<' | '>' => .Some(.Angle)
+        '"' => .Some(.DoubleQuote)
+        '\'' => .Some(.SingleQuote)
+        '`' => .Some(.Backtick)
+        'p' => .Some(.Paragraph)
+        _ => .None
+    }
+}
+
+// ----- characters -----
+
+/// The character that starts at `at`, `NO_CHAR` at the end.
+pub fn char_at(t: str, at: u64) -> u32 {
+    if at >= t.len() { return NO_CHAR }
+    let b: u8 = t.byte(at)
+    if b < 128 { b.to_u32() } else { std.text.scalar_at(t, at) }
+}
+
+priv fn md_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+
+priv fn md_space(c: u32) -> bool {
+    if c < 128 { return c == 32 || (c >= 9 && c <= 13) }
+    c != NO_CHAR && std.text.is_whitespace(std.text.Char(c))
+}
+
+priv const MD_WORD: u8 = 0
+priv const MD_PUNCT: u8 = 1
+priv const MD_SPACE: u8 = 2
+priv const MD_NONE: u8 = 3
+
+/// Whether a character belongs to a word, to punctuation or to neither. To the big-word motions,
+/// everything that isn't a space is a word.
+priv fn md_class(c: u32, big: bool) -> u8 {
+    if c == NO_CHAR { return MD_NONE }
+    if md_space(c) { return MD_SPACE }
+    if big || c == 95 { return MD_WORD }
+    let word = if c < 128 { std.text.is_ascii_alnum(c.to_u8()) } else { std.text.is_alphanumeric(std.text.Char(c)) }
+    if word { MD_WORD } else { MD_PUNCT }
+}
+
+pub fn next_char(t: str, at: u64) -> u64 {
+    let c = char_at(t, at)
+    if c == NO_CHAR { at } else { at + md_len(c) }
+}
+
+pub fn prev_char(t: str, at: u64) -> u64 {
+    let end = if at < t.len() { at } else { t.len() }
+    if end == 0 { return 0 }
+    let i = end - 1
+    while i > 0 && t.byte(i) & 0xc0 == 0x80 { i -= 1 }
+    i
+}
+
+/// The next character, staying put at a line's end.
+pub fn next_char_in_line(t: str, at: u64) -> u64 { if char_at(t, at) == 10 { at } else { next_char(t, at) } }
+
+/// The character before, staying put at a line's start.
+pub fn prev_char_in_line(t: str, at: u64) -> u64 {
+    let prev = prev_char(t, at)
+    if prev == at || char_at(t, prev) == 10 { at } else { prev }
+}
+
+/// Steps back when the cursor would sit past the end of its line.
+priv fn md_onto_line(t: str, at: u64) -> u64 {
+    let c = char_at(t, at)
+    if c == 10 || c == NO_CHAR { prev_char_in_line(t, at) } else { at }
+}
+
+// ----- lines -----
+
+pub fn line_start(t: str, at: u64) -> u64 {
+    let b: [u8] = t
+    let i = if at < b.len() { at } else { b.len() }
+    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+/// Where a line's text ends: at its newline, or the end of the text.
+pub fn line_end(t: str, at: u64) -> u64 {
+    let b: [u8] = t
+    if at >= b.len() { return b.len() }
+    std.bytes.find_byte(b, at, b.len(), '\n')
+}
+
+/// The start of a line by its number from 0, the last line for one past the end.
+pub fn line_start_of_row(t: str, row: u64) -> u64 {
+    let start: u64 = 0
+    let left = row
+    while left > 0 {
+        let end = line_end(t, start)
+        if end >= t.len() { return line_start(t, t.len()) }
+        start = end + 1
+        left -= 1
+    }
+    start
+}
+
+/// Which line, from 0, an offset is on.
+pub fn row_of(t: str, at: u64) -> u64 {
+    let b: [u8] = t
+    std.bytes.count_byte(b[..if at < b.len() { at } else { b.len() }], '\n')
+}
+
+/// The first character of a line that isn't a space, or its last when they all are.
+pub fn first_non_blank(t: str, start: u64) -> u64 {
+    let end = line_end(t, start)
+    let i = start
+    while i < end {
+        if !md_space(char_at(t, i)) { return i }
+        i = next_char(t, i)
+    }
+    md_max(prev_char_in_line(t, end), start)
+}
+
+/// Where the spaces and tabs a line starts with end.
+priv fn md_indent_end(t: str, start: u64) -> u64 {
+    let i = start
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// Whole lines from the one holding `a` to the one holding `b`, with the last one's newline when
+/// it has one.
+pub fn line_span(t: str, a: u64, b: u64) -> Span {
+    let end = line_end(t, md_max(a, b))
+    Span { from: line_start(t, md_min(a, b)), to: if end < t.len() { end + 1 } else { end } }
+}
+
+/// Whether a span is whole lines: from a line's start through its newline, or to the end of the
+/// text.
+pub fn is_whole_lines(t: str, s: Span) -> bool {
+    !s.is_empty() && s.from == line_start(t, s.from) && (s.to >= t.len() || t.byte(s.to - 1) == '\n')
+}
+
+priv fn md_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn md_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// A character-wise selection holds the character under the cursor at either end.
+priv fn md_visual_span(t: str, anchor: u64, cursor: u64) -> Span {
+    if cursor >= anchor { Span { from: anchor, to: next_char(t, cursor) } } else { Span { from: cursor, to: next_char(t, anchor) } }
+}
+
+/// Where `from..to` ends without the spaces at its end, newlines kept.
+priv fn md_trim_end(t: str, from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from {
+        let prev = prev_char(t, end)
+        let c = char_at(t, prev)
+        if !md_space(c) || c == 10 { break }
+        end = prev
+    }
+    end
+}
+
+// ----- motions -----
+
+/// Whether an operator over this motion includes the character it ends on, the way `e` and `$` do
+/// and `w` and `l` don't.
+pub fn Motion.inclusive(m: Motion) -> bool {
+    match m {
+        .WordEnd | .BigWordEnd | .LineEnd | .MatchBracket => true
+        .Find { kind, .. } => kind is .Forward | .TillForward
+        _ => false
+    }
+}
+
+/// Whether an operator over this motion works on whole lines.
+pub fn Motion.linewise(m: Motion) -> bool { m is .Up | .Down | .DocEnd }
+
+/// Helix selects what word and find motions move over; the rest move.
+pub fn Motion.selects_in_helix(m: Motion) -> bool {
+    match m {
+        .WordForward | .WordBack | .WordEnd | .BigWordForward | .BigWordBack | .BigWordEnd => true
+        .Find { .. } => true
+        _ => false
+    }
+}
+
+/// Where one step of a motion leads. `column` is the one `j` and `k` keep to, counted in
+/// characters. Searches aren't steps; `search_from` does them.
+pub fn Motion.step(m: Motion, t: str, at: u64, column: u64) -> u64 {
+    match m {
+        .Left => prev_char_in_line(t, at)
+        .Right => next_char_in_line(t, at)
+        .Up => {
+            let start = line_start(t, at)
+            if start == 0 { at } else { md_column(t, line_start(t, start - 1), column) }
+        }
+        .Down => {
+            let end = line_end(t, at)
+            if end >= t.len() { at } else { md_column(t, end + 1, column) }
+        }
+        .WordForward => md_word_forward(t, at, false)
+        .WordBack => md_word_back(t, at, false)
+        .WordEnd => md_word_end(t, at, false)
+        .BigWordForward => md_word_forward(t, at, true)
+        .BigWordBack => md_word_back(t, at, true)
+        .BigWordEnd => md_word_end(t, at, true)
+        .LineStart => line_start(t, at)
+        .LineEnd => md_max(prev_char_in_line(t, line_end(t, at)), line_start(t, at))
+        .FirstNonBlank => first_non_blank(t, line_start(t, at))
+        .ParagraphBack => md_paragraph_back(t, at)
+        .ParagraphForward => md_paragraph_forward(t, at)
+        .DocEnd => first_non_blank(t, line_start(t, t.len()))
+        .MatchBracket => match_bracket(t, at) ?? at
+        .Find { kind, c } => find_char(t, at, kind, c) ?? at
+        .SearchNext | .SearchPrev => at
+    }
+}
+
+/// The character `column` characters into a line, or its last.
+priv fn md_column(t: str, start: u64, column: u64) -> u64 {
+    let end = line_end(t, start)
+    let i = start
+    let left = column
+    while i < end && left > 0 {
+        i = next_char(t, i)
+        left -= 1
+    }
+    if i < end { i } else { md_max(prev_char_in_line(t, end), start) }
+}
+
+priv fn md_word_forward(t: str, at: u64, big: bool) -> u64 {
+    let i = at
+    let kind = md_class(char_at(t, i), big)
+    if kind == MD_NONE { return i }
+    if kind != MD_SPACE { while md_class(char_at(t, i), big) == kind { i = next_char(t, i) } }
+    while md_space(char_at(t, i)) { i = next_char(t, i) }
+    i
+}
+
+/// The first character of the run of one class that ends at `at`.
+priv fn md_run_start(t: str, at: u64, big: bool, in_line: bool) -> u64 {
+    let i = at
+    let kind = md_class(char_at(t, i), big)
+    while i > 0 {
+        let prev = prev_char(t, i)
+        let c = char_at(t, prev)
+        if md_class(c, big) != kind || (in_line && c == 10) { break }
+        i = prev
+    }
+    i
+}
+
+/// The last character of the run of one class that starts at `at`.
+priv fn md_run_end(t: str, at: u64, big: bool) -> u64 {
+    let i = at
+    let kind = md_class(char_at(t, i), big)
+    loop {
+        let next = next_char(t, i)
+        if next == i || md_class(char_at(t, next), big) != kind { break }
+        i = next
+    }
+    i
+}
+
+priv fn md_word_back(t: str, at: u64, big: bool) -> u64 {
+    let i = prev_char(t, at)
+    while i > 0 && md_space(char_at(t, i)) { i = prev_char(t, i) }
+    if i >= t.len() || md_space(char_at(t, i)) { return if i >= t.len() { 0 } else { i } }
+    md_run_start(t, i, big, false)
+}
+
+priv fn md_word_end(t: str, at: u64, big: bool) -> u64 {
+    let i = next_char(t, at)
+    while md_space(char_at(t, i)) { i = next_char(t, i) }
+    if i >= t.len() { return prev_char(t, t.len()) }
+    md_run_end(t, i, big)
+}
+
+/// Whether two neighbouring characters belong to different words.
+priv fn md_boundary(t: str, a: u64, b: u64, big: bool) -> bool {
+    let x = char_at(t, a)
+    let y = char_at(t, b)
+    x == NO_CHAR || y == NO_CHAR || x == 10 || y == 10 || md_class(x, big) != md_class(y, big)
+}
+
+/// What one Helix word or find motion selects, and the character the cursor ends on.
+@derive(Copy, Eq)
+pub struct HelixStep { pub span: Span, pub head: u64 }
+
+/// One Helix word or find motion from the character under the cursor.
+pub fn helix_step(t: str, head: u64, m: Motion) -> Option<HelixStep> {
+    let big = m is .BigWordForward | .BigWordBack | .BigWordEnd
+    match m {
+        .WordForward | .BigWordForward => {
+            let start = md_helix_start(t, head, big)
+            let end = md_word_forward(t, start, big)
+            if end > start { .Some(HelixStep { span: Span { from: start, to: end }, head: prev_char(t, end) }) } else { .None }
+        }
+        .WordEnd | .BigWordEnd => {
+            let start = md_helix_start(t, head, big)
+            let i = start
+            while md_space(char_at(t, i)) { i = next_char(t, i) }
+            if i >= t.len() { return .None }
+            let end = md_run_end(t, i, big)
+            .Some(HelixStep { span: Span { from: start, to: next_char(t, end) }, head: end })
+        }
+        .WordBack | .BigWordBack => {
+            if head == 0 { return .None }
+            // Already at the start of a word: the selection starts on the one before.
+            let prev = prev_char(t, head)
+            let last = if md_boundary(t, prev, head, big) { prev } else { head }
+            let i = last
+            while i > 0 && md_space(char_at(t, i)) { i = prev_char(t, i) }
+            if i < t.len() { i = md_run_start(t, i, big, true) }
+            .Some(HelixStep { span: Span { from: i, to: next_char(t, last) }, head: i })
+        }
+        .Find { kind, c } => {
+            let to = find_char(t, head, kind, c)?
+            let span = if kind is .Forward | .TillForward { Span { from: head, to: next_char(t, to) } } else { Span { from: to, to: next_char(t, head) } }
+            .Some(HelixStep { span, head: to })
+        }
+        _ => .None
+    }
+}
+
+/// Already at the end of a word: the selection starts on the next.
+priv fn md_helix_start(t: str, head: u64, big: bool) -> u64 {
+    let next = next_char(t, head)
+    if next < t.len() && md_boundary(t, head, next, big) { next } else { head }
+}
+
+priv fn md_blank_line(t: str, start: u64) -> bool {
+    let end = line_end(t, start)
+    let i = start
+    while i < end {
+        if !md_space(char_at(t, i)) { return false }
+        i = next_char(t, i)
+    }
+    true
+}
+
+/// `}`: the next blank line, or the end.
+priv fn md_paragraph_forward(t: str, at: u64) -> u64 {
+    let start = line_start(t, at)
+    // Skip the blank lines the cursor is on.
+    while start < t.len() && md_blank_line(t, start) {
+        let end = line_end(t, start)
+        if end >= t.len() { return prev_char(t, t.len()) }
+        start = end + 1
+    }
+    loop {
+        let end = line_end(t, start)
+        if end >= t.len() { return prev_char(t, t.len()) }
+        start = end + 1
+        if md_blank_line(t, start) { return start }
+    }
+}
+
+/// `{`: the previous blank line, or the start.
+priv fn md_paragraph_back(t: str, at: u64) -> u64 {
+    let start = line_start(t, at)
+    while start > 0 && md_blank_line(t, start) { start = line_start(t, start - 1) }
+    while start > 0 {
+        start = line_start(t, start - 1)
+        if md_blank_line(t, start) { return start }
+    }
+    0
+}
+
+priv fn md_closes(open: u8) -> u8 {
+    match open {
+        '(' => ')'
+        '[' => ']'
+        '{' => '}'
+        _ => '>'
+    }
+}
+
+/// The bracket that closes the one at `at`.
+priv fn md_close_of(t: str, at: u64, open: u8, close: u8) -> Option<u64> {
+    let b: [u8] = t
+    let depth: u64 = 0
+    for i in at..b.len() {
+        if b[i] == open {
+            depth += 1
+        } else if b[i] == close {
+            if depth <= 1 { return .Some(i) }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// The other half of the bracket under the cursor, or of the next one on the line.
+pub fn match_bracket(t: str, at: u64) -> Option<u64> {
+    let b: [u8] = t
+    let end = line_end(t, at)
+    let i = at
+    while i < end && !(b[i] is '(' | ')' | '[' | ']' | '{' | '}') { i += 1 }
+    if i >= end { return .None }
+    let c: u8 = b[i]
+    if c is '(' | '[' | '{' { return md_close_of(t, i, c, md_closes(c)) }
+    let open: u8 = if c == ')' { '(' } else if c == ']' { '[' } else { '{' }
+    let depth: u64 = 0
+    let j = i + 1
+    while j > 0 {
+        j -= 1
+        if b[j] == c {
+            depth += 1
+        } else if b[j] == open {
+            if depth <= 1 { return .Some(j) }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// Where `f`, `F`, `t` or `T` leads on the cursor's line. A `t` or `T` that wouldn't move, the
+/// character being right next to the cursor, goes on to the next one, so `;` keeps going.
+pub fn find_char(t: str, at: u64, kind: FindKind, c: u32) -> Option<u64> {
+    if kind is .Forward | .TillForward {
+        let end = line_end(t, at)
+        let i = next_char(t, at)
+        while i < end {
+            if char_at(t, i) == c {
+                if kind is .Forward { return .Some(i) }
+                let till = prev_char(t, i)
+                if till != at { return .Some(till) }
+            }
+            i = next_char(t, i)
+        }
+        return .None
+    }
+    let start = line_start(t, at)
+    let i = at
+    while i > start {
+        i = prev_char(t, i)
+        if char_at(t, i) == c {
+            if kind is .Back { return .Some(i) }
+            let till = next_char(t, i)
+            if till != at { return .Some(till) }
+        }
+    }
+    .None
+}
+
+// ----- searches -----
+
+/// Whether `needle`, in lower case already, is at `at`, ignoring case.
+priv fn md_matches_fold(t: str, at: u64, needle: str) -> bool {
+    let i = at
+    let j: u64 = 0
+    while j < needle.len() {
+        let c = char_at(t, i)
+        if c == NO_CHAR { return false }
+        let n = char_at(needle, j)
+        let same = if c < 128 { std.text.ascii_lower(c.to_u8()).to_u32() == n } else { std.text.lower_char(std.text.Char(c)) == n }
+        if !same { return false }
+        i += md_len(c)
+        j += md_len(n)
+    }
+    true
+}
+
+/// The first match at or after `from`.
+priv fn md_find_fold(t: str, needle: str, from: u64) -> Option<u64> {
+    if std.text.is_ascii(needle) { return (try t.find_fold_from(needle, from)).ok() }
+    let i = from
+    while i < t.len() {
+        if md_matches_fold(t, i, needle) { return .Some(i) }
+        i = next_char(t, i)
+    }
+    .None
+}
+
+/// The last match that ends at or before `to`.
+priv fn md_rfind_fold(t: str, needle: str, to: u64) -> Option<u64> {
+    if needle.len() > to { return .None }
+    let b: [u8] = t
+    let first: u8 = needle.byte(0)
+    let i = to - needle.len() + 1
+    while i > 0 {
+        i -= 1
+        let c: u8 = b[i]
+        if c & 0xc0 == 0x80 { continue }
+        if (c >= 128 || std.text.ascii_lower(c) == first) && md_matches_fold(t, i, needle) { return .Some(i) }
+    }
+    .None
+}
+
+/// The next match from the cursor, ignoring case and wrapping around the ends of the text.
+pub fn search_from(t: str, at: u64, needle: str, forward: bool) -> Option<u64> {
+    let low = std.text.lower(needle)
+    if low == "" { return .None }
+    if forward {
+        let hit = md_find_fold(t, low, next_char(t, at))
+        if hit is .Some(_) { hit } else { md_find_fold(t, low, 0) }
+    } else {
+        let hit = md_rfind_fold(t, low, at)
+        if hit is .Some(_) { hit } else { md_rfind_fold(t, low, t.len()) }
+    }
+}
+
+/// `count` searches one after the other. Going around the whole text twice only repeats the first
+/// round, so however large the count, the text is read about twice.
+priv fn md_search_times(t: str, at: u64, needle: str, forward: bool, count: u64) -> u64 {
+    let hit = at
+    let first: Option<u64> = .None
+    let left = count
+    let taken: u64 = 0
+    while left > 0 {
+        let next = search_from(t, hit, needle, forward) ?? hit
+        if next == hit { break }
+        hit = next
+        left -= 1
+        if first is .Some(f) && f == hit { left = left % taken }
+        if first is .None { first = .Some(hit) }
+        taken += 1
+    }
+    hit
+}
+
+// ----- text objects -----
+
+/// The range a text object covers around the cursor: `inner` for `i`, otherwise `a`.
+pub fn object_span(t: str, at: u64, object: TextObject, inner: bool) -> Option<Span> {
+    match object {
+        .Word => md_word_object(t, at, false, inner)
+        .BigWord => md_word_object(t, at, true, inner)
+        .Paren => md_pair_object(t, at, '(', inner)
+        .Bracket => md_pair_object(t, at, '[', inner)
+        .Brace => md_pair_object(t, at, '{', inner)
+        .Angle => md_pair_object(t, at, '<', inner)
+        .DoubleQuote => md_quote_object(t, at, '"', inner)
+        .SingleQuote => md_quote_object(t, at, '\'', inner)
+        .Backtick => md_quote_object(t, at, '`', inner)
+        .Paragraph => md_paragraph_object(t, at, inner)
+    }
+}
+
+priv fn md_word_object(t: str, at: u64, big: bool, inner: bool) -> Option<Span> {
+    let kind = md_class(char_at(t, at), big)
+    if kind == MD_NONE { return .None }
+    let start = md_run_start(t, at, big, true)
+    let end = at
+    while md_class(char_at(t, end), big) == kind && char_at(t, end) != 10 { end = next_char(t, end) }
+    if inner { return .Some(Span { from: start, to: end }) }
+    // `aw` takes the spaces after, or before if there are none.
+    let after = md_indent_end(t, end)
+    if after > end { return .Some(Span { from: start, to: after }) }
+    while start > 0 && (t.byte(start - 1) == ' ' || t.byte(start - 1) == '\t') { start -= 1 }
+    .Some(Span { from: start, to: end })
+}
+
+/// The innermost pair around the cursor, counting nesting.
+priv fn md_pair_object(t: str, at: u64, open: u8, inner: bool) -> Option<Span> {
+    let b: [u8] = t
+    if b.len() == 0 { return .None }
+    let close = md_closes(open)
+    let i = md_min(at, b.len() - 1) + 1
+    let depth: u64 = 0
+    while i > 0 {
+        i -= 1
+        if b[i] == close && i != at {
+            depth += 1
+        } else if b[i] == open {
+            if depth == 0 {
+                let end = md_close_of(t, i, open, close)?
+                return .Some(if inner { Span { from: i + 1, to: end } } else { Span { from: i, to: end + 1 } })
+            }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// The quotes of the cursor's line are taken in pairs from its start: the pair the cursor is in,
+/// or the next one.
+priv fn md_quote_object(t: str, at: u64, quote: u8, inner: bool) -> Option<Span> {
+    let b: [u8] = t
+    let end = line_end(t, at)
+    let i = line_start(t, at)
+    loop {
+        let a = std.bytes.find_byte(b, i, end, quote)
+        if a >= end { return .None }
+        let z = std.bytes.find_byte(b, a + 1, end, quote)
+        if z >= end { return .None }
+        if at <= z { return .Some(if inner { Span { from: a + 1, to: z } } else { Span { from: a, to: z + 1 } }) }
+        i = z + 1
+    }
+}
+
+priv fn md_paragraph_object(t: str, at: u64, inner: bool) -> Option<Span> {
+    let start = line_start(t, at)
+    if md_blank_line(t, start) { return .None }
+    while start > 0 {
+        let prev = line_start(t, start - 1)
+        if md_blank_line(t, prev) { break }
+        start = prev
+    }
+    let end = line_end(t, at)
+    while end < t.len() && !md_blank_line(t, end + 1) { end = line_end(t, end + 1) }
+    if end < t.len() { end += 1 }
+    if !inner {
+        // `ap` takes the blank lines after it.
+        while end < t.len() && md_blank_line(t, end) { end = line_span(t, end, end).to }
+    }
+    .Some(Span { from: start, to: end })
+}

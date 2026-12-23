@@ -1,0 +1,171 @@
+/// Notebooks as they are kept on disk, apart from the window that edits them, so the MCP server
+/// can read, add to and run them too. Each is a JSON file per connection,
+/// `notebooks/<connection>/<id>.json`: its cells, and each cell's last runs with their rows.
+namespace store
+
+/// Runs kept per cell.
+pub const MAX_RUNS: u64 = 20
+/// Rows kept per run, on disk and for diffs. The app's grid shows the whole result until it
+/// restarts.
+pub const MAX_ROWS: u64 = 200
+
+/// One execution of a cell, and what came back.
+@derive(Eq, std.Json)
+pub struct Run {
+    pub sql: str
+    /// Seconds since the Unix epoch.
+    pub at: u64
+    pub elapsed_us: u64
+    pub columns: Vec<str> = []
+    /// At most `MAX_ROWS` rows.
+    pub rows: Vec<Vec<Option<str>>> = []
+    /// How many rows the query returned, which may be more than are kept.
+    pub total_rows: u64 = 0
+    pub affected: Option<u64> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn Run.of(sql: str, at: u64, r: db.QueryResult) -> Run {
+    let rows: Vec<Vec<Option<str>>> = []
+    for row in r.rows { if rows.len() < MAX_ROWS { rows.push(row.to_vec()) } }
+    Run { sql: sql.clone(), at, elapsed_us: r.elapsed_us, columns: r.columns.clone(), rows, total_rows: r.rows.len(), affected: r.affected }
+}
+
+pub fn Run.failed(sql: str, at: u64, why: str) -> Run { Run { sql: sql.clone(), at, elapsed_us: 0, error: .Some(why.clone()) } }
+
+/// `12 rows`, `3 affected` or `Error`, for a status line.
+pub fn Run.summary(r: Run) -> str {
+    if r.error is .Some(_) { return "Error" }
+    match r.affected { .Some(n) => "$n affected", .None => "${r.total_rows} rows" }
+}
+
+/// The first line that says something, at most `max` characters of it, and whether that is all.
+pub fn headline(text: str, max: u64) -> (str, bool) {
+    let line = ""
+    let more = false
+    for l in text.lines() {
+        if l.trim() == "" { continue }
+        if line != "" { more = true; break }
+        line = l.trim()
+    }
+    let kept = ""
+    let count: u64 = 0
+    for c in line.chars() {
+        if count == max { return (kept, false) }
+        kept.push_char(c)
+        count += 1
+    }
+    (kept, !more)
+}
+
+pub fn Run.first_line(r: Run) -> str {
+    let (line, _) = headline(r.sql, 90)
+    if r.sql.trim().starts_with(line) && headline(r.sql, 91).0 != line { "$line…" } else { line }
+}
+
+@derive(Eq, std.Json)
+pub struct Cell {
+    pub sql: str
+    /// Oldest first, at most `MAX_RUNS`.
+    pub runs: Vec<Run> = []
+}
+
+/// Keeps a run, dropping the oldest past `MAX_RUNS`.
+pub fn Cell.push_run(mut c: Cell, move run: Run) {
+    c.runs.push(run)
+    if c.runs.len() > MAX_RUNS { c.runs.drop_front(1) }
+}
+
+@derive(Eq, std.Json)
+pub struct Notebook {
+    pub name: str = ""
+    pub cells: Vec<Cell> = []
+}
+
+/// A notebook on disk: its file's name and the name inside.
+@derive(Eq)
+pub struct NotebookInfo { pub id: str, pub name: str }
+
+/// The folder a connection's notebooks live in.
+pub fn notebook_dir(connection: str) -> Option<str> needs { base.C, base.Sys } {
+    let dir = base.config_dir()?
+    .Some("$dir/notebooks/$connection")
+}
+
+/// The connection's notebooks, by name.
+pub fn notebooks(connection: str) -> Vec<NotebookInfo> needs { base.C, base.Sys } {
+    let out: Vec<NotebookInfo> = []
+    let .Some(dir) = notebook_dir(connection) else { return out }
+    for id in base.stems(dir, "json") {
+        let name = id.clone()
+        if (try load_notebook(connection, id)) is .Ok(n) && n.name != "" { name = n.name.clone() }
+        out.push(NotebookInfo { id: id.clone(), name })
+    }
+    out.sort_by({ (a: NotebookInfo, b: NotebookInfo) -> Ordering => std.text.cmp(std.text.lower(a.name), std.text.lower(b.name)) })
+    out
+}
+
+/// A new, unused notebook id: the time in milliseconds, in hex.
+pub fn new_notebook_id() -> str needs { base.C } {
+    let out: Vec<u8> = []
+    out.push_hex(base.C.unique_ms(), 11, std.enc.Case.Lower)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn load_notebook(connection: str, id: str) -> Notebook needs { base.C, base.Sys } fails { base.Fault } {
+    let .Some(dir) = notebook_dir(connection) else { fail base.Fault { msg: "no config directory" } }
+    let path = "$dir/$id.json"
+    let .Some(text) = base.read_text(path) else { fail base.Fault { msg: "no notebook $id" } }
+    match (try std.json.decode<Notebook>(text)) {
+        .Ok(n) => n.clone()
+        .Err(b) => fail json_fault(b).context("couldn't read $path")
+    }
+}
+
+pub fn save_notebook(connection: str, id: str, n: Notebook) needs { base.C, base.Sys } fails { base.Fault } {
+    let .Some(dir) = notebook_dir(connection) else { fail base.Fault { msg: "no config directory" } }
+    base.write_file("$dir/$id.json", std.json.encode(n))?
+}
+
+/// A connection's notebook by id, or by name ignoring case.
+pub fn find_notebook(connection: str, wanted: str) -> NotebookInfo needs { base.C, base.Sys } fails { base.Fault } {
+    let all = notebooks(connection)
+    for n in all { if n.id == wanted { return n.clone() } }
+    let named: Vec<NotebookInfo> = [n.clone() for n in all if std.text.lower(n.name) == std.text.lower(wanted)]
+    if named.len() == 0 { fail base.Fault { msg: "no notebook “$wanted” on this connection" } }
+    if named.len() > 1 { fail base.Fault { msg: "several notebooks are named “$wanted”; use the id" } }
+    named[0].clone()
+}
+
+/// Rows that differ between two runs, compared as whole rows of text.
+pub struct Diff {
+    pub added: Vec<Vec<Option<str>>> = []
+    pub removed: Vec<Vec<Option<str>>> = []
+    pub unchanged: u64 = 0
+    pub columns_changed: bool = false
+}
+
+/// A row as one text, so that rows can be counted. A value's length comes first, so no two
+/// different rows look the same.
+priv fn row_key(row: Vec<Option<str>>) -> str {
+    let out = ""
+    for v in row { match v { .Some(text) => out.push("${text.len()}:$text"), .None => out.push("-") } }
+    out
+}
+
+pub fn diff(old: Run, new: Run) -> Diff {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for row in old.rows { let k = row_key(row); counts.insert(k.clone(), (counts.lookup_str(k) ?? 0) + 1) }
+    let d = Diff { columns_changed: old.columns != new.columns }
+    for row in new.rows {
+        let k = row_key(row)
+        let left = counts.lookup_str(k) ?? 0
+        if left > 0 { counts.insert(k, left - 1); d.unchanged += 1 } else { d.added.push(row.clone()) }
+    }
+    for row in old.rows {
+        let k = row_key(row)
+        let left = counts.lookup_str(k) ?? 0
+        if left > 0 { counts.insert(k, left - 1); d.removed.push(row.clone()) }
+    }
+    d
+}

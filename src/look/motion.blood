@@ -1,0 +1,50 @@
+/// How things move: what appears fades in, what opens slides, and what waits breathes. All of it
+/// holds still when the desktop asks for little motion (`Look.still`, which `app` also gives the
+/// window as `ui.MotionPref`). The kit moves things by springs, so the times are when one has
+/// settled.
+namespace look
+
+/// Something arriving.
+pub const ENTER: ui.motion.Spring = ui.motion.Spring { duration: 0.16, bounce: 0.0 }
+/// Something opening or closing: a panel's width, a list.
+pub const SLIDE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 } }
+/// How long a changed cell stays lit, in milliseconds.
+pub const FLASH_MS: u64 = 700
+priv const PULSE_NS: u64 = 1_200_000_000
+
+/// What the window declares, for the kit's own springs and fades.
+pub fn Look.motion(l: Look) -> ui.MotionPref { if l.still { .Instant } else { .Full } }
+
+/// The style of something that fades in and rises a little the first time it is drawn under its
+/// key: an error, a message. Key it by what it says, and a new one arrives where the same one stays.
+pub fn enter(s: ui.Style) -> ui.Style { ui.Style { fade_enter: true, enter_dy: 4.0, transition: .Curve(ENTER), ..s } }
+
+/// The same without the rise, for a whole view.
+pub fn fade_in(s: ui.Style) -> ui.Style { ui.Style { fade_enter: true, transition: .Curve(ENTER), ..s } }
+
+/// How far something is open, 0 to 1, on its way there after `open` changes. Multiply a width or
+/// an opacity by it, and stop drawing the thing at 0. Named within the container it is called in.
+pub fn slide<Msg>(mut v: ui.View<Msg>, name: str, open: bool) -> f32 { v.spring(name, if open { 1.0 } else { 0.0 }, SLIDE) }
+
+/// How strongly something that changed `ms` ago is still lit, 1 down to 0. Whoever draws it asks
+/// for the next frame with `Cmds.after`.
+pub fn Look.flash(l: Look, ms: u64) -> f32 {
+    if l.still || ms >= FLASH_MS { return 0.0 }
+    let left = 1.0 - ms.to_f32() / FLASH_MS.to_f32()
+    left * left * left
+}
+
+/// An icon that breathes between a third and all of its strength while something is under way.
+/// `ground` is what lies behind it. It costs no work of ours: the kit moves it on its own.
+pub fn Look.pulse<Msg>(l: Look, mut v: ui.View<Msg>, key: str, name: str, size: f32, c: theme.Color, ground: theme.Color) {
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        l.icon(mut v, "icon", name, size, c)
+        if l.still { return }
+        // The kit can only breathe a stroke, so one of the ground's colour comes and goes over it.
+        v.canvas("veil", ui.Size { w: size, h: size }) { mut p, _ =>
+            p.line(ui.canvas.Pt.new(0.0, size / 2.0), ui.canvas.Pt.new(size, size / 2.0), ui.canvas.StrokeStyle {
+                width: size + 1.0, ink: tint(ground.opacity(0.65)), drift: .Breathe { period_ns: PULSE_NS, low: 0.0 }
+            })
+        }
+    }
+}

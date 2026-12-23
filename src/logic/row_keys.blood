@@ -1,0 +1,51 @@
+/// Key columns the user chose for tables that have no key of their own, from
+/// `workspace/row_keys.rs`. They are kept in `row_keys.json` in the config directory, by
+/// connection and table, so they apply every time the table opens.
+namespace logic
+
+priv fn rk_table(r: db.Relation) -> str {
+    match r.schema { .Some(schema) => "$schema.${r.name}", .None => r.name.clone() }
+}
+
+/// What the file holds, or nothing when it can't be read.
+priv fn rk_load(path: str) -> Map<str, Map<str, Vec<str>>> needs { base.C, base.Sys } {
+    let text = base.read_text(path) ?? "{}"
+    (try std.json.decode<Map<str, Map<str, Vec<str>>>>(text)).ok() ?? Map.new()
+}
+
+/// The columns chosen for a table, if any were.
+pub fn chosen_key(connection: str, relation: db.Relation) -> Option<Vec<str>> needs { base.C, base.Sys } {
+    let dir = base.config_dir()?
+    let keys = rk_load("$dir/row_keys.json")
+    let tables = keys.lookup_str(connection)?
+    let columns = tables.lookup_str(rk_table(relation))?
+    if columns.len() == 0 { .None } else { .Some(columns) }
+}
+
+/// Remembers the columns chosen for a table, or forgets them with none.
+pub fn remember_key(connection: str, relation: db.Relation, columns: Vec<str>) needs { base.C, base.Sys } {
+    let .Some(dir) = base.config_dir() else { return }
+    let path = "$dir/row_keys.json"
+    let keys = rk_load(path)
+    let tables = keys.lookup_str(connection) ?? Map.new()
+    if columns.len() == 0 { let _ = tables.remove(rk_table(relation)) } else { tables.insert(rk_table(relation), columns.clone()) }
+    keys.insert(connection.clone(), tables)
+    if (try base.write_file(path, rk_text(keys))) is .Err(e) { base.log(.Warn, "couldn't save the chosen key columns: ${e.msg}") }
+}
+
+/// The file's text, its names in order so that it reads and compares well. Connections with
+/// nothing left are dropped.
+priv fn rk_text(keys: Map<str, Map<str, Vec<str>>>) -> str {
+    let out: Map<str, Map<str, Vec<str>>> = Map.new()
+    let ids = keys.keys()
+    ids.sort()
+    for id in ids {
+        let from = keys.lookup_str(id) ?? Map.new()
+        let names = from.keys()
+        names.sort()
+        let tables: Map<str, Vec<str>> = Map.new()
+        for name in names { tables.insert(name.clone(), from.lookup_str(name) ?? []) }
+        if tables.len() > 0 { out.insert(id.clone(), tables) }
+    }
+    std.json.encode_pretty(out)
+}

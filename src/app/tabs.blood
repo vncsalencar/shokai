@@ -1,0 +1,174 @@
+/// A tab of the workspace, whatever is in it: what the docks draw of it, and how the context is
+/// lent to it when something happens.
+namespace app
+
+pub enum Content {
+    /// Lent out for a moment: see `do_to`.
+    Nothing
+    Query { s: query.State }
+    Table { s: table.State }
+    Note { s: note.State }
+    Chart { s: chart.State }
+    /// A panel this version can't open. It says so, and is written back as it was.
+    Lost { kept: Kept }
+}
+pub enum TabMsg { Query { m: query.Msg }, Table { m: table.Msg }, Note { m: note.Msg }, Chart { m: chart.Msg } }
+
+pub struct Tab { pub id: u64, pub what: Content }
+
+/// The connection it is on, by its id.
+pub fn Tab.on(t: Tab) -> str {
+    match t.what { .Nothing | .Lost { .. } => "", .Query { s } => s.on.clone(), .Table { s } => s.on.clone(), .Note { s } => s.on.clone(), .Chart { s } => s.on.clone() }
+}
+pub fn Tab.title(t: Tab) -> str {
+    match t.what { .Nothing => "", .Lost { kept } => kept.name.clone(), .Query { s } => s.title(), .Table { s } => s.title(), .Note { s } => s.title(), .Chart { s } => s.title() }
+}
+pub fn Tab.icon(t: Tab) -> str {
+    match t.what { .Nothing => "", .Lost { .. } => "circle-alert", .Query { s } => s.icon(), .Table { s } => s.icon(), .Note { s } => s.icon(), .Chart { s } => s.icon() }
+}
+pub fn Tab.busy(t: Tab) -> bool {
+    match t.what { .Nothing | .Lost { .. } => false, .Query { s } => s.busy(), .Table { s } => s.busy(), .Note { s } => s.busy(), .Chart { s } => s.busy() }
+}
+pub fn Tab.unsaved(t: Tab) -> Option<logic.Confirmation> {
+    match t.what { .Nothing | .Lost { .. } => .None, .Query { s } => s.unsaved(), .Table { s } => s.unsaved(), .Note { s } => s.unsaved(), .Chart { s } => s.unsaved() }
+}
+pub fn Tab.status(t: Tab, cx: look.Ctx) -> (str, str) {
+    match t.what { .Nothing | .Lost { .. } => ("", ""), .Query { s } => s.status(cx), .Table { s } => s.status(cx), .Note { s } => s.status(cx), .Chart { s } => s.status(cx) }
+}
+/// The lines it adds on top of its group's menu.
+pub fn Tab.menu(t: Tab) -> Vec<look.Item> { match t.what { .Query { s } => s.menu(), .Note { s } => s.menu(), _ => [] } }
+pub fn Tab.is_preview(t: Tab) -> bool { match t.what { .Table { s } => s.is_preview(), _ => false } }
+/// Shows other rows of the table it is on.
+pub fn Tab.show_filtered(mut t: Tab, filters: Vec<db.Filter>, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let id = t.id
+    enter(mut cx, id)
+    match move std.mem.replace(mut t.what, .Nothing) {
+        .Table { s } => { let c = ui.Cmds.new<table.Msg>(); s.show_filtered(filters, mut cx, mut c); look.pass(mut cmds, move c, { move m: table.Msg => .Tab { id, m: .Table { m: move m } } }); t.what = .Table { s } }
+        other => t.what = move other
+    }
+}
+/// The table it shows.
+pub fn Tab.relation(t: Tab) -> Option<(str, db.Relation)> { match t.what { .Table { s } => .Some((s.on.clone(), s.relation.clone())), _ => .None } }
+/// The notebook in it, by its id.
+pub fn Tab.notebook(t: Tab) -> Option<str> { match t.what { .Note { s } => .Some(s.book.id.clone()), _ => .None } }
+
+/// The tab as the layout file keeps it.
+pub fn Tab.kept(t: Tab) -> Kept {
+    match t.what {
+        .Nothing => Kept { name: "", info: "null" }
+        .Lost { kept } => kept.clone()
+        .Query { s } => Kept { name: "query", info: s.info() }
+        .Table { s } => Kept { name: "table", info: s.info() }
+        .Note { s } => Kept { name: "notebook", info: s.info() }
+        .Chart { s } => Kept { name: "diagram", info: s.info() }
+    }
+}
+
+/// The node a tab draws in. It is the same wherever the tab is, so what the kit keeps for it, such
+/// as the focus, outlives a move to another group.
+pub fn tab_node(id: u64) -> ui.Id { ui.key("root").child("page").child("body").child("tab-$id") }
+
+/// Lends the context to a tab.
+pub fn enter(mut cx: look.Ctx, id: u64) {
+    cx.tab = id
+    cx.here = tab_node(id).child("in")
+    cx.over = ui.key("root").child("over")
+}
+
+/// What is done to a tab, whatever is in it.
+pub enum Deed { On { m: TabMsg }, Refresh, Focus, Close }
+
+/// Does something to the tab. What is in it is taken out and put back, since nothing can be
+/// changed inside an enum.
+pub fn Tab.do_to(mut t: Tab, move deed: Deed, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let id = t.id
+    enter(mut cx, id)
+    match move std.mem.replace(mut t.what, .Nothing) {
+        .Nothing => {}
+        .Lost { kept } => t.what = .Lost { kept }
+        .Query { s } => {
+            let c = ui.Cmds.new<query.Msg>()
+            match move deed { .On { m: .Query { m } } => s.on(move m, mut cx, mut c), .Refresh => s.refresh(mut cx, mut c), .Focus => s.focus(mut cx, mut c), .Close => s.close(mut cx), _ => {} }
+            look.pass(mut cmds, move c, { move m: query.Msg => .Tab { id, m: .Query { m: move m } } })
+            t.what = .Query { s }
+        }
+        .Table { s } => {
+            let c = ui.Cmds.new<table.Msg>()
+            match move deed { .On { m: .Table { m } } => s.on(move m, mut cx, mut c), .Refresh => s.refresh(mut cx, mut c), .Focus => s.focus(mut cx, mut c), .Close => s.close(mut cx), _ => {} }
+            look.pass(mut cmds, move c, { move m: table.Msg => .Tab { id, m: .Table { m: move m } } })
+            t.what = .Table { s }
+        }
+        .Note { s } => {
+            let c = ui.Cmds.new<note.Msg>()
+            match move deed { .On { m: .Note { m } } => s.on(move m, mut cx, mut c), .Refresh => s.refresh(mut cx, mut c), .Focus => s.focus(mut cx, mut c), .Close => s.close(mut cx), _ => {} }
+            look.pass(mut cmds, move c, { move m: note.Msg => .Tab { id, m: .Note { m: move m } } })
+            t.what = .Note { s }
+        }
+        .Chart { s } => {
+            let c = ui.Cmds.new<chart.Msg>()
+            match move deed { .On { m: .Chart { m } } => s.on(move m, mut cx, mut c), .Refresh => s.refresh(mut cx, mut c), .Focus => s.focus(mut cx, mut c), .Close => s.close(mut cx), _ => {} }
+            look.pass(mut cmds, move c, { move m: chart.Msg => .Tab { id, m: .Chart { m: move m } } })
+            t.what = .Chart { s }
+        }
+    }
+}
+
+/// Lets the tab hear an answer, which every tab does.
+pub fn Tab.hear(mut t: Tab, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let id = t.id
+    enter(mut cx, id)
+    match move std.mem.replace(mut t.what, .Nothing) {
+        .Nothing => {}
+        .Lost { kept } => t.what = .Lost { kept }
+        .Query { s } => { let c = ui.Cmds.new<query.Msg>(); s.hear(a, mut cx, mut c); look.pass(mut cmds, move c, { move m: query.Msg => .Tab { id, m: .Query { m: move m } } }); t.what = .Query { s } }
+        .Table { s } => { let c = ui.Cmds.new<table.Msg>(); s.hear(a, mut cx, mut c); look.pass(mut cmds, move c, { move m: table.Msg => .Tab { id, m: .Table { m: move m } } }); t.what = .Table { s } }
+        .Note { s } => { let c = ui.Cmds.new<note.Msg>(); s.hear(a, mut cx, mut c); look.pass(mut cmds, move c, { move m: note.Msg => .Tab { id, m: .Note { m: move m } } }); t.what = .Note { s } }
+        .Chart { s } => { let c = ui.Cmds.new<chart.Msg>(); s.hear(a, mut cx, mut c); look.pass(mut cmds, move c, { move m: chart.Msg => .Tab { id, m: .Chart { m: move m } } }); t.what = .Chart { s } }
+    }
+}
+
+/// Makes the tab a layout file describes. Its connection may have left the project since: it goes
+/// to the first one then. A panel that can't be made stays in the file.
+pub fn Tab.restore(id: u64, move kept: Kept, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Tab needs { base.C, base.Sys } {
+    enter(mut cx, id)
+    let on = ""
+    if (try std.json.decode_value_bytes(kept.info, std.json.MAX_DEPTH)) is .Ok(v) { on = str_at(v, "connection") }
+    if cx.link(on) is .None && cx.links.len() > 0 { on = cx.links[0].source.id.clone() }
+    let what: Content = .Nothing
+    match kept.name {
+        "query" => { let c = ui.Cmds.new<query.Msg>(); let got = query.State.restore(on, kept.info, mut cx, mut c); look.pass(mut cmds, move c, { move m: query.Msg => .Tab { id, m: .Query { m: move m } } }); if move got is .Some(s) { what = .Query { s } } }
+        "table" => { let c = ui.Cmds.new<table.Msg>(); let got = table.State.restore(on, kept.info, mut cx, mut c); look.pass(mut cmds, move c, { move m: table.Msg => .Tab { id, m: .Table { m: move m } } }); if move got is .Some(s) { what = .Table { s } } }
+        "notebook" => { let c = ui.Cmds.new<note.Msg>(); let got = note.State.restore(on, kept.info, mut cx, mut c); look.pass(mut cmds, move c, { move m: note.Msg => .Tab { id, m: .Note { m: move m } } }); if move got is .Some(s) { what = .Note { s } } }
+        "diagram" => { let c = ui.Cmds.new<chart.Msg>(); let got = chart.State.restore(on, kept.info, mut cx, mut c); look.pass(mut cmds, move c, { move m: chart.Msg => .Tab { id, m: .Chart { m: move m } } }); if move got is .Some(s) { what = .Chart { s } } }
+        _ => {}
+    }
+    if what is .Nothing { what = .Lost { kept } }
+    Tab { id, what }
+}
+
+/// Draws what is in the tab, in the node `in` of its pane.
+pub fn tab_draw(mut v: ui.View<Msg>, t: Tab, cx: look.Ctx) {
+    let id = t.id
+    match t.what {
+        .Nothing => {}
+        .Lost { kept } => v.col("lost", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("why", "The `${kept.name}` panel type is not registered in PanelRegistry.", v.style(look.ink(cx.look.t.muted_foreground, cx.look.sm())))
+        }
+        .Query { s } => v.scope("in", { move m: query.Msg => .Tab { id, m: .Query { m: move m } } }) { mut v => query.draw(mut v, s, cx) }
+        .Table { s } => v.scope("in", { move m: table.Msg => .Tab { id, m: .Table { m: move m } } }) { mut v => table.draw(mut v, s, cx) }
+        .Note { s } => v.scope("in", { move m: note.Msg => .Tab { id, m: .Note { m: move m } } }) { mut v => note.draw(mut v, s, cx) }
+        .Chart { s } => v.scope("in", { move m: chart.Msg => .Tab { id, m: .Chart { m: move m } } }) { mut v => chart.draw(mut v, s, cx) }
+    }
+}
+
+/// Draws the tab's menus and lists, over the whole window.
+pub fn tab_over(mut v: ui.View<Msg>, t: Tab, cx: look.Ctx) {
+    let id = t.id
+    match t.what {
+        .Nothing | .Lost { .. } => {}
+        .Query { s } => v.scope("over", { move m: query.Msg => .Tab { id, m: .Query { m: move m } } }) { mut v => query.over(mut v, s, cx) }
+        .Table { s } => v.scope("over", { move m: table.Msg => .Tab { id, m: .Table { m: move m } } }) { mut v => table.over(mut v, s, cx) }
+        .Note { s } => v.scope("over", { move m: note.Msg => .Tab { id, m: .Note { m: move m } } }) { mut v => note.over(mut v, s, cx) }
+        .Chart { s } => v.scope("over", { move m: chart.Msg => .Tab { id, m: .Chart { m: move m } } }) { mut v => chart.over(mut v, s, cx) }
+    }
+}

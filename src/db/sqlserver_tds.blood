@@ -1,0 +1,533 @@
+/// TDS, the protocol of SQL Server: messages in packets, answered with a stream of tokens.
+namespace db
+
+/// A connection, and the message being read from it.
+pub struct Tds {
+    net: base.Net = base.Net.none()
+    /// What has come of the message, without the packets' headers, up to `at` already read.
+    buf: Vec<u8> = []
+    at: u64 = 0
+    /// The message's last packet has come.
+    last: bool = true
+    packet: u64 = 4096
+    number: u8 = 0
+    /// The transaction every request names, 0 outside one.
+    transaction: u64 = 0
+    /// The most bytes of a value to keep, for the request being answered.
+    cell: u64 = WHOLE
+    types: Vec<MsType> = []
+    /// The first error the server reported in its answer.
+    failure: Option<base.Fault> = .None
+    /// Where the server says to log in instead.
+    route: Option<Host> = .None
+    /// The server was asked to stop, and whether it said it did.
+    stopping: bool = false
+    stopped: bool = false
+    /// The user asked, rather than the caller having all the rows it wanted.
+    by_user: bool = false
+    /// Whether the user can stop this request.
+    in_flight: bool = false
+    /// When connecting must be done, in microseconds, or 0 once it is.
+    deadline: u64 = 0
+}
+
+const TDS_BATCH: u8 = 1
+const TDS_RPC: u8 = 3
+const TDS_ATTENTION: u8 = 6
+const TDS_TRANSACTION: u8 = 14
+const TDS_LOGIN: u8 = 16
+const TDS_PRELOGIN: u8 = 18
+
+// ---- Packets ------------------------------------------------------------------------------------
+
+/// Gives the next read or write what is left of the time to connect.
+fn Tds.hurry(t: Tds) needs { base.C } fails { base.Fault } {
+    if t.deadline == 0 { return }
+    let now = base.C.now_us()
+    if now >= t.deadline { fail base.Fault { msg: "the server took too long to answer" } }
+    base.C.net_timeout(t.net.id, ((t.deadline - now) / 1000 + 1).to_i32())
+}
+
+fn Tds.send(mut t: Tds, kind: u8, payload: Vec<u8>) needs { base.C } fails { base.Fault } {
+    t.hurry()?
+    t.buf.clear()
+    t.at = 0
+    t.last = false
+    t.stopping = false
+    t.stopped = false
+    t.by_user = false
+    t.failure = .None
+    t.route = .None
+    // The server drops the connection when a TLS record holds more than one packet.
+    let packets = tds_packets(kind, payload, t.packet, mut t.number)
+    let at: u64 = 0
+    while at < packets.len() {
+        let end = if at + t.packet < packets.len() { at + t.packet } else { packets.len() }
+        t.net.send(packets.view_range(at, end))?
+        at = end
+    }
+}
+
+/// A message cut into packets of at most `size` bytes.
+fn tds_packets(kind: u8, payload: Vec<u8>, size: u64, mut number: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(payload.len() + 64)
+    let at: u64 = 0
+    loop {
+        let left = payload.len() - at
+        let part = if left > size - 8 { size - 8 } else { left }
+        number = if number == 255 { 0 } else { number + 1 }
+        out.push(kind)
+        out.push(if part == left { 1 } else { 0 })
+        out.push_u16_be((part + 8).to_u16())
+        out.push_u16_be(0)
+        out.push(number)
+        out.push(0)
+        out.push_bytes(payload.view_range(at, at + part))
+        at += part
+        if at == payload.len() { return out }
+    }
+}
+
+/// Waits for bytes from the server. When the user interrupts the wait, the server is asked to
+/// stop, and its answer to that is waited for instead.
+fn Tds.wait(mut t: Tds, want: u64) needs { base.C } fails { base.Fault } {
+    loop {
+        t.hurry()?
+        match (try t.net.fill(want)) {
+            .Ok(_) => return
+            .Err(e) => {
+                if e.msg != "the query was cancelled" { fail e.clone() }
+                if t.in_flight {
+                    t.by_user = true
+                    t.stop()?
+                }
+            }
+        }
+    }
+}
+
+/// Asks the server to stop what it is running, once.
+fn Tds.stop(mut t: Tds) needs { base.C } fails { base.Fault } {
+    if t.stopping { return }
+    t.stopping = true
+    let number: u8 = 0
+    t.net.send(tds_packets(TDS_ATTENTION, [], t.packet, mut number))?
+}
+
+/// Reads the message's next packet.
+fn Tds.pull(mut t: Tds) needs { base.C } fails { base.Fault } {
+    if t.last { fail base.Fault { msg: "the server's answer ended too early" } }
+    if t.at == t.buf.len() {
+        t.buf.clear()
+        t.at = 0
+    } else if t.at > 65_536 {
+        t.buf.drop_front(t.at)
+        t.at = 0
+    }
+    t.wait(8)?
+    let _ = t.net.u8()?
+    let status = t.net.u8()?
+    let len = t.net.be(2)?
+    t.net.skip(4)?
+    if len < 8 { fail base.Fault { msg: "the server sent a packet of $len bytes" } }
+    t.wait(len - 8)?
+    t.buf.push_bytes(t.net.peek(len - 8))
+    t.net.skip(len - 8)?
+    t.last = status & 1 != 0
+}
+
+/// Waits for the whole message, which `buf` then holds.
+fn Tds.whole(mut t: Tds) needs { base.C } fails { base.Fault } { while !t.last { t.pull()? } }
+
+/// Whether the message goes on.
+fn Tds.more(mut t: Tds) -> bool needs { base.C } fails { base.Fault } {
+    while t.at == t.buf.len() {
+        if t.last { return false }
+        t.pull()?
+    }
+    true
+}
+
+fn Tds.need(mut t: Tds, len: u64) needs { base.C } fails { base.Fault } {
+    while t.buf.len() - t.at < len { t.pull()? }
+}
+
+fn Tds.u8(mut t: Tds) -> u8 needs { base.C } fails { base.Fault } {
+    t.need(1)?
+    t.at += 1
+    t.buf[t.at - 1]
+}
+
+/// `len` bytes as a number, the least significant first.
+fn Tds.le(mut t: Tds, len: u64) -> u64 needs { base.C } fails { base.Fault } {
+    t.need(len)?
+    let v: u64 = 0
+    for i in 0..len { v = v | t.buf[t.at + i].to_u64() << i * 8 }
+    t.at += len
+    v
+}
+
+/// Reads `len` bytes, adding the first `keep` of them to `out`. A long value never sits in
+/// memory twice, and what isn't kept not even once.
+fn Tds.read_into(mut t: Tds, mut out: Vec<u8>, keep: u64, len: u64) needs { base.C } fails { base.Fault } {
+    let left = len
+    let wanted = keep
+    while left > 0 {
+        if !t.more()? { fail base.Fault { msg: "the server's answer ended too early" } }
+        let here = t.buf.len() - t.at
+        let take = if here < left { here } else { left }
+        let copy = if take < wanted { take } else { wanted }
+        out.push_bytes(t.buf.view_range(t.at, t.at + copy))
+        wanted -= copy
+        left -= take
+        t.at += take
+    }
+}
+
+fn Tds.skip(mut t: Tds, len: u64) needs { base.C } fails { base.Fault } {
+    let none: Vec<u8> = []
+    t.read_into(mut none, 0, len)?
+}
+
+fn Tds.bytes(mut t: Tds, len: u64) -> Vec<u8> needs { base.C } fails { base.Fault } {
+    let out: Vec<u8> = []
+    t.read_into(mut out, len, len)?
+    out
+}
+
+/// Text with its length in one byte, or in two.
+fn Tds.short_text(mut t: Tds) -> str needs { base.C } fails { base.Fault } {
+    let len = t.le(1)?
+    ms_utf16(t.bytes(len * 2)?)
+}
+fn Tds.long_text(mut t: Tds) -> str needs { base.C } fails { base.Fault } {
+    let len = t.le(2)?
+    ms_utf16(t.bytes(len * 2)?)
+}
+
+// ---- Tokens -------------------------------------------------------------------------------------
+
+/// Sends a request and hands over what the server answers, up to the end: the connection is
+/// ready for another request afterwards, however this one went. When `emit` wants no more rows,
+/// the server is told to stop if `can_stop`, and otherwise the rest is read and dropped.
+fn Tds.run(mut t: Tds, kind: u8, payload: Vec<u8>, cell: u64, can_stop: bool, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    t.cell = if cell < WHOLE { cell } else { WHOLE }
+    t.send(kind, payload)?
+    let read = try t.tokens(can_stop, emit)
+    // The rest of a message that couldn't be understood, and the answer to a request to stop,
+    // which comes as a message of its own when the first was already on its way.
+    let settled = try t.settle()
+    match read { .Ok(_) => {}, .Err(e) => fail e.clone() }
+    match settled { .Ok(_) => {}, .Err(e) => fail e.clone() }
+    if t.failure is .Some(f) { fail f.clone() }
+    if t.by_user { fail base.Fault { msg: "the query was cancelled" } }
+}
+
+fn Tds.settle(mut t: Tds) needs { base.C } fails { base.Fault } {
+    t.drain()?
+    while t.stopping && !t.stopped {
+        t.last = false
+        t.drain()?
+    }
+}
+
+/// Reads the rest of a message. Its last token says whether the server stopped as asked.
+fn Tds.drain(mut t: Tds) needs { base.C } fails { base.Fault } {
+    let tail: Vec<u8> = []
+    loop {
+        tail.push_bytes(t.buf.view_range(t.at, t.buf.len()))
+        if tail.len() > 13 { tail.drop_front(tail.len() - 13) }
+        t.at = t.buf.len()
+        if t.last { break }
+        t.pull()?
+    }
+    if tail.len() == 13 && tail[0] >= 0xfd && tail[1] & 0x20 != 0 { t.stopped = true }
+}
+
+fn Tds.tokens(mut t: Tds, can_stop: bool, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let b = RowBuilder.new(t.cell)
+    let wanted = true
+    while t.more()? {
+        let tag = t.u8()?
+        match tag {
+            // The columns of the rows to come.
+            0x81 => {
+                let names = t.columns()?
+                if names.len() > 0 {
+                    wanted = true
+                    let _ = emit(.Columns(names))
+                }
+            }
+            // A row, or one that starts with a bit for each NULL.
+            0xd1 | 0xd2 => {
+                let count = t.types.len()
+                let nulls = if tag == 0xd2 { t.bytes((count + 7) / 8)? } else { [] }
+                for i in 0..count {
+                    if tag == 0xd2 && nulls[i / 8] >> (i % 8).to_u8() & 1 != 0 { b.push_null(); continue }
+                    let ty = t.types[i]
+                    t.read_value(ty, mut b)?
+                }
+                let row = b.finish()
+                if wanted && !emit(.Row(row)) {
+                    wanted = false
+                    if can_stop { t.stop()? }
+                }
+            }
+            // The end of a statement, procedure or batch.
+            0xfd | 0xfe | 0xff => {
+                if t.le(2)? & 0x20 != 0 { t.stopped = true }
+                t.skip(10)?
+            }
+            0xaa => {
+                let _ = t.le(2)?
+                t.skip(6)?
+                let message = t.long_text()?
+                for _ in 0..2 { let _ = t.short_text()? }
+                let line = t.le(4)?
+                if t.failure is .None { t.failure = .Some(base.Fault { msg: if line == 0 { message } else { "$message (line $line)" } }) }
+            }
+            0xe3 => {
+                let len = t.le(2)?
+                t.change(t.bytes(len)?)?
+            }
+            // What a procedure returned.
+            0x79 => t.skip(4)?
+            0xac => {
+                t.skip(2)?
+                let _ = t.short_text()?
+                t.skip(7)?
+                let ty = t.read_type()?
+                t.read_value(ty, mut b)?
+                let _ = b.finish()
+            }
+            // Features agreed at login: a number, a length and as many bytes, up to 0xff.
+            0xae => {
+                while t.u8()? != 0xff {
+                    let len = t.le(4)?
+                    t.skip(len)?
+                }
+            }
+            // Messages, table names, order, and other notes nobody needs.
+            0xab | 0xa4 | 0xa5 | 0xa9 | 0xad | 0xed => {
+                let len = t.le(2)?
+                t.skip(len)?
+            }
+            0xe4 | 0xee => {
+                let len = t.le(4)?
+                t.skip(len)?
+            }
+            _ => fail base.Fault { msg: "the server sent something Shokai doesn't know (token 0x${std.text.fmt_hex_u64(tag.to_u64(), 2)})" }
+        }
+    }
+}
+
+fn Tds.columns(mut t: Tds) -> Vec<str> needs { base.C } fails { base.Fault } {
+    let names: Vec<str> = []
+    t.types = []
+    let count = t.le(2)?
+    if count == 0xffff { return names }
+    for _ in 0..count {
+        t.skip(6)?
+        let ty = t.read_type()?
+        // The old large types name their table.
+        if ty.kind is 0x22 | 0x23 | 0x63 { for _ in 0..t.le(1)? { let _ = t.long_text()? } }
+        names.push(t.short_text()?)
+        t.types.push(ty)
+    }
+    names
+}
+
+/// Something about the session changed: a kind, the new value and the old.
+fn Tds.change(mut t: Tds, body: Vec<u8>) needs { base.C } fails { base.Fault } {
+    if body.len() < 2 { return }
+    let kind: u8 = body[0]
+    let len = body[1].to_u64()
+    if kind == 4 {
+        if body.len() < 2 + len * 2 { return }
+        let size = base.parse_u64(ms_utf16(body.view_range(2, 2 + len * 2))) ?? 0
+        if size >= 512 && size <= 32_767 { t.packet = size }
+    } else if kind == 8 && len == 8 && body.len() >= 10 {
+        t.transaction = 0
+        for i in 0..8 { t.transaction = t.transaction | body[2 + i].to_u64() << i * 8 }
+    } else if kind == 9 || kind == 10 || kind == 12 {
+        t.transaction = 0
+    } else if kind == 20 && body.len() >= 8 {
+        // A length, a protocol, the port, and the host with its own length.
+        let port = body[4].to_u16() | body[5].to_u16() << 8
+        let chars = body[6].to_u64() | body[7].to_u64() << 8
+        if body.len() < 8 + chars * 2 { return }
+        t.route = .Some(Host { name: ms_utf16(body.view_range(8, 8 + chars * 2)), port: .Some(port) })
+    }
+}
+
+// ---- Requests -----------------------------------------------------------------------------------
+
+/// The headers of every request: the transaction it belongs to.
+fn Tds.headers(t: Tds) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(22)
+    out.push_u32_le(18)
+    out.push_u16_le(2)
+    out.push_u64_le(t.transaction)
+    out.push_u32_le(1)
+    out
+}
+
+fn push_utf16(mut out: Vec<u8>, text: str) { for unit in std.utf16.utf8_to_utf16(text) { out.push_u16_le(unit) } }
+
+fn Tds.batch(t: Tds, sql: str) -> Vec<u8> {
+    let out = t.headers()
+    push_utf16(mut out, sql)
+    out
+}
+
+/// Past this many bytes, a parameter is `nvarchar(max)`.
+const MS_SHORT: u64 = 4000
+
+fn ms_param_type(value: Option<str>) -> str {
+    if value is .Some(v) && v.len() > MS_SHORT { "nvarchar(max)" } else { "nvarchar(4000)" }
+}
+
+/// A named argument of a procedure, always text.
+priv fn push_param(mut out: Vec<u8>, name: str, value: Option<str>) {
+    out.push(name.len().to_u8())
+    push_utf16(mut out, name)
+    out.push(0)
+    out.push(MS_NVARCHAR)
+    let max = value is .Some(v) && v.len() > MS_SHORT
+    out.push_u16_le(if max { 0xffff } else { 8000 })
+    // SQL_Latin1_General_CP1_CI_AS, which says nothing about UTF-16 text but has to be there.
+    out.push_bytes([0x09, 0x04, 0xd0, 0x00, 0x34])
+    let .Some(text) = value else { out.push_u16_le(0xffff); return }
+    let bytes: Vec<u8> = []
+    push_utf16(mut bytes, text)
+    if max {
+        out.push_u64_le(bytes.len())
+        out.push_u32_le(bytes.len().to_u32())
+        out.push_bytes(bytes)
+        out.push_u32_le(0)
+    } else {
+        out.push_u16_le(bytes.len().to_u16())
+        out.push_bytes(bytes)
+    }
+}
+
+/// A call of `sp_executesql`, with the statement's parameters as `@P1`, `@P2` and so on.
+fn Tds.call(t: Tds, sql: str, params: Vec<Option<str>>) -> Vec<u8> {
+    let out = t.headers()
+    out.push_u16_le(0xffff)
+    out.push_u16_le(10)
+    out.push_u16_le(0)
+    push_param(mut out, "", .Some(sql.clone()))
+    let types: Vec<str> = []
+    for i in 0..params.len() { types.push("@P${i + 1} ${ms_param_type(params[i])}") }
+    push_param(mut out, "", .Some(std.text.join(types, ",")))
+    for i in 0..params.len() { push_param(mut out, "@P${i + 1}", params[i]) }
+    out
+}
+
+/// Begins a transaction (5), commits it (7) or undoes it (8).
+fn Tds.transact(mut t: Tds, what: u16) needs { base.C } fails { base.Fault } {
+    let out = t.headers()
+    out.push_u16_le(what)
+    // An isolation level left as it is, or nothing to begin next; and no name.
+    out.push_u16_le(0)
+    t.run(TDS_TRANSACTION, out, WHOLE, false) { move _ => true }?
+}
+
+/// The encryption a PRELOGIN asks for: none, if the server wants it, or always.
+const TDS_PLAIN: u8 = 2
+const TDS_ENCRYPT: u8 = 1
+const TDS_STRICT: u8 = 3
+
+/// A PRELOGIN asking for this encryption: version, encryption, an empty instance (so the server
+/// checks none), thread id, and several requests at once turned off.
+fn tds_prelogin(encryption: u8) -> Vec<u8> {
+    let values: Vec<Vec<u8>> = [[0, 0, 0, 0, 0, 0], [encryption], [0], [0, 0, 0, 0], [0]]
+    let out: Vec<u8> = []
+    let offset = values.len() * 5 + 1
+    for i in 0..values.len() {
+        out.push(i.to_u8())
+        out.push_u16_be(offset.to_u16())
+        out.push_u16_be(values[i].len().to_u16())
+        offset += values[i].len()
+    }
+    out.push(0xff)
+    for v in values { out.push_bytes(v) }
+    out
+}
+
+/// The encryption in the answer to a PRELOGIN.
+fn tds_offered(payload: Vec<u8>) -> u8 {
+    let at: u64 = 0
+    while at + 2 < payload.len() && payload[at] != 0xff {
+        let offset = payload[at + 1].to_u64() << 8 | payload[at + 2].to_u64()
+        if payload[at] == 1 {
+            // The high bit asks for a client certificate, beside the level.
+            return if offset < payload.len() { payload[offset] & 0x7f } else { TDS_PLAIN }
+        }
+        at += 5
+    }
+    TDS_PLAIN
+}
+
+/// LOGIN7: fixed fields, where each text is, then the texts.
+fn tds_login(p: ConnectParams, client: str, server: str) -> Vec<u8> {
+    let secret: Vec<u8> = []
+    push_utf16(mut secret, p.password)
+    // Hides nothing, but it is how passwords are sent.
+    for i in 0..secret.len() { secret[i] = (secret[i] << 4 | secret[i] >> 4) ^ 0xa5 }
+    let out: Vec<u8> = []
+    // The length goes here once known. TDS 7.4.
+    out.push_u32_le(0)
+    out.push_u32_le(0x7400_0004)
+    out.push_u32_le(4096)
+    // The client's version, process and connection.
+    for _ in 0..3 { out.push_u32_le(0) }
+    // Report a change of database, and fail without the one asked for; the same for the language,
+    // and behave as for ODBC. Then whether reading is all this is for, which sends an
+    // availability group's client to a readable secondary; and that new collations are welcome.
+    out.push_bytes([0x60, 0x03, if p.read_only { 0x20 } else { 0 }, 0x08])
+    // Time zone and locale.
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    let data: Vec<u8> = []
+    let name = ms_bytes(p.option("application_name") ?? "shokai")
+    tds_place(mut out, mut data, ms_bytes(client))
+    tds_place(mut out, mut data, ms_bytes(p.user))
+    tds_place(mut out, mut data, secret)
+    tds_place(mut out, mut data, name)
+    tds_place(mut out, mut data, ms_bytes(server))
+    // Extensions, the library's name and the language.
+    for _ in 0..3 { tds_place(mut out, mut data, []) }
+    tds_place(mut out, mut data, ms_bytes(p.database))
+    // The machine's network address, which is made up.
+    out.push_bytes([0, 0, 0, 0, 42, 0])
+    // A Windows login, a database file and a new password.
+    for _ in 0..3 { tds_place(mut out, mut data, []) }
+    out.push_u32_le(0)
+    out.push_bytes(data)
+    out.put_u32_le(0, out.len().to_u32())
+    out
+}
+
+/// Adds a text, and where it is: the texts begin after 94 bytes.
+priv fn tds_place(mut out: Vec<u8>, mut data: Vec<u8>, bytes: Vec<u8>) {
+    out.push_u16_le((94 + data.len()).to_u16())
+    out.push_u16_le((bytes.len() / 2).to_u16())
+    data.push_bytes(bytes)
+}
+
+fn ms_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_utf16(mut out, text)
+    out
+}
+
+/// A text of a login, by its place in the list.
+priv fn tds_placed(out: Vec<u8>, field: u64) -> Vec<u8> {
+    let from = out[36 + field * 4].to_u64() | out[37 + field * 4].to_u64() << 8
+    let v: Vec<u8> = []
+    v.push_bytes(out.view_range(from, from + out[38 + field * 4].to_u64() * 2))
+    v
+}

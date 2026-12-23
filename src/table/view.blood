@@ -1,0 +1,181 @@
+/// Draws a table's tab: the toolbar, the view it is on, and the bar of pending changes.
+namespace table
+
+/// Lengths of the old app's own scale, which follows the text.
+fn scaled(l: look.Look, px: f32) -> f32 { px / 22.4 * l.rem }
+
+fn rule(mut v: ui.View<Msg>, key: str, c: theme.Color) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(c)) }) })
+}
+
+pub fn draw(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    let l = cx.look
+    v.col("page", ui.Box.fill()) { mut v =>
+        toolbar(mut v, s, l)
+        rule(mut v, "tools-line", l.t.border)
+        match s.t.view {
+            .Data => data(mut v, s, cx)
+            .Structure => match s.t.structure {
+                .Loaded(found) => structure(mut v, s, found, l)
+                .Failed(why) => l.banner(mut v, "failed", why)
+                _ => waiting(mut v, "Loading structure…", l)
+            }
+            .Definition => match s.t.definition {
+                .Loaded(_) => v.scope("definition", { move m: pen.Msg => .Text { m: move m } }) { mut v => pen.show(mut v, "text", ui.Box.fill(), s.text, cx) }
+                .Failed(why) => l.banner(mut v, "failed", why)
+                _ => waiting(mut v, "Loading definition…", l)
+            }
+            .Diagram => if s.charts.len() > 0 {
+                v.scope("diagram", { move m: chart.Msg => .Chart { m: move m } }) { mut v => chart.draw(mut v, s.charts[0], cx) }
+            }
+        }
+    }
+}
+
+fn waiting(mut v: ui.View<Msg>, text: str, l: look.Look) {
+    v.col("waiting", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", text, v.style(look.ink(l.t.muted_foreground, l.sm()))) }
+}
+
+/// Menus and lists that stand over the whole window.
+pub fn over(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    if s.menu is .Some(menu) { cx.look.menu(mut v, "menu", menu, { move m => .Menu { m: move m } }) }
+    if s.t.view is .Data { v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.over(mut v, s.side, cx) } }
+    if s.t.view is .Definition { v.scope("text", { move m: pen.Msg => .Text { m: move m } }) { mut v => pen.over(mut v, s.text, cx) } }
+    if s.t.view is .Diagram && s.charts.len() > 0 { v.scope("chart", { move m: chart.Msg => .Chart { m: move m } }) { mut v => chart.over(mut v, s.charts[0], cx) } }
+}
+
+// ---- the toolbar
+
+fn toolbar(mut v: ui.View<Msg>, s: State, l: look.Look) {
+    let t = s.t
+    let row = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("tools", ui.Box { h: .Fixed(scaled(l, 42.0) - 1.0), gap: 8.0, align: .Center, justify: .SpaceBetween, style: row }) { mut v =>
+        views(mut v, t, l)
+        v.row("right", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            if t.unique_key() is .Some(index) { note(mut v, "unique", "key-round", index, logic.unique_key_tooltip(index), l) }
+            if t.key_picker() is .Some(key) {
+                l.button(mut v, "key", look.Button { icon: "key-round", label: key.label.clone(), kind: .Ghost, tiny: true, tip: key.tooltip.clone(), on: s.about is .Key }, .Filters)
+                opens(mut v, .Key)
+            }
+            if t.read_only_reason() is .Some(why) { note(mut v, "locked", "lock", why, "", l) }
+            if t.shows_row_tools() {
+                let tip = "Filter rows  ${logic.shortcut("F")}"
+                l.button(mut v, "filter", look.Button { icon: "funnel", label: t.filter_label(), kind: .Ghost, tiny: true, tip, on: t.show_filters || t.filter_bar.is_active() }, .Filters)
+                l.button(mut v, "export", look.Button { icon: "download", label: "Export", kind: .Ghost, tiny: true, tip: "Save the rows that match the filter to a file", on: s.about is .Export }, .Filters)
+                opens(mut v, .Export)
+            }
+            if t.shows_edit_tools() {
+                l.button(mut v, "import", look.Button { icon: "upload", label: "Import CSV", kind: .Ghost, tiny: true }, .Import)
+                l.button(mut v, "add", look.Button { icon: "plus", label: "Add row", kind: .Ghost, tiny: true }, .AddRow)
+            }
+            if t.view is .Definition && t.definition is .Loaded(_) {
+                l.button(mut v, "query", look.Button { icon: "square-terminal", label: "Open in a query tab", kind: .Ghost, tiny: true }, .EditDefinition)
+            }
+            if t.shows_row_tools() {
+                l.button(mut v, "panel", look.Button { icon: "panel-right", kind: .Ghost, tiny: true, tip: "Value panel  ${logic.shortcut("I")}", on: t.panel_visible() }, .Panel)
+            }
+            l.button(mut v, "reload", look.Button { icon: "refresh-cw", kind: .Ghost, tiny: true, tip: "Reload rows" }, .Reload)
+        }
+    }
+}
+
+/// Makes the button just drawn open a menu under it, in place of what a click sends.
+fn opens(mut v: ui.View<Msg>, what: About) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } | .Key { key: .Enter, .. } | .Key { key: .Space, .. } => .Send(.OpenMenu { what, at: e.rect })
+            _ => .Pass
+        }
+    }
+}
+
+/// Something said in the toolbar that isn't a button.
+fn note(mut v: ui.View<Msg>, key: str, icon: str, text: str, tip: str, l: look.Look) {
+    let c = l.t.muted_foreground
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(l.rem * 1.25), gap: 4.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), hover_bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        v.tip(tip)
+        l.icon(mut v, "icon", icon, l.rem * 0.75, c)
+        v.text("text", text, v.style(look.ink(c, l.xs())))
+    }
+}
+
+/// The Data | Structure switch.
+fn views(mut v: ui.View<Msg>, t: logic.TableTab, l: look.Look) {
+    let c = l.t
+    let edge = scaled(l, 3.0)
+    let rail = v.style(ui.Style { bg: .Some(look.tint(c.tab_bar_segmented)), radius: c.radius + edge, pad: ui.Insets.all(edge) })
+    v.row("views", ui.Box { w: .Hug, gap: scaled(l, 2.0), align: .Center, style: rail }) { mut v =>
+        for view in t.views() {
+            let on = view == t.view
+            let style = v.style(ui.Style {
+                bg: if on { .Some(look.tint(c.background)) } else { .Some(ui.Color.clear()) }, radius: c.radius, pad: ui.Insets.xy(scaled(l, 12.0), edge)
+                hover_color: .Some(look.tint(if on { c.tab_active_foreground } else { c.foreground }))
+                shadow_blur: if on { 2.0 } else { 0.0 }, shadow_dy: if on { 1.0 } else { 0.0 }, shadow_alpha: if on && c.shadow { 0.1 } else { 0.0 }
+            })
+            v.row(view.label(), ui.Box { w: .Hug, h: .Fixed(l.xs() * 1.25 + edge * 2.0), align: .Center, style }) { mut v =>
+                if !on { v.on_click(.View { to: view }) }
+                v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, view.label())
+                let ink = ui.Style { hover_color: .Some(look.tint(if on { c.tab_active_foreground } else { c.foreground })), inherit_hover: true, ..look.ink(if on { c.tab_active_foreground } else { c.muted_foreground }, l.xs()) }
+                v.text("label", view.label(), v.style(ink))
+            }
+        }
+    }
+}
+
+// ---- the rows
+
+fn data(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    let l = cx.look
+    v.col("data", ui.Box.fill()) { mut v =>
+        if s.t.show_filters { filters(mut v, s, l) }
+        if s.t.grid.error is .Some(why) { l.banner(mut v, "error", why) }
+        v.row("split", ui.Box.fill()) { mut v =>
+            v.col("rows", ui.Box.fill()) { mut v =>
+                let cols = s.cols()
+                v.scope("in", { move m: sheet.Msg => .Grid { m: move m } }) { mut v =>
+                    sheet.show(mut v, "grid", s.sheet, s.t.grid.rows.len(), cols, l) { row, col => s.cell(row, col, l) }
+                }
+            }
+            v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.show(mut v, s.side, s.t.panel, s.t.panel_visible(), cx) }
+        }
+        pending(mut v, s, l)
+    }
+}
+
+/// A cell as it stands with the edits not yet committed.
+fn State.cell(s: State, row: u64, col: u64, l: look.Look) -> sheet.Cell {
+    let t = l.t
+    let r = s.t.grid.rows.rows[row]
+    let c = sheet.Cell.of(r.start(col, sheet.SHOWN), l)
+    if r.deleted {
+        c.row_back = .Some(t.danger.opacity(0.14))
+        c.color = .Some(t.danger)
+        c.struck = true
+    } else if r.origin is .Added { c.row_back = .Some(t.success.opacity(0.14)) }
+    if r.is_edited(col) {
+        let glow: f32 = if s.t.grid.flash is .Some(f) && f.row == row && f.col == col { l.flash(s.lit_ms) } else { 0.0 }
+        c.mark = .Some(t.warning.opacity(0.22 + 0.38 * glow))
+    }
+    c
+}
+
+/// The bar of changes that wait. It slides away with the count it had.
+fn pending(mut v: ui.View<Msg>, s: State, l: look.Look) {
+    let part = look.slide(mut v, "pending", s.t.change_count() > 0)
+    if part < 0.005 { return }
+    let t = l.t
+    let high = scaled(l, 40.0)
+    v.col("pending", ui.Box { h: .Fixed(high * part), style: v.style(ui.Style { clip_children: true, opacity: std.f32.min(1.0, part), bg: .Some(l.wash(t.warning.opacity(0.08))) }) }) { mut v =>
+        rule(mut v, "line", t.background.under(t.warning.opacity(0.4)))
+        v.row("bar", ui.Box { h: .Fixed(high - 1.0), gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+            v.row("says", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(l.rem * 0.5), h: .Fixed(l.rem * 0.5), style: v.style(ui.Style { bg: .Some(look.tint(t.warning)), corners: .Capsule }) })
+                v.text("text", logic.pending_text(s.t.pending_shown), v.style(look.ink(t.foreground, l.sm())))
+            }
+            v.row("buttons", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                l.button(mut v, "discard", look.Button { label: "Discard", kind: .Ghost, small: true, off: s.t.committing }, .Discard)
+                l.button(mut v, "commit", look.Button { label: "Commit  ${logic.shortcut("S")}", kind: .Primary, small: true, busy: s.t.committing }, .Commit)
+            }
+        }
+    }
+}

@@ -1,0 +1,916 @@
+/// MySQL and MariaDB, over the client protocol both speak.
+///
+/// What the user runs goes through the text protocol, where the server formats every value. The
+/// driver's own statements with values in them are prepared, so nothing is ever quoted.
+namespace db
+
+pub struct Mysql {
+    priv net: base.Net = base.Net.none()
+    priv name: str = ""
+    /// The server's number for this connection, which `KILL QUERY` takes.
+    priv session: u32 = 0
+    /// How the connection was made, so a cancel can open another the same way.
+    priv params: ConnectParams = ConnectParams { kind: .Mysql, ssl: .Disable }
+    /// The number the next packet of an exchange carries.
+    priv seq: u8 = 0
+    /// What both sides can do, as the protocol's `CLIENT_…` bits.
+    priv caps: u64 = 0
+    priv tls: bool = false
+    /// The server's random bytes, which passwords are mixed with.
+    priv nonce: Vec<u8> = []
+    /// The longest packet the server takes; it hangs up on longer ones. 0 before it is known.
+    priv max_packet: u64 = 0
+    /// Rows the last statement changed or matched.
+    priv affected: u64 = 0
+    /// Whether another result follows the one just read.
+    priv more: bool = false
+    priv ready: bool = false
+}
+
+// ---- Connection strings -------------------------------------------------------------------------
+
+/// `mysql://` and `mariadb://` URLs, and Go's `user:pass@tcp(host:3306)/db`.
+pub fn parse_mysql(text: str) -> Option<ConnectParams> needs { base.C, base.Sys } fails { base.Fault } {
+    for scheme in ["mysql://", "mariadb://", "mysql2://"] {
+        if base.after(text, scheme) is .Some(rest) {
+            let p = ConnectParams.new(.Mysql)
+            let parts = split_url(rest)?
+            parts.apply(mut p)
+            my_settings(mut p, parts)
+            return .Some(p)
+        }
+    }
+    let go = text.contains("@tcp(") || text.contains("@unix(") || text.starts_with("tcp(") || text.starts_with("unix(")
+    if go && !text.contains("://") { return .Some(my_go_dsn(text)?) }
+    .None
+}
+
+/// The TLS settings the many MySQL clients each spell their own way.
+priv fn my_settings(mut p: ConnectParams, parts: UrlParts) {
+    parts.apply_tls(mut p)
+    // Prisma and PlanetScale: `sslaccept=strict` verifies.
+    match parts.param(["sslaccept"]) ?? "" {
+        "strict" => p.ssl = .VerifyFull
+        "accept_invalid_certs" => p.ssl = .Require
+        _ => {}
+    }
+    // Node: `ssl={"rejectUnauthorized":true}`, or `ssl=true`.
+    if parts.param(["ssl"]) is .Some(ssl) {
+        if ssl.contains("rejectUnauthorized\":false") { p.ssl = .Require }
+        else if ssl.starts_with("{") { p.ssl = .VerifyFull }
+        else { p.ssl = SslMode.from_name(ssl) ?? p.ssl }
+    }
+    // Go: `tls=true`, `tls=skip-verify`, `tls=preferred`.
+    if parts.param(["tls"]) is .Some(tls) {
+        p.ssl = if tls == "true" { SslMode.VerifyFull } else { SslMode.from_name(tls) ?? p.ssl }
+    }
+    // JDBC: `useSSL=true&verifyServerCertificate=false`.
+    if parts.param(["useSSL", "requireSSL"]) == .Some("true") {
+        p.ssl = if parts.param(["verifyServerCertificate"]) == .Some("false") { .Require } else { .VerifyFull }
+    }
+    if parts.param(["socket", "unix_socket"]) is .Some(socket) { p.socket = socket.clone() }
+}
+
+/// What is between `open` and a closing parenthesis, when the text is only that.
+priv fn my_inside(text: str, open: str) -> Option<str> {
+    let rest = base.after(text, open)?
+    if rest.ends_with(")") { .Some(base.part(rest, 0, rest.len() - 1)) } else { .None }
+}
+
+/// Go's DSN: `[user[:password]@][tcp(host:port)|unix(/path)]/db[?params]`.
+priv fn my_go_dsn(whole: str) -> ConnectParams fails { base.Fault } {
+    let p = ConnectParams.new(.Mysql)
+    let (text, query) = base.cut(whole, "?") ?? (whole.clone(), "")
+    let rest = text.clone()
+    for mark in ["@tcp(", "@unix("] {
+        if base.cut(text, mark) is .Some((credentials, after_mark)) {
+            let (user, password) = base.cut(credentials, ":") ?? (credentials.clone(), "")
+            if credentials != "" { p.user = user; p.password = password }
+            rest = "${base.tail(mark, 1)}$after_mark"
+            break
+        }
+    }
+    let (address, database) = base.rcut(rest, "/") ?? (rest.clone(), "")
+    p.database = database
+    if my_inside(address, "tcp(") is .Some(inner) {
+        let (host, port) = split_host_port(inner)?
+        if host != "" { p.host = host }
+        if port is .Some(_) { p.port = port }
+    } else if my_inside(address, "unix(") is .Some(path) {
+        p.socket = path.clone()
+    } else if address != "" {
+        fail base.Fault { msg: "not a MySQL address: $address" }
+    }
+    let parts = split_url("x?$query")?
+    my_settings(mut p, parts)
+    parts.apply_timeout(mut p)
+    p
+}
+
+// ---- Packets ------------------------------------------------------------------------------------
+
+/// The most one packet holds. One this long is continued by the next.
+priv const MY_PART: u64 = 0xff_ffff
+
+priv fn my_garbled() -> base.Fault { base.Fault { msg: "the server sent something that isn't MySQL's protocol" } }
+
+/// `width` bytes as a number, the least significant first.
+priv fn my_int(p: [u8], mut at: u64, width: u64) -> u64 fails { base.Fault } {
+    if at + width > p.len() { fail my_garbled() }
+    let v: u64 = 0
+    for i in 0..width { v = v | p[at + i].to_u64() << i * 8 }
+    at += width
+    v
+}
+
+/// A number whose first byte says how long it is, or nothing for NULL.
+priv fn my_len(p: [u8], mut at: u64) -> Option<u64> fails { base.Fault } {
+    let first = my_int(p, mut at, 1)?
+    if first < 0xfb { return .Some(first) }
+    if first == 0xfb { return .None }
+    .Some(my_int(p, mut at, if first == 0xfc { 2 } else if first == 0xfd { 3 } else { 8 })?)
+}
+
+/// Where the next value starts and ends, or nothing for NULL.
+priv fn my_span(p: [u8], mut at: u64) -> Option<(u64, u64)> fails { base.Fault } {
+    let .Some(len) = my_len(p, mut at)? else { return .None }
+    if len > p.len() - at { fail my_garbled() }
+    let from = at
+    at += len
+    .Some((from, at))
+}
+
+/// Text up to a zero byte, or the end.
+priv fn my_c_text(p: [u8], mut at: u64) -> str {
+    let end = std.bytes.find_byte(p, at, p.len(), 0)
+    let text = std.text.from_utf8_lossy(p[at..end])
+    at = if end < p.len() { end + 1 } else { end }
+    text
+}
+
+priv fn my_push_len(mut out: Vec<u8>, n: u64) {
+    if n < 0xfb { out.push(n.to_u8()) }
+    else if n < 0x1_0000 { out.push(0xfc); out.push_u16_le(n.to_u16()) }
+    else if n < 0x100_0000 { out.push(0xfd); out.push_u24_le(n.to_u32()) }
+    else { out.push(0xfe); out.push_u64_le(n) }
+}
+
+priv fn my_push_text(mut out: Vec<u8>, text: str) {
+    my_push_len(mut out, text.len())
+    out.push_str(text)
+}
+
+/// The server's own errors start this way, unlike a lost connection.
+priv const MY_ERROR: str = "MySqlError { "
+
+/// An error packet: a code, then a state after a `#` unless the login hasn't begun, then text.
+priv fn my_error(p: [u8]) -> base.Fault {
+    if p.len() < 3 { return my_garbled() }
+    let code = p[1].to_u64() | p[2].to_u64() << 8
+    let state = "HY000"
+    let at: u64 = 3
+    if p.len() >= 9 && p[3] == '#' {
+        state = std.text.from_utf8_lossy(p[4..9])
+        at = 9
+    }
+    base.Fault { msg: "${MY_ERROR}ERROR $code ($state): ${std.text.from_utf8_lossy(p[at..p.len()])} }" }
+}
+
+/// Reads a packet's header, and brings the rest of it here.
+priv fn Mysql.head(mut d: Mysql) -> u64 needs { base.C } fails { base.Fault } {
+    let len = d.net.le(3)?
+    let seq = d.net.u8()?
+    d.seq = if seq == 255 { 0 } else { seq + 1 }
+    d.net.fill(len)?
+    len
+}
+
+/// Adds the parts that continue a packet whose first part was full.
+priv fn Mysql.parts(mut d: Mysql, mut out: Vec<u8>, first: u64) needs { base.C } fails { base.Fault } {
+    let len = first
+    loop {
+        out.push_bytes(d.net.peek(len))
+        d.net.skip(len)?
+        if len < MY_PART { return }
+        len = d.head()?
+    }
+}
+
+/// A whole packet. Fails with the server's message when it is an error.
+priv fn Mysql.packet(mut d: Mysql) -> Vec<u8> needs { base.C } fails { base.Fault } {
+    let out: Vec<u8> = []
+    let len = d.head()?
+    d.parts(mut out, len)?
+    if out.len() == 0 { fail my_garbled() }
+    if out[0] == 0xff {
+        d.more = false
+        fail my_error(out)
+    }
+    out
+}
+
+priv fn Mysql.send(mut d: Mysql, payload: [u8]) needs { base.C } fails { base.Fault } {
+    let at: u64 = 0
+    loop {
+        let len = if payload.len() - at < MY_PART { payload.len() - at } else { MY_PART }
+        let out: Vec<u8> = Vec.with_capacity_u8(len + 4)
+        out.push_u24_le(len.to_u32())
+        out.push(d.seq)
+        out.push_bytes(payload[at..at + len])
+        d.net.send(out)?
+        d.seq = if d.seq == 255 { 0 } else { d.seq + 1 }
+        at += len
+        if len < MY_PART { return }
+    }
+}
+
+/// Starts an exchange.
+priv fn Mysql.command(mut d: Mysql, payload: [u8]) needs { base.C } fails { base.Fault } {
+    if d.max_packet > 0 && payload.len() > d.max_packet {
+        fail base.Fault { msg: "the statement is longer than the server takes (max_allowed_packet is ${d.max_packet} bytes)" }
+    }
+    d.seq = 0
+    d.more = false
+    d.send(payload)?
+}
+
+priv const MY_QUIT: u8 = 1
+priv const MY_QUERY: u8 = 3
+priv const MY_PREPARE: u8 = 0x16
+priv const MY_EXECUTE: u8 = 0x17
+priv const MY_LONG_DATA: u8 = 0x18
+priv const MY_CLOSE: u8 = 0x19
+
+priv fn Mysql.command_text(mut d: Mysql, tag: u8, text: str) needs { base.C } fails { base.Fault } {
+    let out: Vec<u8> = Vec.with_capacity_u8(text.len() + 1)
+    out.push(tag)
+    out.push_str(text)
+    d.command(out)?
+}
+
+// ---- Connecting ---------------------------------------------------------------------------------
+
+priv const MY_WITH_DB: u64 = 0x8
+priv const MY_TLS: u64 = 0x800
+priv const MY_ATTRIBUTES: u64 = 0x10_0000
+/// Long passwords, rows matched rather than changed, long flags, `LOAD DATA LOCAL`, protocol 4.1,
+/// transactions, 20 byte scrambles, several statements and results, and named login methods.
+/// Counting the rows an UPDATE matched keeps writing a value a cell already holds from being
+/// taken for a conflict.
+priv const MY_WANTED: u64 = 0xf_a287
+priv const MY_PROTOCOL_41: u64 = 0x200
+/// `utf8mb4_general_ci`, which every version knows.
+priv const MY_CHARSET: u8 = 45
+
+pub fn Mysql.open(p: ConnectParams) -> Mysql needs { base.C } fails { base.Fault } {
+    let (host, port) = p.first_host()
+    let one = ConnectParams { host: host.clone(), port, ..p.clone() }
+    let d = match (try Mysql.reach(one)) { .Ok(d) => d, .Err(e) => fail e.context("could not connect") }
+    if p.read_only {
+        match (try d.query("SET SESSION TRANSACTION READ ONLY")) {
+            .Ok(_) => {}
+            .Err(e) => { d.close(); fail e.context("couldn't make the session read-only") }
+        }
+    }
+    let database = if p.database == "" { "(no database)" } else { p.database }
+    d.name = "$database @ ${if p.tls_host != "" { p.tls_host } else if p.socket != "" { "socket" } else { host }}"
+    d
+}
+
+/// Connects and logs in. `prefer` goes on without TLS when it can't be had, and reports what was
+/// wrong with it if that fails too.
+priv fn Mysql.reach(p: ConnectParams) -> Mysql needs { base.C } fails { base.Fault } {
+    let failure = match (try Mysql.log_in(p)) { .Ok(d) => return d, .Err(e) => e.clone() }
+    // A server that turned the login down would do so again.
+    if !(p.ssl is .Prefer) || p.socket != "" || failure.msg.starts_with(MY_ERROR) { fail failure }
+    match (try Mysql.log_in(ConnectParams { ssl: .Disable, ..p.clone() })) { .Ok(d) => d, .Err(_) => fail failure }
+}
+
+priv fn Mysql.log_in(p: ConnectParams) -> Mysql needs { base.C } fails { base.Fault } {
+    let d = Mysql { net: base.Net.open(p.host, p.port ?? 3306, p.socket, p.connect_timeout_ms())?, params: p.clone() }
+    match (try d.start()) {
+        .Ok(_) => {}
+        .Err(e) => { d.net.close(); fail e.clone() }
+    }
+    d.ready = true
+    // A cancel asks for what this connection got.
+    if !d.tls { d.params.ssl = .Disable } else if p.ssl is .Prefer { d.params.ssl = .Require }
+    // A statement takes as long as it takes.
+    base.C.net_timeout(d.net.id, 0)
+    d
+}
+
+/// Takes the server's greeting, starts TLS as asked, and logs in.
+priv fn Mysql.start(mut d: Mysql) needs { base.C } fails { base.Fault } {
+    let p = d.params.clone()
+    let hello = d.packet()?
+    if hello[0] != 10 { fail base.Fault { msg: "the server speaks a version of MySQL's protocol Shokai doesn't know (${hello[0]})" } }
+    let at: u64 = 1
+    let _ = my_c_text(hello, mut at)
+    d.session = my_int(hello, mut at, 4)?.to_u32()
+    let nonce: Vec<u8> = []
+    for _ in 0..8 { nonce.push(my_int(hello, mut at, 1)?.to_u8()) }
+    at += 1
+    let offered = my_int(hello, mut at, 2)?
+    let _ = my_int(hello, mut at, 3)?
+    offered = offered | my_int(hello, mut at, 2)? << 16
+    if offered & MY_PROTOCOL_41 == 0 { fail base.Fault { msg: "the server is too old: it doesn't speak MySQL 4.1's protocol" } }
+    let _ = my_int(hello, mut at, 8)?
+    let _ = my_int(hello, mut at, 3)?
+    for _ in 0..12 { nonce.push(my_int(hello, mut at, 1)?.to_u8()) }
+    at = if at < hello.len() { at + 1 } else { at }
+    let method = my_c_text(hello, mut at)
+    d.nonce = nonce
+    d.caps = offered & (MY_WANTED | MY_ATTRIBUTES) | (if p.database != "" { MY_WITH_DB } else { 0 })
+
+    // TLS means nothing on a socket that never leaves the machine.
+    if !(p.ssl is .Disable) && p.socket == "" {
+        if offered & MY_TLS != 0 {
+            d.caps = d.caps | MY_TLS
+            d.send(d.greeting())?
+            // Anything already here came before TLS, from someone who isn't the server.
+            if d.net.ready() > 0 { fail base.Fault { msg: "the server said more than it should before TLS" } }
+            start_tls(d.net, p)?
+            d.tls = true
+        } else if !(p.ssl is .Prefer) {
+            fail base.Fault { msg: "the server doesn't offer TLS" }
+        }
+    }
+
+    // Any other method is only ever asked for by name, once the server knows the user.
+    if method != "caching_sha2_password" { method = "mysql_native_password" }
+    let out = d.greeting()
+    out.push_str(p.user)
+    out.push(0)
+    let proof = d.prove(method)?
+    out.push(proof.len().to_u8())
+    out.push_bytes(proof)
+    if p.database != "" { out.push_str(p.database); out.push(0) }
+    out.push_str(method)
+    out.push(0)
+    if d.caps & MY_ATTRIBUTES != 0 {
+        let about: Vec<u8> = []
+        for word in ["_client_name", "shokai", "program_name", "shokai"] { my_push_text(mut about, word) }
+        my_push_len(mut out, about.len())
+        out.push_bytes(about)
+    }
+    d.send(out)?
+    d.finish_login(method)?
+    d.max_packet = base.parse_u64(d.first("SELECT @@max_allowed_packet")?) ?? 0
+}
+
+/// What the login starts with, and all that is said before TLS.
+priv fn Mysql.greeting(d: Mysql) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(d.caps.to_u32())
+    out.push_u32_le(0x4000_0000)
+    out.push(MY_CHARSET)
+    out.resize_u8(32, 0)
+    out
+}
+
+priv fn my_xor(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(a.len())
+    for i in 0..a.len() { out.push(a[i] ^ b[i % b.len()]) }
+    out
+}
+
+/// The proof of the password a login method starts with.
+priv fn Mysql.prove(d: Mysql, method: str) -> Vec<u8> needs { base.C } fails { base.Fault } {
+    let password = d.params.password
+    match method {
+        "mysql_native_password" => {
+            if password == "" { return [] }
+            let once = base.digest(2, password)
+            let mixed = d.nonce.clone()
+            mixed.push_bytes(base.digest(2, once))
+            my_xor(once, base.digest(2, mixed))
+        }
+        "caching_sha2_password" => {
+            if password == "" { return [] }
+            let once = base.digest(3, password)
+            let mixed = base.digest(3, base.digest(3, once))
+            mixed.push_bytes(d.nonce)
+            my_xor(once, base.digest(3, mixed))
+        }
+        "mysql_clear_password" => {
+            if !d.tls { fail base.Fault { msg: "the server asks for the password in the clear, which Shokai only sends over TLS" } }
+            my_password(password)
+        }
+        "mysql_old_password" => fail base.Fault { msg: "the server asks for the password in the form used before MySQL 4.1, which isn't safe" }
+        _ => fail base.Fault { msg: "the server asks for a login method Shokai doesn't know ($method)" }
+    }
+}
+
+/// The password itself, ended as C ends text.
+priv fn my_password(password: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(password)
+    out.push(0)
+    out
+}
+
+/// Answers the server until it lets us in.
+priv fn Mysql.finish_login(mut d: Mysql, first: str) needs { base.C } fails { base.Fault } {
+    let method = first.clone()
+    let switched = false
+    loop {
+        let p = d.packet()?
+        if p[0] == 0 { return }
+        if p[0] == 0xfe && !switched {
+            switched = true
+            let at: u64 = 1
+            method = if p.len() == 1 { "mysql_old_password" } else { my_c_text(p, mut at) }
+            let nonce: Vec<u8> = []
+            for i in at..p.len() { if nonce.len() < 20 { nonce.push(p[i]) } }
+            if nonce.len() > 0 { d.nonce = nonce }
+            let proof = d.prove(method)?
+            d.send(proof)?
+        } else if p[0] == 1 && p.len() > 1 && method == "caching_sha2_password" {
+            // 3 is a password the server remembered; 4 asks for the password itself.
+            if p[1] == 3 { continue }
+            if p[1] != 4 { fail my_garbled() }
+            let password = my_password(d.params.password)
+            if d.tls || d.params.socket != "" {
+                d.send(password)?
+            } else {
+                d.send(b"\x02")?
+                let key = d.packet()?
+                let hidden = Vec.zeroed_u8(1024)
+                let n = base.C.rsa_oaep(key.view_range(1, key.len()), my_xor(password, d.nonce), mut hidden.slice_mut(0, 1024))
+                if n <= 0 { fail base.c_fault() }
+                hidden.truncate(n.to_u64())
+                d.send(hidden)?
+            }
+        } else {
+            fail my_garbled()
+        }
+    }
+}
+
+pub fn Mysql.close(mut d: Mysql) needs { base.C } {
+    if d.ready { let _ = try d.command([MY_QUIT]) }
+    d.ready = false
+    d.net.close()
+}
+
+pub fn Mysql.describe(d: Mysql) -> str { d.name.clone() }
+
+pub fn Mysql.canceller(d: Mysql) -> Canceller {
+    Canceller { kind: .Mysql, session: d.session.to_u64(), params: .Some(d.params.clone()) }
+}
+
+/// MySQL has no cancel message; `KILL QUERY` from a second connection is how every client does it.
+pub fn cancel_mysql(c: Canceller) needs { base.C } fails { base.Fault } {
+    let .Some(p) = c.params else { return }
+    let d = match (try Mysql.reach(p)) { .Ok(d) => d, .Err(e) => fail e.context("couldn't cancel the query") }
+    defer d.close()
+    match (try d.query("KILL QUERY ${c.session}")) { .Ok(_) => {}, .Err(e) => fail e.context("couldn't cancel the query") }
+}
+
+// ---- Statements ---------------------------------------------------------------------------------
+
+/// A column of a result, with what it takes to read a prepared statement's values.
+priv struct MyColumn { name: str, kind: u8, unsigned: bool }
+
+/// A packet that ends a list, which says whether another result follows.
+priv fn my_is_end(p: [u8]) -> bool { p.len() > 0 && p.len() < 9 && p[0] == 0xfe }
+
+/// Reads descriptions of columns, and the packet that ends them.
+priv fn Mysql.columns(mut d: Mysql, count: u64) -> Vec<MyColumn> needs { base.C } fails { base.Fault } {
+    let out: Vec<MyColumn> = []
+    for _ in 0..count {
+        let p = d.packet()?
+        let at: u64 = 0
+        for _ in 0..4 { let _ = my_span(p, mut at)? }
+        let (from, to) = my_span(p, mut at)? ?? (0, 0)
+        let _ = my_span(p, mut at)?
+        let _ = my_int(p, mut at, 7)?
+        let kind = my_int(p, mut at, 1)?.to_u8()
+        out.push(MyColumn { name: std.text.from_utf8_lossy(p.view_range(from, to)), kind, unsigned: my_int(p, mut at, 2)? & 0x20 != 0 })
+    }
+    if count > 0 { let _ = d.packet()? }
+    out
+}
+
+/// What a statement answers with: the columns of rows to come, or none and `affected` is set.
+priv fn Mysql.answer(mut d: Mysql) -> Vec<MyColumn> needs { base.C } fails { base.Fault } {
+    let p = d.packet()?
+    if p[0] == 0xfb {
+        // `LOAD DATA LOCAL` asks for a file. It gets an empty one: a server doesn't pick what to
+        // read from this machine.
+        d.send(b"")?
+        p = d.packet()?
+        if p[0] != 0 { fail my_garbled() }
+    }
+    let at: u64 = 0
+    if p[0] == 0 {
+        at = 1
+        d.affected = my_len(p, mut at)? ?? 0
+        let _ = my_len(p, mut at)?
+        d.more = my_int(p, mut at, 2)? & 8 != 0
+        return []
+    }
+    d.columns(my_len(p, mut at)? ?? 0)?
+}
+
+priv fn my_text_row(p: [u8], width: u64, mut b: RowBuilder) -> Row fails { base.Fault } {
+    let at: u64 = 0
+    for _ in 0..width {
+        match my_span(p, mut at)? { .Some((from, to)) => b.push_bytes(p[from..to]), .None => b.push_null() }
+    }
+    b.finish()
+}
+
+/// A prepared statement's row: a bit for each NULL, then the values in their own forms. The
+/// driver's statements return text and whole numbers only.
+priv fn my_binary_row(p: [u8], columns: Vec<MyColumn>, mut b: RowBuilder) -> Row fails { base.Fault } {
+    let at: u64 = 1 + (columns.len() + 9) / 8
+    if at > p.len() { fail my_garbled() }
+    for i in 0..columns.len() {
+        if p[1 + (i + 2) / 8] >> ((i + 2) % 8).to_u8() & 1 == 1 { b.push_null(); continue }
+        let kind = columns[i].kind
+        let width: u64 = match kind { 1 => 1, 2 | 13 => 2, 3 | 9 => 4, 8 => 8, _ => 0 }
+        if width > 0 {
+            let v = my_int(p, mut at, width)?
+            let top: u64 = 1 << (width * 8 - 1)
+            // Two's complement, by hand: the magnitude of a negative number.
+            if !columns[i].unsigned && v & top != 0 { b.push("-${top - (v & top - 1)}") } else { b.push("$v") }
+        } else if kind == 0 || kind == 15 || kind == 16 || kind >= 245 {
+            match my_span(p, mut at)? { .Some((from, to)) => b.push_bytes(p[from..to]), .None => b.push_null() }
+        } else {
+            fail base.Fault { msg: "the server answered with a type Shokai didn't ask for ($kind)" }
+        }
+    }
+    b.finish()
+}
+
+/// The next row, or nothing after the last. `keep` is false to read past a row without its values,
+/// which leaves an empty one. `binary` rows are a prepared statement's.
+priv fn Mysql.row(mut d: Mysql, columns: Vec<MyColumn>, binary: bool, keep: bool, mut b: RowBuilder) -> Option<Row> needs { base.C } fails { base.Fault } {
+    let len = d.head()?
+    if len == 0 { fail my_garbled() }
+    let first: u8 = d.net.peek(1)[0]
+    if first == 0xff || first == 0xfe && len < 9 {
+        d.more = false
+        let p = d.net.bytes(len)?
+        if first == 0xff { fail my_error(p) }
+        let at: u64 = 3
+        d.more = my_int(p, mut at, 2)? & 8 != 0
+        return .None
+    }
+    if len < MY_PART {
+        // Most rows fit a packet, and are read where they are.
+        let row = if !keep { Row {} } else if binary { my_binary_row(d.net.peek(len), columns, mut b)? } else { my_text_row(d.net.peek(len), columns.len(), mut b)? }
+        d.net.skip(len)?
+        return .Some(row)
+    }
+    if !keep {
+        while len == MY_PART { d.net.skip(len)?; len = d.head()? }
+        d.net.skip(len)?
+        return .Some(Row {})
+    }
+    let whole: Vec<u8> = []
+    d.parts(mut whole, len)?
+    .Some(if binary { my_binary_row(whole, columns, mut b)? } else { my_text_row(whole, columns.len(), mut b)? })
+}
+
+/// Rows reach `emit` as they come off the wire.
+///
+/// When it wants no more, a single statement is killed on the server so it stops sending. The rest
+/// of a batch would be skipped by that, so a batch is read to the end without keeping anything.
+pub fn Mysql.stream(mut d: Mysql, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let can_stop = split_statements(text).len() <= 1
+    let b = RowBuilder.new(cell)
+    let stopped = false
+    d.command_text(MY_QUERY, text)?
+    match (try d.results(can_stop, mut stopped, mut b, emit)) {
+        .Ok(_) => {}
+        // The kill this stream sent itself, once the rows it kept were all it wanted.
+        .Err(e) => if !stopped || !e.msg.starts_with(MY_ERROR) { fail e.clone() }
+    }
+}
+
+priv fn Mysql.results(mut d: Mysql, can_stop: bool, mut stopped: bool, mut b: RowBuilder, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    loop {
+        let columns = d.answer()?
+        if columns.len() == 0 {
+            let _ = emit(.Affected(d.affected))
+        } else {
+            let names: Vec<str> = [c.name.clone() for c in columns]
+            let _ = emit(.Columns(move names))
+            let wanted = true
+            loop {
+                let .Some(row) = d.row(columns, false, wanted, mut b)? else { break }
+                if !wanted { continue }
+                wanted = emit(.Row(row))
+                if !wanted && can_stop && !stopped {
+                    stopped = true
+                    // If it can't be stopped early, the rest is read and thrown away.
+                    let _ = try cancel_mysql(d.canceller())
+                }
+            }
+        }
+        if !d.more { return }
+    }
+}
+
+/// The rows of a statement of the driver's own.
+priv fn Mysql.query(mut d: Mysql, sql: str) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    let rows: Vec<Row> = []
+    d.stream(sql, WHOLE) { move ev =>
+        if move ev is .Row(row) { rows.push(row) }
+        true
+    }?
+    rows
+}
+
+priv fn Mysql.first(mut d: Mysql, sql: str) -> str needs { base.C } fails { base.Fault } {
+    let rows = d.query(sql)?
+    if rows.len() > 0 { rows[0].text(0) } else { "" }
+}
+
+/// Runs a statement of the driver's own with values for its `?`s, sent as text for the server to
+/// convert. `affected` is set when it returns no rows.
+priv fn Mysql.run(mut d: Mysql, sql: str, binds: Vec<Option<str>>) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    d.command_text(MY_PREPARE, sql)?
+    let p = d.packet()?
+    let at: u64 = 1
+    let id = my_int(p, mut at, 4)?.to_u32()
+    let width = my_int(p, mut at, 2)?
+    let count = my_int(p, mut at, 2)?
+    let _ = d.columns(count)?
+    let _ = d.columns(width)?
+    let ran = try d.execute(id, binds)
+    // The server doesn't answer this one.
+    let bye: Vec<u8> = [MY_CLOSE]
+    bye.push_u32_le(id)
+    let _ = try d.command(bye)
+    match ran { .Ok(rows) => rows, .Err(e) => fail e.clone() }
+}
+
+priv fn Mysql.execute(mut d: Mysql, id: u32, binds: Vec<Option<str>>) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    let size: u64 = 0
+    for v in binds { if v is .Some(text) { size += text.len() } }
+    // Values too long to go together go ahead, each on its own.
+    let apart = size > MY_PART - 65_536
+    if apart {
+        for i in 0..binds.len() {
+            let .Some(text) = binds[i] else { continue }
+            let part: Vec<u8> = Vec.with_capacity_u8(text.len() + 7)
+            part.push(MY_LONG_DATA)
+            part.push_u32_le(id)
+            part.push_u16_le(i.to_u16())
+            part.push_str(text)
+            d.command(part)?
+        }
+    }
+    let out: Vec<u8> = [MY_EXECUTE]
+    out.push_u32_le(id)
+    out.push(0)
+    out.push_u32_le(1)
+    if binds.len() > 0 {
+        let nulls = Vec.zeroed_u8((binds.len() + 7) / 8)
+        for i in 0..binds.len() { if binds[i] is .None { nulls[i / 8] = nulls[i / 8] | 1 << (i % 8).to_u8() } }
+        out.push_bytes(nulls)
+        out.push(1)
+        for v in binds { out.push_u16_le(if v is .None { 6 } else { 253 }) }
+        if !apart { for v in binds { if v is .Some(text) { my_push_text(mut out, text) } } }
+    }
+    d.command(out)?
+    let rows: Vec<Row> = []
+    let b = RowBuilder.new(WHOLE)
+    loop {
+        let columns = d.answer()?
+        if columns.len() > 0 {
+            loop {
+                let .Some(row) = d.row(columns, true, true, mut b)? else { break }
+                rows.push(row)
+            }
+        }
+        if !d.more { return rows }
+    }
+}
+
+// ---- What is there ------------------------------------------------------------------------------
+
+/// Every database's tables, views, routines and triggers, each database a schema: MySQL's
+/// databases are what other engines call schemas, and one connection reaches them all. The current
+/// database comes first.
+pub fn Mysql.relations(mut d: Mysql) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    let rows = d.query("""
+        SELECT * FROM (
+        SELECT TABLE_SCHEMA AS s, TABLE_NAME AS n, TABLE_TYPE AS k FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+        UNION ALL
+        SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES
+        WHERE ROUTINE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+        UNION ALL
+        SELECT TRIGGER_SCHEMA, TRIGGER_NAME, 'TRIGGER' FROM information_schema.TRIGGERS
+        WHERE TRIGGER_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+        ) r
+        ORDER BY s = DATABASE() DESC, s, n
+        """)?
+    [
+        Relation {
+            schema: r.value(0)
+            name: r.text(1)
+            kind: match r.text(2) {
+                "VIEW" | "SYSTEM VIEW" => .View
+                "FUNCTION" => .Function
+                "PROCEDURE" => .Procedure
+                "TRIGGER" => .Trigger
+                _ => .Table
+            }
+        } for r in rows
+    ]
+}
+
+pub fn Mysql.definition(mut d: Mysql, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let (statement, column): (str, u64) = match r.kind {
+        .View => ("VIEW", 1)
+        .Function => ("FUNCTION", 2)
+        .Procedure => ("PROCEDURE", 2)
+        .Trigger => ("TRIGGER", 2)
+        _ => ("TABLE", 1)
+    }
+    let rows = d.query("SHOW CREATE $statement ${qualified_name(.Mysql, r)}")?
+    if rows.len() == 0 { fail base.Fault { msg: "the server returned no definition" } }
+    "${rows[0].text(column).trim_end()};"
+}
+
+pub fn Mysql.structure(mut d: Mysql, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    let table: Vec<Option<str>> = [r.schema.clone(), .Some(r.name.clone())]
+    let t = TableStructure {}
+    for row in d.run("""
+        SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?
+        ORDER BY ORDINAL_POSITION
+        """, table)? {
+        t.columns.push(ColumnInfo {
+            name: row.text(0)
+            data_type: row.text(1)
+            nullable: row.text(2) == "YES"
+            default: row.value(3)
+            primary_key: row.text(4) == "PRI"
+        })
+    }
+    for row in d.run("""
+        SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME
+        FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?
+        ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME, SEQ_IN_INDEX
+        """, table)? {
+        let name = row.text(0)
+        // Functional indexes have no column name.
+        let column = row.value(2) ?? "<expression>"
+        let last = t.indexes.len()
+        if last > 0 && t.indexes[last - 1].name == name {
+            t.indexes[last - 1].columns.push(column)
+        } else {
+            // MySQL has no partial indexes.
+            t.indexes.push(IndexInfo { primary: name == "PRIMARY", unique: row.text(1) == "0", columns: [column], name, partial: false })
+        }
+    }
+    for row in d.run("""
+        SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA,
+               REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+        FROM information_schema.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?
+          AND REFERENCED_TABLE_NAME IS NOT NULL
+        ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION
+        """, table)? {
+        let name = row.text(0)
+        let last = t.foreign_keys.len()
+        if last > 0 && t.foreign_keys[last - 1].name == name {
+            t.foreign_keys[last - 1].columns.push(row.text(1))
+            t.foreign_keys[last - 1].ref_columns.push(row.text(4))
+        } else {
+            t.foreign_keys.push(ForeignKey { name, columns: [row.text(1)], ref_schema: row.value(2), ref_table: row.text(3), ref_columns: [row.text(4)] })
+        }
+    }
+    t
+}
+
+// ---- Edits --------------------------------------------------------------------------------------
+
+/// Each column's type, as `information_schema` names it: `int`, `varchar`, `json`.
+priv fn Mysql.data_types(mut d: Mysql, r: Relation) -> std.Map<str, str> needs { base.C } fails { base.Fault } {
+    let types: std.Map<str, str> = std.Map.new()
+    for row in d.run("""
+        SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?
+        """, [r.schema.clone(), .Some(r.name.clone())])? {
+        types.insert(row.text(0), std.text.ascii_lower_str(row.text(1)))
+    }
+    types
+}
+
+priv const MY_UNCOMPARABLE: [str; 20] = [
+    "float", "double", "real", "json", "bit", "binary", "varbinary", "tinyblob", "blob",
+    "mediumblob", "longblob", "geometry", "point", "linestring", "polygon", "multipoint",
+    "multilinestring", "multipolygon", "geometrycollection", "geomcollection",
+]
+
+/// The values whose text MySQL turns back into the same value. A float's shown digits aren't its
+/// stored bits; binary, JSON and spatial values don't compare equal to their text.
+priv fn my_comparable(types: std.Map<str, str>, key: Vec<ColumnValue>) -> Vec<ColumnValue> {
+    let out: Vec<ColumnValue> = []
+    for k in key {
+        if types.get_view_str(k.name) is .Some(kind) && !base.among(kind, MY_UNCOMPARABLE) { out.push(k.clone()) }
+    }
+    out
+}
+
+pub fn Mysql.comparable(mut d: Mysql, r: Relation, key: Vec<ColumnValue>) -> Vec<ColumnValue> needs { base.C } fails { base.Fault } {
+    my_comparable(d.data_types(r)?, key)
+}
+
+/// `` `a` = ? AND `b` IS NULL ``, adding the values for its placeholders.
+priv fn my_filter(mut binds: Vec<Option<str>>, key: Vec<ColumnValue>) -> str fails { base.Fault } {
+    if key.len() == 0 { fail base.Fault { msg: "rows can only be changed in tables with a key" } }
+    let parts: Vec<str> = []
+    for k in key {
+        let column = DriverKind.Mysql.quote_ident(k.name)
+        if k.value is .Some(_) {
+            parts.push("$column = ?")
+            binds.push(k.value.clone())
+        } else {
+            parts.push("$column IS NULL")
+        }
+    }
+    std.text.join(parts, " AND ")
+}
+
+/// The `WHERE` that finds an edited row. Matching every column takes those that can be compared,
+/// and one row of those that match, which must then be identical.
+priv fn Mysql.find(mut d: Mysql, table: str, types: std.Map<str, str>, mut binds: Vec<Option<str>>, key: Vec<ColumnValue>, how: Match) -> str needs { base.C } fails { base.Fault } {
+    if !(how is .AllColumns) { return my_filter(mut binds, key)? }
+    let compared = my_comparable(types, key)
+    let own: Vec<Option<str>> = []
+    let filter = my_filter(mut own, compared)?
+    let found = d.run("SELECT COUNT(*) FROM $table WHERE $filter", own)?
+    let matches = if found.len() > 0 { base.parse_u64(found[0].text(0)) ?? 0 } else { 0 }
+    if matches > 1 && compared.len() < types.len() {
+        fail base.Fault { msg: "$matches rows have the same values in the columns that can be compared, so this one can't be told apart; choose key columns for the table" }
+    }
+    for v in own { binds.push(v.clone()) }
+    "$filter LIMIT 1"
+}
+
+priv fn Mysql.change(mut d: Mysql, table: str, types: std.Map<str, str>, change: RowChange) -> u64 needs { base.C } fails { base.Fault } {
+    let binds: Vec<Option<str>> = []
+    let sql = match change {
+        .Update { key, values, how } => {
+            let set: Vec<str> = []
+            for v in values {
+                set.push("${DriverKind.Mysql.quote_ident(v.name)} = ?")
+                binds.push(v.value.clone())
+            }
+            "UPDATE $table SET ${std.text.join(set, ", ")} WHERE ${d.find(table, types, mut binds, key, how)?}"
+        }
+        .Insert(values) => {
+            let names: Vec<str> = [DriverKind.Mysql.quote_ident(v.name) for v in values]
+            let marks: Vec<str> = []
+            for v in values {
+                marks.push("?")
+                binds.push(v.value.clone())
+            }
+            "INSERT INTO $table (${std.text.join(names, ", ")}) VALUES (${std.text.join(marks, ", ")})"
+        }
+        .Delete { key, how } => "DELETE FROM $table WHERE ${d.find(table, types, mut binds, key, how)?}"
+    }
+    let _ = d.run(sql, binds)?
+    let count = d.affected
+    check_one(change, count)?
+    count
+}
+
+pub fn Mysql.apply_changes(mut d: Mysql, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    let table = qualified_name(.Mysql, r)
+    let types: std.Map<str, str> = std.Map.new()
+    for change in changes {
+        let all = match change { .Update { how, .. } => how is .AllColumns, .Delete { how, .. } => how is .AllColumns, .Insert(_) => false }
+        if all { types = d.data_types(r)?; break }
+    }
+    let _ = d.query("START TRANSACTION")?
+    let changed: u64 = 0
+    for change in changes {
+        match (try d.change(table, types, change)) {
+            .Ok(n) => changed += n
+            .Err(e) => {
+                let _ = try d.query("ROLLBACK")
+                fail e.clone()
+            }
+        }
+    }
+    let _ = d.query("COMMIT")?
+    changed
+}
+
+// ---- Tests --------------------------------------------------------------------------------------
+
+priv fn my_parsed(text: str) -> ConnectParams needs { base.C, base.Sys } fails { base.Fault } {
+    parse_mysql(text)? ?? ConnectParams.new(.Sqlite)
+}

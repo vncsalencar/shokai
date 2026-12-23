@@ -1,0 +1,447 @@
+/// Where the tabs are: a tree of splits with groups of tabs at its ends, and the sidebar's dock on
+/// the left. Plain data, with the places everything gets in the window worked out from it, so that
+/// a tab's own node never changes its path and keeps its focus when it moves.
+namespace app
+
+/// The least a pane is made along its split.
+pub const PANE_MIN: f32 = 100.0
+/// A strip of tabs and the line under it.
+pub const STRIP: f32 = 32.0
+pub const SIDE_WIDTH: f32 = 260.0
+
+/// A split, or a group of tabs of which one shows.
+pub struct Node {
+    pub id: u64
+    pub split: bool = false
+    /// A split whose parts stand one under the other.
+    pub down: bool = false
+    pub kids: Vec<Node> = []
+    /// The numbers of a group's tabs.
+    pub tabs: Vec<u64> = []
+    /// Which of them shows, counted from 0.
+    pub active: u64 = 0
+    /// Its length along the split it is in. 0 takes an equal share of what is left.
+    pub size: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Edge { Left, Right, Top, Bottom }
+
+/// Where a dragged tab would land.
+@derive(Copy, Eq)
+pub enum Drop { Nowhere, Before { tab: u64 }, End { group: u64 }, Into { group: u64 }, Beside { group: u64, edge: Edge } }
+
+pub struct Dock {
+    pub center: Node
+    pub side: Node
+    pub side_open: bool = true
+    pub side_size: f32 = SIDE_WIDTH
+    /// The group that covers the others, or 0.
+    pub zoomed: u64 = 0
+    priv next: u64 = 3
+}
+
+/// A group and the part of the window it has, its strip included.
+@derive(Copy)
+pub struct Pane { pub group: u64, pub at: ui.Rect }
+
+/// The line between two parts of a split, or beside the sidebar when `split` is 0.
+@derive(Copy)
+pub struct Grip { pub split: u64, pub ix: u64, pub down: bool, pub at: ui.Rect }
+
+pub fn Dock.new() -> Dock {
+    Dock { center: Node { id: 1, split: true }, side: Node { id: 2 } }
+}
+
+pub fn Dock.from(move center: Node, move side: Node, next: u64) -> Dock { Dock { center, side, next } }
+
+fn Dock.fresh(mut d: Dock) -> u64 {
+    d.next += 1
+    d.next - 1
+}
+
+// ---- looking around
+
+/// The groups under a node, left to right and top to bottom.
+fn Node.each_group(n: Node, mut out: Vec<(u64, u64)>) {
+    if !n.split { out.push((n.id, if n.tabs.is_empty() { 0 } else { n.tabs[n.active] })); return }
+    for k in n.kids { k.each_group(mut out) }
+}
+
+fn Node.each_tab(n: Node, mut out: Vec<u64>) {
+    for t in n.tabs { out.push(t) }
+    for k in n.kids { k.each_tab(mut out) }
+}
+
+fn Node.group_of(n: Node, tab: u64) -> Option<u64> {
+    if n.tabs.contains(tab) { return .Some(n.id) }
+    for k in n.kids { if k.group_of(tab) is .Some(g) { return .Some(g) } }
+    .None
+}
+
+fn Node.tabs_of(n: Node, group: u64) -> Option<(Vec<u64>, u64)> {
+    if n.id == group && !n.split { return .Some((n.tabs.clone(), n.active)) }
+    for k in n.kids { if k.tabs_of(group) is .Some(x) { return .Some(x.clone()) } }
+    .None
+}
+
+/// The tabs in the middle, in the order they are shown.
+pub fn Dock.order(d: Dock) -> Vec<u64> {
+    let out: Vec<u64> = []
+    d.center.each_tab(mut out)
+    out
+}
+
+pub fn Dock.group_of(d: Dock, tab: u64) -> Option<u64> { match d.center.group_of(tab) { .Some(g) => .Some(g), .None => d.side.group_of(tab) } }
+/// A group's tabs, and which of them shows.
+pub fn Dock.tabs_of(d: Dock, group: u64) -> (Vec<u64>, u64) {
+    if d.center.tabs_of(group) is .Some(x) { return x.clone() }
+    d.side.tabs_of(group) ?? ([], 0)
+}
+
+/// The tab each group shows: the group, then the tab.
+pub fn Dock.shown(d: Dock) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    d.center.each_group(mut out)
+    d.side.each_group(mut out)
+    out
+}
+
+pub fn Dock.is_empty(d: Dock) -> bool { d.order().is_empty() }
+
+/// Whether a tab may be dragged or closed: not the last one of its region, nor one that covers
+/// the rest.
+pub fn Dock.is_loose(d: Dock, tab: u64) -> bool {
+    let out: Vec<u64> = []
+    if d.center.group_of(tab) is .Some(_) { d.center.each_tab(mut out) } else { d.side.each_tab(mut out) }
+    d.zoomed == 0 && out.len() > 1
+}
+
+// ---- places
+
+/// The lengths of a split's parts when it is `total` long.
+pub fn lengths(n: Node, total: f32) -> Vec<f32> {
+    let count = n.kids.len()
+    if count == 0 { return [] }
+    let fixed: f32 = 0.0
+    let free: u64 = 0
+    for k in n.kids { if k.size > 0.0 { fixed += k.size } else { free += 1 } }
+    let share = if free == 0 { 0.0 } else { std.f32.max(PANE_MIN, (total - fixed) / free.to_f32()) }
+    let sum = fixed + share * free.to_f32()
+    let out: Vec<f32> = [(if k.size > 0.0 { k.size } else { share }) * total / sum for k in n.kids]
+    if total < PANE_MIN * count.to_f32() { return out }
+    // What fell under the least takes from the longest.
+    for i in 0..count {
+        while out[i] < PANE_MIN - 0.01 {
+            let most: u64 = 0
+            for j in 0..count { if out[j] > out[most] { most = j } }
+            let take = std.f32.min(PANE_MIN - out[i], out[most] - PANE_MIN)
+            if take <= 0.0 { break }
+            out[i] += take
+            out[most] -= take
+        }
+    }
+    out
+}
+
+fn Node.places(n: Node, at: ui.Rect, mut panes: Vec<Pane>, mut grips: Vec<Grip>) {
+    if !n.split { panes.push(Pane { group: n.id, at }); return }
+    let from: f32 = 0.0
+    let sizes = lengths(n, if n.down { at.h } else { at.w })
+    for i in 0..n.kids.len() {
+        let long = sizes[i]
+        let part = if n.down { ui.Rect { x: at.x, y: at.y + from, w: at.w, h: long } } else { ui.Rect { x: at.x + from, y: at.y, w: long, h: at.h } }
+        n.kids[i].places(part, mut panes, mut grips)
+        from += long
+        if i + 1 < n.kids.len() {
+            let line = if n.down { ui.Rect { x: at.x, y: at.y + from, w: at.w, h: 1.0 } } else { ui.Rect { x: at.x + from, y: at.y, w: 1.0, h: at.h } }
+            grips.push(Grip { split: n.id, ix: i, down: n.down, at: line })
+        }
+    }
+}
+
+/// How wide the sidebar is in an area: at most 45 % of it, and never over 600.
+pub fn side_width(want: f32, area: f32) -> f32 {
+    std.f32.max(PANE_MIN, std.f32.min(want, std.f32.min(area * 0.45, 600.0)))
+}
+
+fn Dock.middle(d: Dock, area: ui.Rect) -> ui.Rect {
+    let w = if d.side_open { d.side_width_in(area) } else { 0.0 }
+    ui.Rect { x: area.x + w, y: area.y, w: area.w - w, h: area.h }
+}
+fn Dock.side_width_in(d: Dock, area: ui.Rect) -> f32 { std.f32.min(d.side_size, std.f32.max(PANE_MIN, area.w - PANE_MIN)) }
+
+/// The panes that show and the lines between them.
+pub fn Dock.places(d: Dock, area: ui.Rect) -> (Vec<Pane>, Vec<Grip>) {
+    let panes: Vec<Pane> = []
+    let grips: Vec<Grip> = []
+    if d.zoomed != 0 { return ([Pane { group: d.zoomed, at: area }], grips) }
+    if d.side_open {
+        let w = d.side_width_in(area)
+        d.side.places(ui.Rect { x: area.x, y: area.y, w, h: area.h }, mut panes, mut grips)
+        grips.push(Grip { split: 0, ix: 0, down: false, at: ui.Rect { x: area.x + w - 1.0, y: area.y, w: 1.0, h: area.h } })
+    }
+    d.center.places(d.middle(area), mut panes, mut grips)
+    (panes, grips)
+}
+
+fn Node.fix(mut n: Node, w: f32, h: f32) {
+    if !n.split { return }
+    let sizes = lengths(n, if n.down { h } else { w })
+    for i in 0..n.kids.len() {
+        n.kids[i].size = sizes[i]
+        if n.down { n.kids[i].fix(w, sizes[i]) } else { n.kids[i].fix(sizes[i], h) }
+    }
+}
+
+/// Writes down the lengths everything has in an area, which is what is saved and split.
+pub fn Dock.fix(mut d: Dock, area: ui.Rect) {
+    let m = d.middle(area)
+    d.center.fix(m.w, m.h)
+    d.side.fix(d.side_width_in(area), area.h)
+}
+
+// ---- changing
+
+/// Moves the line after part `ix` by `by`. What grows takes from the parts after it, each down to
+/// the least; what shrinks past it goes on into those before.
+pub fn moved(sizes: Vec<f32>, ix: u64, by: f32) -> Vec<f32> {
+    let out = sizes.clone()
+    let left = std.f32.abs(by)
+    if by > 0.0 {
+        for j in (ix + 1)..out.len() {
+            let take = std.f32.min(left, std.f32.max(0.0, out[j] - PANE_MIN))
+            out[j] -= take
+            out[ix] += take
+            left -= take
+        }
+    } else {
+        let j = ix + 1
+        while j > 0 {
+            j -= 1
+            let take = std.f32.min(left, std.f32.max(0.0, out[j] - PANE_MIN))
+            out[j] -= take
+            out[ix + 1] += take
+            left -= take
+        }
+    }
+    out
+}
+
+fn Node.sizes_of(n: Node, split: u64) -> Option<Vec<f32>> {
+    if n.id == split && n.split { return .Some([k.size for k in n.kids]) }
+    for k in n.kids { if k.sizes_of(split) is .Some(x) { return .Some(x.clone()) } }
+    .None
+}
+fn Node.set_sizes(mut n: Node, split: u64, sizes: Vec<f32>) {
+    if n.id == split && n.split { for i in 0..n.kids.len() { n.kids[i].size = sizes[i] }; return }
+    for i in 0..n.kids.len() { n.kids[i].set_sizes(split, sizes) }
+}
+
+pub fn Dock.sizes_of(d: Dock, split: u64) -> Vec<f32> { d.center.sizes_of(split) ?? (d.side.sizes_of(split) ?? []) }
+pub fn Dock.set_sizes(mut d: Dock, split: u64, sizes: Vec<f32>) {
+    d.center.set_sizes(split, sizes)
+    d.side.set_sizes(split, sizes)
+}
+
+/// Drops empty groups and splits, puts the only part of a split in its place, and joins a split
+/// with the one it is in when both go the same way. The root stays as it is.
+fn tidied(move n: Node, root: bool) -> Option<Node> {
+    if !n.split {
+        if n.active >= n.tabs.len() { n.active = if n.tabs.is_empty() { 0 } else { n.tabs.len() - 1 } }
+        return if n.tabs.is_empty() && !root { .None } else { .Some(n) }
+    }
+    let kids: Vec<Node> = []
+    for k in move std.mem.replace(mut n.kids, []) {
+        let done = tidied(move k, false)
+        if move done is .Some(t) {
+            if t.split && t.down == n.down {
+                let sum: f32 = 0.0
+                for g in t.kids { sum += g.size }
+                let slot = t.size
+                for g in move std.mem.replace(mut t.kids, []) {
+                    g.size = if slot == 0.0 || sum == 0.0 { 0.0 } else { g.size * slot / sum }
+                    kids.push(move g)
+                }
+            } else {
+                kids.push(move t)
+            }
+        }
+    }
+    if !root && kids.len() < 2 {
+        let slot = n.size
+        for k in move kids { k.size = slot; return .Some(k) }
+        return .None
+    }
+    n.kids = move kids
+    .Some(n)
+}
+
+fn Dock.tidy(mut d: Dock) {
+    let center = tidied(move std.mem.replace(mut d.center, Node { id: 1, split: true }), true)
+    if move center is .Some(n) { d.center = move n }
+    let side = tidied(move std.mem.replace(mut d.side, Node { id: 2 }), true)
+    if move side is .Some(n) { d.side = move n }
+    if d.zoomed != 0 && !d.shown().any({ g => g.0 == d.zoomed }) { d.zoomed = 0 }
+}
+
+/// Takes a tab out. The one after it shows in its place.
+fn Node.take(mut n: Node, tab: u64) -> bool {
+    if (n.tabs.find_index { t => t == tab }) is .Some(i) {
+        let _ = try n.tabs.remove(i)
+        if i < n.active || (n.active > 0 && n.active >= n.tabs.len()) { n.active -= 1 }
+        return true
+    }
+    for i in 0..n.kids.len() { if n.kids[i].take(tab) { return true } }
+    false
+}
+
+/// Puts a tab in a group before place `at`, or last.
+fn Node.put(mut n: Node, group: u64, tab: u64, at: Option<u64>, show: bool) -> bool {
+    if n.id == group && !n.split {
+        let i = std.num.min(at ?? n.tabs.len(), n.tabs.len())
+        let _ = try n.tabs.insert(i, tab)
+        if show || n.tabs.len() == 1 { n.active = i } else if i <= n.active { n.active += 1 }
+        return true
+    }
+    for i in 0..n.kids.len() { if n.kids[i].put(group, tab, at, show) { return true } }
+    false
+}
+
+/// Puts a node beside a group: in the group's own split when that goes the same way, and then it
+/// has half of the group's place, or in a new split of the two.
+fn Node.put_beside(mut n: Node, group: u64, edge: Edge, mut new: Option<Node>, split: u64) {
+    let down = edge is .Top | .Bottom
+    let first = edge is .Left | .Top
+    for i in 0..n.kids.len() {
+        if n.kids[i].id != group || n.kids[i].split { n.kids[i].put_beside(group, edge, mut new, split); continue }
+        let fresh = std.mem.replace(mut new, .None)
+        if move fresh is .Some(x) {
+            if n.down == down {
+                n.kids[i].size /= 2.0
+                x.size = n.kids[i].size
+                let _ = try n.kids.insert(if first { i } else { i + 1 }, move x)
+            } else {
+                let size = n.kids[i].size
+                let old = std.mem.replace(mut n.kids[i], Node { id: split, split: true, down, size })
+                old.size = 0.0
+                x.size = 0.0
+                if first { n.kids[i].kids.push(move x); n.kids[i].kids.push(move old) } else { n.kids[i].kids.push(move old); n.kids[i].kids.push(move x) }
+            }
+        }
+        return
+    }
+}
+
+/// Adds a tab last in the group of `beside`, or in the first group there is.
+pub fn Dock.add(mut d: Dock, tab: u64, beside: u64) {
+    let group = match d.center.group_of(beside) {
+        .Some(g) => g
+        .None => {
+            let all: Vec<(u64, u64)> = []
+            d.center.each_group(mut all)
+            if all.is_empty() {
+                let id = d.fresh()
+                d.center.kids.push(Node { id })
+                id
+            } else { all[0].0 }
+        }
+    }
+    let _ = d.center.put(group, tab, .None, true)
+    d.zoomed = if d.zoomed == group { group } else { 0 }
+}
+
+pub fn Dock.remove(mut d: Dock, tab: u64) {
+    if !d.center.take(tab) { let _ = d.side.take(tab) }
+    d.tidy()
+}
+
+fn Node.show(mut n: Node, tab: u64) {
+    if (n.tabs.find_index { t => t == tab }) is .Some(i) { n.active = i }
+    for i in 0..n.kids.len() { n.kids[i].show(tab) }
+}
+/// Brings a tab to the front of its group, and out from under one that covers it.
+pub fn Dock.show(mut d: Dock, tab: u64) {
+    d.center.show(tab)
+    d.side.show(tab)
+    if d.zoomed != 0 && d.group_of(tab) != .Some(d.zoomed) { d.zoomed = 0 }
+}
+
+/// Lets go of a dragged tab. Says whether anything moved.
+pub fn Dock.drop(mut d: Dock, tab: u64, to: Drop, area: ui.Rect) -> bool {
+    let .Some(own) = d.group_of(tab) else { return false }
+    let (mates, on) = d.tabs_of(own)
+    let front = mates[on]
+    match to {
+        .Nowhere => return false
+        .Before { tab: next } => {
+            if next == tab { return false }
+            let .Some(group) = d.group_of(next) else { return false }
+            d.take_only(tab)
+            let (left, _) = d.tabs_of(group)
+            d.put(group, tab, left.find_index { t => t == next }, true)
+        }
+        .End { group } => {
+            d.take_only(tab)
+            d.put(group, tab, .None, false)
+            if group == own { d.show(front) }
+        }
+        .Into { group } => {
+            if group == own { return false }
+            d.take_only(tab)
+            d.put(group, tab, .None, true)
+        }
+        .Beside { group, edge } => {
+            if group == own && mates.len() == 1 { return false }
+            d.fix(area)
+            d.take_only(tab)
+            let new: Option<Node> = .Some(Node { id: d.fresh(), tabs: [tab] })
+            let split = d.fresh()
+            if d.side.id == group {
+                // The dock's root is the group itself: it becomes a split of the two.
+                let old = std.mem.replace(mut d.side, Node { id: d.next, split: true, down: edge is .Top | .Bottom })
+                d.next += 1
+                d.side.kids.push(move old)
+            }
+            d.center.put_beside(group, edge, mut new, split)
+            d.side.put_beside(group, edge, mut new, split)
+        }
+    }
+    d.tidy()
+    true
+}
+fn Dock.take_only(mut d: Dock, tab: u64) { if !d.center.take(tab) { let _ = d.side.take(tab) } }
+fn Dock.put(mut d: Dock, group: u64, tab: u64, at: Option<u64>, show: bool) { if !d.center.put(group, tab, at, show) { let _ = d.side.put(group, tab, at, show) } }
+
+/// Which part of a group's content the pointer is over: an edge within 35 % of it, sides first.
+pub fn aim(at: ui.Rect, group: u64, x: f32, y: f32) -> Drop {
+    let (fx, fy) = ((x - at.x) / at.w, (y - at.y) / at.h)
+    if fx < 0.0 || fx > 1.0 || fy < 0.0 || fy > 1.0 { return .Nowhere }
+    if fx < 0.35 { return .Beside { group, edge: .Left } }
+    if fx > 0.65 { return .Beside { group, edge: .Right } }
+    if fy < 0.35 { return .Beside { group, edge: .Top } }
+    if fy > 0.65 { return .Beside { group, edge: .Bottom } }
+    .Into { group }
+}
+
+/// The part of a group's content that a drop would take.
+pub fn landing(at: ui.Rect, edge: Option<Edge>) -> ui.Rect {
+    let (w, h) = (at.w / 2.0, at.h / 2.0)
+    match edge {
+        .None => at
+        .Some(.Left) => ui.Rect { w, ..at }
+        .Some(.Right) => ui.Rect { x: at.x + w, w, ..at }
+        .Some(.Top) => ui.Rect { h, ..at }
+        .Some(.Bottom) => ui.Rect { y: at.y + h, h, ..at }
+    }
+}
+
+fn Node.rename(mut n: Node, old: u64, new: u64) {
+    for i in 0..n.tabs.len() { if n.tabs[i] == old { n.tabs[i] = new } }
+    for i in 0..n.kids.len() { n.kids[i].rename(old, new) }
+}
+/// Gives a tab another number.
+pub fn Dock.rename(mut d: Dock, old: u64, new: u64) {
+    d.center.rename(old, new)
+    d.side.rename(old, new)
+}

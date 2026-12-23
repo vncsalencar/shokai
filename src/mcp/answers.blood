@@ -1,0 +1,459 @@
+/// What each tool answers: JSON, as text for the assistant.
+namespace mcp
+
+/// The longest value sent back, in bytes; longer ones are cut and end in `…`. Keeps one large
+/// document from filling the assistant's context.
+priv const CELL_BYTES: u64 = 2048
+
+priv fn trouble(msg: str) -> base.Fault { base.Fault { msg: msg.clone() } }
+
+// ---- Which connections --------------------------------------------------------------------------
+
+/// Which saved connections are offered: all of them, or those named and those in the projects
+/// named, kept by id so renames don't matter.
+struct Scope { all: bool = true, connections: Vec<str> = [], projects: Vec<str> = [] }
+
+fn Scope.new(o: Options) -> Scope needs { base.C, base.Sys } fails { base.Fault } {
+    if o.connections.len() == 0 && o.projects.len() == 0 { return Scope {} }
+    let saved = store.Store.load()
+    let s = Scope { all: false }
+    for name in o.connections { s.connections.push(saved.find(name)?.id.clone()) }
+    for name in o.projects { s.projects.push(saved.find_project(name)?.id.clone()) }
+    s
+}
+
+/// The connections on offer now, read fresh from the store.
+priv fn Scope.offered(s: Scope) -> Vec<store.Saved> needs { base.C, base.Sys } {
+    let saved = store.Store.load()
+    let all = saved.sorted()
+    if s.all { return all }
+    let ids = s.connections.clone()
+    for id in s.projects { if saved.project(id) is .Some(p) { for c in p.connections { ids.push(c.clone()) } } }
+    [c.clone() for c in all if ids.contains(c.id)]
+}
+
+/// One connection on offer, by name or id.
+priv fn Scope.find(s: Scope, wanted: str) -> store.Saved needs { base.C, base.Sys } fails { base.Fault } {
+    pick(s.offered(), wanted)?
+}
+
+fn pick(offered: Vec<store.Saved>, wanted: str) -> store.Saved fails { base.Fault } {
+    for c in offered { if c.id == wanted { return c.clone() } }
+    let lower = std.text.lower(wanted)
+    let named: Vec<store.Saved> = [c.clone() for c in offered if std.text.lower(c.name) == lower]
+    if named.len() == 0 { fail trouble("no connection “$wanted”; call list_connections for the ones available") }
+    if named.len() > 1 { fail trouble("several connections are named “$wanted”; pass the id from list_connections") }
+    named[0].clone()
+}
+
+// ---- Work on a connection -----------------------------------------------------------------------
+
+/// What a call wants done on a connection. It runs on a thread of its own, so it is spelled out
+/// here rather than passed as code.
+enum Work {
+    Databases
+    Tables(Option<str>)
+    Describe(str)
+    /// Runs a statement. With `refusal`, one that writes is refused with it.
+    Execute { sql: str, limits: db.Limits, refusal: Option<str> }
+}
+
+enum Outcome { Text(str), Rows(db.QueryResult) }
+
+fn Work.run(w: Work, mut c: db.Conn) -> Outcome needs { base.C } fails { base.Fault } {
+    match w {
+        .Databases => .Text(cmd.json_texts(c.databases()?))
+        .Tables(schema) => .Text(cmd.json_list([cmd.relation_json(r) for r in c.relations()? if schema is .None || r.schema == schema]))
+        .Describe(table) => {
+            let r = cmd.find_relation(mut c, table)?
+            let o = cmd.structure_json(r, c.structure(r)?)
+            if !(r.kind is .Table) && (try c.definition(r)) is .Ok(text) { o.text("definition", text) }
+            .Text(o.done())
+        }
+        .Execute { sql, limits, refusal } => {
+            if refusal is .Some(why) && c.writes(sql) { fail trouble(why) }
+            .Rows(c.execute(sql, limits)?)
+        }
+    }
+}
+
+/// A cell of a notebook that is being run, to keep the run in it afterwards.
+struct CellRun { notebook: str, index: u64, sql: str }
+
+/// A call that needs a connection.
+struct Job { saved: store.Saved, work: Work, cell: Option<CellRun> = .None }
+
+/// What a call comes to at first: an answer, or work for another thread.
+enum Step { Answer(str), Work(Job) }
+
+struct Server { scope: Scope, allow_writes: bool, max_rows: u64, timeout: u64 }
+
+/// Answers a call, or says what has to be done on a connection for it.
+fn Server.start(s: Server, tool: str, a: Args) -> Step needs { base.C, base.Sys } fails { base.Fault } {
+    match tool {
+        "list_connections" => .Answer(s.list_connections())
+        "list_databases" => .Work(Job { saved: s.scope.find(a.text("connection"))?, work: .Databases })
+        "list_tables" => .Work(Job { saved: s.scope.find(a.text("connection"))?, work: .Tables(a.maybe("schema")) })
+        "describe_table" => .Work(Job { saved: s.scope.find(a.text("connection"))?, work: .Describe(a.text("table")) })
+        "query" => {
+            let rows = a.maybe_number("max_rows") ?? 100
+            let limits = db.Limits { max_rows: if rows < 1 { 1 } else if rows > s.max_rows { s.max_rows } else { rows }, max_bytes: 4 * 1024 * 1024, cell_bytes: CELL_BYTES }
+            let hint = if s.allow_writes { "use the execute tool" } else { "the server was started without --allow-writes" }
+            .Work(Job {
+                saved: s.scope.find(a.text("connection"))?
+                work: .Execute { sql: a.text("sql"), limits, refusal: .Some("this statement writes, and query only reads; $hint") }
+            })
+        }
+        "execute" => {
+            let saved = s.scope.find(a.text("connection"))?
+            if untouchable(saved) is .Some(why) { fail trouble(why) }
+            let limits = db.Limits { max_rows: 100, max_bytes: 4 * 1024 * 1024, cell_bytes: CELL_BYTES }
+            .Work(Job { saved, work: .Execute { sql: a.text("sql"), limits, refusal: .None } })
+        }
+        "list_projects" => .Answer(s.list_projects())
+        "list_notebooks" => .Answer(s.list_notebooks(a)?)
+        "read_notebook" => {
+            let (_, id, n) = s.notebook(a)?
+            let cells: Vec<str> = []
+            for i in 0..n.cells.len() {
+                let runs = n.cells[i].runs.len()
+                let o = cmd.Object.new()
+                o.put("cell", "${i + 1}")
+                o.text("sql", n.cells[i].sql)
+                o.put("runs", "$runs")
+                o.put("latest", if runs == 0 { "null" } else { run_json(n.cells[i].runs[runs - 1], runs, 20).done() })
+                cells.push(o.done())
+            }
+            let o = cmd.Object.new()
+            o.text("notebook", n.name)
+            o.text("id", id)
+            o.put("cells", cmd.json_list(cells))
+            .Answer(o.done())
+        }
+        "notebook_history" => {
+            let (_, _, n) = s.notebook(a)?
+            let c = cell(n, a.number("cell"))?
+            let o = cmd.Object.new()
+            o.put("cell", "${a.number("cell")}")
+            o.text("sql", c.sql)
+            o.put("runs", cmd.json_list([run_json(c.runs[i], i + 1, 0).done() for i in 0..c.runs.len()]))
+            .Answer(o.done())
+        }
+        "get_run" => {
+            let (_, _, n) = s.notebook(a)?
+            let c = cell(n, a.number("cell"))?
+            let number = a.maybe_number("run") ?? c.runs.len()
+            .Answer(run_json(run_at(c, number)?, number, store.MAX_ROWS).done())
+        }
+        "diff_runs" => {
+            let (_, _, n) = s.notebook(a)?
+            let c = cell(n, a.number("cell"))?
+            let to = a.maybe_number("to") ?? c.runs.len()
+            let from = a.maybe_number("from") ?? (if to > 0 { to - 1 } else { 0 })
+            .Answer(diff_json(run_at(c, from)?, run_at(c, to)?, from, to))
+        }
+        "create_notebook" => {
+            let saved = s.scope.find(a.text("connection"))?
+            let name = a.text("name").trim()
+            if name == "" { fail trouble("give the notebook a name") }
+            // Ids are the time in milliseconds, and an assistant can be quicker than that.
+            let id = store.new_notebook_id()
+            while (store.notebooks(saved.id).find_index { n => n.id == id }) is .Some(_) {
+                std.sys.Clock.sleep(std.time.millis(1))
+                id = store.new_notebook_id()
+            }
+            let n = store.Notebook { name, cells: [store.Cell { sql: sql.clone() } for sql in a.texts("cells")] }
+            store.save_notebook(saved.id, id, n)?
+            let o = cmd.Object.new()
+            o.text("notebook", n.name)
+            o.text("id", id)
+            o.put("cells", "${n.cells.len()}")
+            .Answer(o.done())
+        }
+        "add_cell" => {
+            let (saved, id, n) = s.notebook(a)?
+            let at = n.cells.len()
+            if a.maybe_number("position") is .Some(p) {
+                let before = if p > 0 { p - 1 } else { 0 }
+                if before < at { at = before }
+            }
+            n.cells.insert(at, store.Cell { sql: a.text("sql") }) ?? {}
+            store.save_notebook(saved.id, id, n)?
+            let o = cmd.Object.new()
+            o.put("cell", "${at + 1}")
+            o.put("cells", "${n.cells.len()}")
+            .Answer(o.done())
+        }
+        "update_cell" => {
+            let (saved, id, n) = s.notebook(a)?
+            let number = a.number("cell")
+            if number == 0 || number > n.cells.len() { fail trouble("the notebook has no cell $number") }
+            n.cells[number - 1].sql = a.text("sql")
+            store.save_notebook(saved.id, id, n)?
+            let o = cmd.Object.new()
+            o.put("cell", "$number")
+            o.put("updated", "true")
+            .Answer(o.done())
+        }
+        "run_cell" => {
+            let (saved, id, n) = s.notebook(a)?
+            let number = a.number("cell")
+            if number == 0 || number > n.cells.len() { fail trouble("the notebook has no cell $number") }
+            let sql = n.cells[number - 1].sql.clone()
+            if sql.trim() == "" { fail trouble("cell $number is empty") }
+            let may_write = s.allow_writes && saved.care() is .Off
+            let limits = db.Limits { max_rows: 10_000, max_bytes: 64 * 1024 * 1024, cell_bytes: CELL_BYTES }
+            let refusal: Option<str> = if may_write { .None } else { .Some("this cell writes, and writes aren't allowed here; run it in the app") }
+            .Work(Job { saved, work: .Execute { sql: sql.clone(), limits, refusal }, cell: .Some(CellRun { notebook: id, index: number - 1, sql }) })
+        }
+        _ => {
+            let saved = s.scope.find(a.text("connection"))?
+            let search = std.text.lower(a.maybe("search") ?? "")
+            let limit = a.maybe_number("limit") ?? 20
+            if limit < 1 { limit = 1 } else if limit > 500 { limit = 500 }
+            let all = store.history(saved.id)
+            let out: Vec<str> = []
+            let i = all.len()
+            while i > 0 && out.len() < limit {
+                i -= 1
+                if search != "" && !std.text.lower(all[i].sql).contains(search) { continue }
+                let o = cmd.Object.new()
+                o.text("sql", all[i].sql)
+                o.text("at", iso_time(all[i].at))
+                o.put("elapsed_ms", "${all[i].elapsed_ms}")
+                o.put("rows", number_or_null(all[i].rows))
+                o.put("error", cmd.json_maybe(all[i].error))
+                out.push(o.done())
+            }
+            .Answer(cmd.json_list(out))
+        }
+    }
+}
+
+/// Why a connection can't be written to from here, if it can't.
+fn untouchable(saved: store.Saved) -> Option<str> {
+    match saved.care() {
+        .Off => .None
+        .ReadOnly => .Some("${saved.name} is read-only in Shōkai")
+        _ => .Some("${saved.name} asks before anything that writes, so it can't be written to from here; run this in the app")
+    }
+}
+
+/// Turns what came of work on a connection into the call's answer.
+fn Job.finish(j: Job, done: Result<Outcome, base.Fault>) -> str needs { base.C, base.Sys } fails { base.Fault } {
+    let .Some(c) = j.cell else {
+        return match done {
+            .Ok(o) => match o { .Text(text) => text.clone(), .Rows(r) => result_json(r) }
+            .Err(e) => fail e.clone()
+        }
+    }
+    // A refused or failed run is kept too, as the app keeps it, and goes in the connection's
+    // query history.
+    let at = base.C.unix_time()
+    let entry = store.Entry { sql: c.sql.clone(), at }
+    let run = store.Run.failed(c.sql, at, "")
+    match done {
+        .Ok(o) => if o is .Rows(r) {
+            entry.elapsed_ms = r.elapsed_us / 1000
+            entry.rows = .Some(r.affected ?? r.rows.len())
+            run = store.Run.of(c.sql, at, r)
+        }
+        .Err(e) => {
+            entry.error = .Some(e.msg.clone())
+            run = store.Run.failed(c.sql, at, e.msg)
+        }
+    }
+    store.remember(j.saved.id, entry)
+    // Read again: the app may have saved the notebook meanwhile.
+    let n = store.load_notebook(j.saved.id, c.notebook)?
+    if c.index >= n.cells.len() { fail trouble("the cell is gone; the notebook changed meanwhile") }
+    n.cells[c.index].push_run(run)
+    let runs = n.cells[c.index].runs.clone()
+    let number = runs.len()
+    let o = run_json(runs[number - 1], number, 100)
+    if number > 1 {
+        let d = store.diff(runs[number - 2], runs[number - 1])
+        let changes = cmd.Object.new()
+        changes.put("added", "${d.added.len()}")
+        changes.put("removed", "${d.removed.len()}")
+        changes.put("unchanged", "${d.unchanged}")
+        o.put("changes_since_previous_run", changes.done())
+    }
+    store.save_notebook(j.saved.id, c.notebook, n)?
+    if done is .Err(e) { fail e.clone() }
+    o.done()
+}
+
+// ---- Lists --------------------------------------------------------------------------------------
+
+priv fn Server.list_connections(s: Server) -> str needs { base.C, base.Sys } {
+    let out: Vec<str> = []
+    for c in s.scope.offered() {
+        let o = cmd.Object.new()
+        o.text("name", c.name)
+        o.text("id", c.id)
+        o.text("engine", c.params.kind.label())
+        o.text("where", c.summary())
+        o.put("tag", if c.tag is .None { "null" } else { store.json_text(c.tag.label()) })
+        o.text("language", if c.params.kind.is_sql() { "SQL" } else { c.params.kind.label() })
+        o.put("writes_allowed", "${s.allow_writes && c.care() is .Off}")
+        out.push(o.done())
+    }
+    cmd.json_list(out)
+}
+
+priv fn Server.list_projects(s: Server) -> str needs { base.C, base.Sys } {
+    let offered: Vec<str> = [c.id.clone() for c in s.scope.offered()]
+    let saved = store.Store.load()
+    let out: Vec<str> = []
+    for p in saved.sorted_projects() {
+        let members: Vec<str> = []
+        for c in saved.members(p) {
+            if !offered.contains(c.id) { continue }
+            let m = cmd.Object.new()
+            m.text("name", c.name)
+            m.text("id", c.id)
+            members.push(m.done())
+        }
+        if members.len() == 0 { continue }
+        let o = cmd.Object.new()
+        o.text("name", p.name)
+        o.text("id", p.id)
+        o.put("connections", cmd.json_list(members))
+        out.push(o.done())
+    }
+    cmd.json_list(out)
+}
+
+priv fn Server.list_notebooks(s: Server, a: Args) -> str needs { base.C, base.Sys } fails { base.Fault } {
+    let connections = s.scope.offered()
+    if a.maybe("connection") is .Some(name) {
+        let id = s.scope.find(name)?.id.clone()
+        connections.retain { c => c.id == id }
+    }
+    if a.maybe("project") is .Some(name) {
+        let p = store.Store.load().find_project(name)?
+        connections.retain { c => p.connections.contains(c.id) }
+    }
+    let out: Vec<str> = []
+    for c in connections {
+        for info in store.notebooks(c.id) {
+            let .Some(n) = (try store.load_notebook(c.id, info.id)).ok() else { continue }
+            let last: Option<u64> = .None
+            for k in n.cells {
+                if k.runs.len() == 0 { continue }
+                let at = k.runs[k.runs.len() - 1].at
+                if last is .None || at > (last ?? 0) { last = .Some(at) }
+            }
+            let o = cmd.Object.new()
+            o.text("connection", c.name)
+            o.text("notebook", info.name)
+            o.text("id", info.id)
+            o.put("cells", "${n.cells.len()}")
+            o.put("last_run", match last { .Some(at) => store.json_text(iso_time(at)), .None => "null" })
+            out.push(o.done())
+        }
+    }
+    cmd.json_list(out)
+}
+
+/// The notebook a call names: its connection, its id and what is in it.
+priv fn Server.notebook(s: Server, a: Args) -> (store.Saved, str, store.Notebook) needs { base.C, base.Sys } fails { base.Fault } {
+    let saved = s.scope.find(a.text("connection"))?
+    let id = store.find_notebook(saved.id, a.text("notebook"))?.id.clone()
+    let n = store.load_notebook(saved.id, id)?
+    (saved, id, n)
+}
+
+priv fn cell(n: store.Notebook, number: u64) -> store.Cell fails { base.Fault } {
+    if number == 0 || number > n.cells.len() { fail trouble("the notebook has no cell $number; it has ${n.cells.len()}") }
+    n.cells[number - 1].clone()
+}
+
+priv fn run_at(c: store.Cell, number: u64) -> store.Run fails { base.Fault } {
+    if number == 0 || number > c.runs.len() { fail trouble("the cell has no run $number; it keeps ${c.runs.len()}") }
+    c.runs[number - 1].clone()
+}
+
+// ---- Runs and rows ------------------------------------------------------------------------------
+
+priv fn number_or_null(n: Option<u64>) -> str { match n { .Some(v) => "$v", .None => "null" } }
+
+priv fn rows_json(rows: Vec<Vec<Option<str>>>, most: u64) -> str {
+    let shown = if rows.len() < most { rows.len() } else { most }
+    cmd.json_list([cmd.json_list([cmd.json_maybe(v) for v in rows[i]]) for i in 0..shown])
+}
+
+/// A run for the assistant, with up to `most` of its rows.
+priv fn run_json(run: store.Run, number: u64, most: u64) -> cmd.Object {
+    let o = cmd.Object.new()
+    o.put("run", "$number")
+    o.text("at", iso_time(run.at))
+    o.put("elapsed_ms", "${run.elapsed_us / 1000}")
+    if run.sql.trim() != "" { o.text("sql", run.sql) }
+    if run.error is .Some(why) { o.text("error", why); return o }
+    if run.affected is .Some(n) { o.put("affected", "$n") }
+    if run.columns.len() == 0 { return o }
+    o.put("row_count", "${run.total_rows}")
+    if most == 0 { return o }
+    o.put("columns", cmd.json_texts(run.columns))
+    o.put("rows", rows_json(run.rows, most))
+    let shown = if run.rows.len() < most { run.rows.len() } else { most }
+    if run.total_rows > shown { o.put("rows_shown", "$shown") }
+    o
+}
+
+/// Rows added and removed from one run to another.
+priv fn diff_json(old: store.Run, new: store.Run, from: u64, to: u64) -> str {
+    let d = store.diff(old, new)
+    let o = cmd.Object.new()
+    o.put("from_run", "$from")
+    o.put("to_run", "$to")
+    o.put("columns", cmd.json_texts(new.columns))
+    o.put("added_count", "${d.added.len()}")
+    o.put("removed_count", "${d.removed.len()}")
+    o.put("unchanged", "${d.unchanged}")
+    o.put("added", rows_json(d.added, 100))
+    o.put("removed", rows_json(d.removed, 100))
+    if d.columns_changed {
+        o.put("columns_changed", "true")
+        o.put("old_columns", cmd.json_texts(old.columns))
+    }
+    if old.rows.len() < old.total_rows || new.rows.len() < new.total_rows {
+        o.text("note", "Only the first ${store.MAX_ROWS} rows of each run are kept, so the diff covers those.")
+    }
+    o.done()
+}
+
+/// Seconds since the Unix epoch as an ISO 8601 time in UTC.
+priv fn iso_time(at: u64) -> str {
+    let seconds = if at > 9_000_000_000 { 9_000_000_000 } else { at }
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+/// Rows as arrays under their columns: compact, for the assistant's context. Values cut at
+/// `CELL_BYTES` end in `…`.
+fn result_json(r: db.QueryResult) -> str {
+    let rows: Vec<str> = []
+    for row in r.rows {
+        let values: Vec<str> = []
+        for i in 0..row.len() {
+            values.push(match row.get(i) {
+                .None => "null"
+                .Some(v) => { let shown = v.to_owned(); if row.is_cut(i) { shown.push("…") }; store.json_text(shown) }
+            })
+        }
+        rows.push(cmd.json_list(values))
+    }
+    let o = cmd.Object.new()
+    o.put("columns", cmd.json_texts(r.columns))
+    o.put("rows", cmd.json_list(rows))
+    o.put("row_count", "${r.rows.len()}")
+    o.put("elapsed_ms", "${r.elapsed_us / 1000}")
+    if r.truncated {
+        o.put("truncated", "true")
+        o.text("note", "More rows than max_rows; these are the first. Aggregate, filter or page with LIMIT/OFFSET.")
+    }
+    if r.affected is .Some(n) { o.put("affected", "$n") }
+    o.done()
+}

@@ -1,0 +1,263 @@
+/// Draws the value panel.
+namespace aside
+
+/// The strip at the left edge that is dragged.
+const GRIP: f32 = 5.0
+
+/// Lengths of the old app's own scale, which follows the text.
+fn scaled(l: look.Look, px: f32) -> f32 { px / 22.4 * l.rem }
+
+/// The panel, sliding in when it becomes `visible` and out when it no longer is. Call it in a row,
+/// after the grid. Nothing is drawn while it is closed.
+pub fn show(mut v: ui.View<Msg>, a: Panel, p: logic.ValuePanel, visible: bool, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let part = look.slide(mut v, "aside-open", visible)
+    // Drawn from the first moment on, or it could not be given the focus then.
+    if part < 0.005 && !visible { return }
+    let width = p.width(cx.settings.value_panel.width)
+    let right: f32 = match v.placed("aside") { .Some(r) => r.x + r.w, .None => v.vp().w }
+    let frame = v.style(ui.Style { clip_children: true, opacity: std.f32.max(0.01, std.f32.min(part, 1.0)) })
+    v.stack("aside", ui.Box { w: .Fixed(std.f32.max(4.0, width * part)), h: .Fill, style: frame }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(look.tint(t.background)) })
+        v.row("panel", ui.Box { w: .Fixed(width), h: .Fill, style: back }) { mut v =>
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(look.tint(t.border)) }) })
+            v.col("body", ui.Box { h: .Fill }) { mut v =>
+                let row_mode = p.wants_row(cx.settings.value_panel.mode)
+                head(mut v, p, row_mode, l)
+                if row_mode {
+                    if p.row is .Some(r) { fields(mut v, p, r, width - 1.0, l) } else { nothing(mut v, logic.VALUE_NO_ROW, l) }
+                } else if p.cell is .Some(c) {
+                    value(mut v, a, p, c, cx)
+                } else {
+                    nothing(mut v, logic.VALUE_NO_CELL, l)
+                }
+            }
+        }
+        v.rect("grip", ui.Box { w: .Fixed(GRIP), h: .Fill, style: v.style(ui.Style { hover_bg: .Some(l.wash(t.primary.opacity(0.35))) }) })
+        v.cursor(.ResizeEW)
+        v.on_drag { e => if e.kind is .Move { .Some(.Drag { width: right - e.x + e.start_x - e.rect.x }) } else { .None } }
+        if a.inside { v.key(.Enter, ui.Mods { cmd: true }, .Apply) }
+    }
+}
+
+/// The editor's menu, over the whole window.
+pub fn over(mut v: ui.View<Msg>, a: Panel, cx: look.Ctx) {
+    v.scope("pen", { move m: pen.Msg => .Pen { m: move m } }) { mut v => pen.over(mut v, a.pen, cx) }
+}
+
+fn line_below(mut v: ui.View<Msg>, key: str, c: theme.Color) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(c)) }) })
+}
+
+fn head(mut v: ui.View<Msg>, p: logic.ValuePanel, row_mode: bool, l: look.Look) {
+    let t = l.t
+    v.row("head", ui.Box { h: .Fixed(scaled(l, 34.0) - 1.0), gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+        v.row("modes", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            l.button(mut v, "value", look.Button { label: "Value", kind: .Ghost, tiny: true, on: !row_mode, off: p.dirty }, .Mode { row: false })
+            l.button(mut v, "row", look.Button { label: "Row", kind: .Ghost, tiny: true, on: row_mode, off: p.dirty }, .Mode { row: true })
+        }
+        v.row("name", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if !row_mode && p.cell is .Some(c) {
+                v.text("column", c.column, v.style(look.ink(t.foreground, l.sm(), look.FACE_BOLD)))
+                if c.data_type is .Some(kind) { v.text("type", kind, v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_CODE))) }
+            }
+        }
+        v.row("tools", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            if !row_mode && p.cell is .Some(_) {
+                if p.can_lay_out() {
+                    l.button(mut v, "pretty", look.Button { icon: "maximize-2", kind: .Ghost, tiny: true, tip: "Format: a key or an item a line" }, .LayOut { how: .Pretty })
+                    l.button(mut v, "compact", look.Button { icon: "minimize-2", kind: .Ghost, tiny: true, tip: "Compact: all on one line" }, .LayOut { how: .Compact })
+                }
+                l.button(mut v, "wrap", look.Button { icon: "text-wrap", kind: .Ghost, tiny: true, on: p.wrap, tip: "Wrap long lines" }, .Wrap)
+            }
+            l.button(mut v, "close", look.Button { icon: "x", kind: .Ghost, tiny: true, tip: "Close  ${logic.shortcut("I")}" }, .Close)
+        }
+    }
+    line_below(mut v, "head-line", t.border)
+}
+
+fn nothing(mut v: ui.View<Msg>, text: str, l: look.Look) {
+    let c = l.t.muted_foreground
+    v.col("nothing", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        l.icon(mut v, "icon", "panel-right", l.rem * 1.5, c)
+        v.text("text", text, v.style(look.ink(c, l.sm())))
+    }
+}
+
+/// The line under the head: words with dots between them.
+fn status(mut v: ui.View<Msg>, words: [(str, str, theme.Color)], l: look.Look) {
+    let faint = l.t.muted_foreground
+    v.row("status", ui.Box { h: .Fixed(l.xs() * 1.3 + 8.0), gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+        for i in 0..words.len() {
+            let (icon, text, color) = words[i]
+            if i > 0 { v.text("dot$i", "·", v.style(look.ink(faint, l.xs()))) }
+            v.row_ix(i, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                if icon != "" { l.icon(mut v, "icon", icon, l.xs(), color) }
+                v.text("text", text, v.style(look.ink(color, l.xs())))
+            }
+        }
+    }
+    line_below(mut v, "status-line", l.t.border)
+}
+
+/// Value mode: what the value is, what is wrong with it, the editor, and what can be done.
+fn value(mut v: ui.View<Msg>, a: Panel, p: logic.ValuePanel, c: logic.ValueCell, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let faint = t.muted_foreground
+    let words: Vec<(str, str, theme.Color)> = [("", "Row ${c.row + 1}", faint), ("", p.size_label(a.pen.e.text), faint)]
+    if p.check() is .Some(check) {
+        words.push(match check {
+            .Valid => ("circle-check", check.label(), t.success)
+            .Invalid => ("circle-alert", check.label(), t.danger)
+            .Doubtful => ("triangle-alert", check.label(), t.warning)
+        })
+    }
+    status(mut v, words, l)
+    if c.cut_note() is .Some(note) {
+        let style = v.style(ui.Style { bg: .Some(look.tint(t.muted)), pad: ui.Insets.xy(12.0, 4.0) })
+        v.row("cut", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween, style }) { mut v =>
+            v.text("text", note, v.style(look.ink(faint, l.xs())))
+            if c.loadable { l.button(mut v, "all", look.Button { label: "Load all", kind: .Ghost, tiny: true }, .LoadWhole) }
+        }
+        line_below(mut v, "cut-line", t.border)
+    }
+    if p.json && p.error is .Some(e) {
+        let color = if c.declared_json() { t.danger } else { t.warning }
+        // Under one key, so it arrives once and typing on doesn't replay it.
+        let style = v.style(look.enter(ui.Style { bg: .Some(l.wash(color.opacity(0.1))), pad: ui.Insets.xy(12.0, 4.0) }))
+        v.row("error", ui.Box { style }) { mut v => v.text("text", e.show(), v.style(look.ink(color, l.xs(), look.FACE_CODE))) }
+        line_below(mut v, "error-line", color.opacity(0.3))
+    }
+    v.scope("editor", { move m: pen.Msg => .Pen { m: move m } }) { mut v => pen.show(mut v, "text", ui.Box.fill(), a.pen, cx) }
+    if p.is_editable() {
+        line_below(mut v, "foot-line", t.border)
+        v.row("foot", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) }) }) { mut v =>
+            l.button(mut v, "null", look.Button { icon: "ban", label: "Set NULL", kind: .Ghost, tiny: true, off: !p.can_set_null() }, .SetNull)
+            if p.dirty {
+                v.row("actions", ui.Box { w: .Hug, gap: 4.0, style: v.style(look.enter(ui.Style {})) }) { mut v =>
+                    l.button(mut v, "cancel", look.Button { label: "Cancel", kind: .Ghost, tiny: true, tip: "Esc" }, .Cancel)
+                    l.button(mut v, "apply", look.Button { label: "Apply  ${logic.shortcut("Enter")}", kind: .Primary, tiny: true, off: p.is_blocked() }, .Apply)
+                }
+            } else {
+                v.text("hint", "Edit, then ${logic.shortcut("Enter")} to apply", v.style(look.ink(faint, l.xs())))
+            }
+        }
+    }
+}
+
+/// Row mode: each column's name and type over its value. A click selects its cell in the grid.
+fn fields(mut v: ui.View<Msg>, p: logic.ValuePanel, r: logic.ValueRow, width: f32, l: look.Look) {
+    let t = l.t
+    let faint = t.muted_foreground
+    let words: Vec<(str, str, theme.Color)> = [("", "Row ${r.row + 1}", faint), ("", base.plural(r.cells.len(), "column"), faint)]
+    if r.deleted { words.push(("", "Marked to delete", t.danger)) }
+    status(mut v, words, l)
+    v.stack("fields", ui.Box.fill()) { mut v =>
+        let id = v.scope_id().child("scroll")
+        let sight = v.placed("scroll") ?? ui.Rect.new(0.0, 0.0, width, v.vp().h)
+        let whole: Option<ui.Rect> = .None
+        v.scroll("scroll", ui.Box.fill()) { mut v =>
+            whole = v.placed("content")
+            v.col("content", ui.Box {}) { mut v =>
+                for i in 0..std.num.min(r.cells.len(), p.fields.len()) { field(mut v, p, r, i, sight, width, l) }
+            }
+        }
+        if whole is .Some(w) { l.scrollbar(mut v, id, sight, w, { id, to => .Scroll { id, to } }) }
+    }
+}
+
+fn field(mut v: ui.View<Msg>, p: logic.ValuePanel, r: logic.ValueRow, i: u64, sight: ui.Rect, width: f32, l: look.Look) {
+    let t = l.t
+    let faint = t.muted_foreground
+    let c = r.cells[i]
+    let f = p.fields[i]
+    let chosen = i == r.col
+    let open = p.is_expanded(i)
+    let back = if chosen { t.primary.opacity(0.07) } else { t.background }
+    v.stack("field$i", ui.Box { style: v.style(ui.Style { bg: .Some(l.wash(back)), hover_bg: .Some(l.wash(t.muted.opacity(0.5))) }) }) { mut v =>
+        v.col("in", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) }) }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(if f.full is .Some(_) { l.rem * 1.25 } else { l.xs() * 1.3 }), gap: 8.0, align: .Center }) { mut v =>
+                v.row("name", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    v.text("column", c.column, v.style(look.ink(if chosen { t.foreground } else { faint }, l.xs(), look.FACE_MEDIUM)))
+                    if c.data_type is .Some(kind) { v.text("type", kind, v.style(look.ink(faint.opacity(0.8), l.xs(), look.FACE_CODE))) }
+                }
+                if c.edited { v.text("edited", "edited", v.style(look.ink(t.warning, l.xs()))) }
+                if c.cut { v.text("cut", "partly loaded", v.style(look.ink(faint, l.xs()))) }
+                if f.full is .Some(_) {
+                    l.button(mut v, "fold", look.Button { icon: if open { "chevron-down" } else { "chevron-right" }, kind: .Ghost, tiny: true, tip: if open { "Fold" } else { "Expand" } }, .Fold { ix: i })
+                }
+            }
+            let face = if c.value is .None { look.FACE_TABLE_ITALIC } else { look.FACE_TABLE }
+            let color = if c.value is .None { faint.opacity(0.7) } else { t.foreground }
+            let font = ui.Font.sized(l.table_size, face)
+            let room = width - 24.0
+            let lines: Vec<str> = if open { broken(f.full ?? "", room, mut v, font) } else { [f.line.clone()] }
+            let mark: Option<theme.Color> = if c.edited { .Some(t.background.under(t.warning.opacity(0.22))) } else { .None }
+            // Keyed by whether it is open, so that opening it brings the text in.
+            let key = if open { "full" } else { "line" }
+            let style = if open { v.style(look.enter(ui.Style {})) } else { ui.StyleId.none() }
+            paint(mut v, key, style, lines, room, l.table_size * std.f32.max(l.table_line * 0.9, 1.0), sight, color, font, mark, r.deleted)
+        }
+        if chosen { v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(look.tint(t.primary)) }) }) }
+    }
+    v.on_input { move e => if e.kind is .Down { button: .Left, clicks } { .Send(.Pick { ix: i, twice: clicks == 2 }) } else { .Pass } }
+    line_below(mut v, "line$i", t.border.opacity(0.6))
+}
+
+/// Lines of text painted on one node, those in `sight` only: the kit draws no more than 64 lines of
+/// one text, and a value can have thousands.
+fn paint(mut v: ui.View<Msg>, key: str, style: ui.StyleId, lines: Vec<str>, w: f32, high: f32, sight: ui.Rect, color: theme.Color, font: ui.Font, mark: Option<theme.Color>, struck: bool) {
+    let n = lines.len()
+    let at = v.placed(key)
+    v.col(key, ui.Box { h: .Fixed(high * n.to_f32()), style }) { mut v =>
+        if mark is .Some(c) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-4.0, 0.0, w + 8.0, high * n.to_f32()), fill: look.tint(c) }) }
+        let from: u64 = 0
+        let to: u64 = std.num.min(n, 200)
+        if at is .Some(r) {
+            from = std.num.min(n, (std.f32.max(0.0, sight.y - r.y) / high).to_u64())
+            to = std.num.min(n, (std.f32.max(0.0, sight.y + sight.h - r.y) / high).to_u64() + 2)
+        }
+        for i in from..std.num.max(from, to) {
+            let y = i.to_f32() * high
+            let tall = std.f32.min(high, font.size_pt * 2.0)
+            let _ = v.paint_text(lines[i], ui.PaintText { at: ui.Rect.new(0.0, y + (high - tall) / 2.0, w, tall), color: look.tint(color), font })
+            if struck { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + high / 2.0, std.f32.min(w, v.measure_text(lines[i], font)), 1.0), fill: look.tint(color) }) }
+        }
+    }
+}
+
+/// Breaks text into lines no wider than `room`, at spaces where it can.
+fn broken(text: str, room: f32, mut v: ui.View<Msg>, font: ui.Font) -> Vec<str> {
+    // By the widest of its letters, which in a fixed-width font is each.
+    let cell = std.f32.max(1.0, v.measure_text("MMMMMMMMMMMMMMMM", font) / 16.0)
+    fit(text, std.num.max(4, (room / cell).to_u64()))
+}
+
+fn fit(text: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(text) {
+        let from: u64 = 0
+        let i: u64 = 0
+        let wide: u64 = 0
+        // After the last space: where the line may break, and how wide it was there.
+        let gap: u64 = 0
+        let gap_wide: u64 = 0
+        for c in line.chars() {
+            let code: u32 = c
+            let w: u64 = if code >= 0x1100 { 2 } else { 1 }
+            if wide + w > most && i > from {
+                let cut = if gap > from { gap } else { i }
+                out.push(line[from..cut].trim_end_view().to_owned())
+                wide = if gap > from { wide - gap_wide } else { 0 }
+                from = cut
+            }
+            i += if code < 0x80 { 1u64 } else if code < 0x800 { 2u64 } else if code < 0x10000 { 3u64 } else { 4u64 }
+            wide += w
+            if c == ' ' { gap = i; gap_wide = wide }
+        }
+        out.push(line[from..line.len()].clone())
+    }
+    out
+}

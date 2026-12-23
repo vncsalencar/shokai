@@ -1,0 +1,449 @@
+/// DuckDB, through its own library.
+namespace db
+
+/// `duckdb://path`, `duckdb:path`, `duckdb::memory:`, and plain paths ending in `.duckdb` or
+/// `.ddb`. Other paths are left to SQLite, which comes after.
+pub fn parse_duckdb(text: str) -> Option<ConnectParams> needs { base.C, base.Sys } fails { base.Fault } {
+    let rest = match base.after(text, "duckdb://") {
+        .Some(tail) => tail.clone()
+        .None => match base.after(text, "duckdb:") {
+            .Some(tail) => tail.clone()
+            .None => {
+                if text.contains("://") { return .None }
+                let (path, _) = base.cut(text, "?") ?? (text.clone(), "")
+                let lower = std.text.lower(path)
+                if !lower.ends_with(".duckdb") && !lower.ends_with(".ddb") { return .None }
+                text.clone()
+            }
+        }
+    }
+    let p = ConnectParams.new(.Duckdb)
+    let (path, query) = base.cut(rest, "?") ?? (rest.clone(), "")
+    for pair in query.split("&") {
+        if base.among(pair, ["access_mode=read_only", "access_mode=READ_ONLY", "read_only=true", "mode=ro"]) { p.read_only = true }
+    }
+    let plain = percent_decode(path)
+    // DuckDB's own convention: no path at all is an in-memory database.
+    p.path = if plain == "" { ":memory:" } else { base.expand_home(plain) }
+    .Some(p)
+}
+
+pub struct Duckdb {
+    priv id: u64 = 0
+    priv name: str = ""
+}
+
+/// Every tab on one database shares it, each with a connection of its own; see `duck.c`.
+pub fn Duckdb.open(p: ConnectParams) -> Duckdb needs { base.C } fails { base.Fault } {
+    let path = p.path.trim()
+    if path == "" { fail base.Fault { msg: "no database file given" } }
+    let memory = path == ":memory:"
+    if !memory && base.C.file_exists(path) == 0 { fail base.Fault { msg: "no such file: $path" } }
+    let id = base.C.duck_open(path, if p.read_only { 1 } else { 0 })
+    if id == 0 { fail base.c_fault() }
+    Duckdb { id, name: if memory { "in memory" } else { base.file_name(path) } }
+}
+
+pub fn Duckdb.close(mut d: Duckdb) needs { base.C } { base.C.duck_close(d.id) }
+pub fn Duckdb.describe(d: Duckdb) -> str { d.name.clone() }
+pub fn Duckdb.canceller(d: Duckdb) -> Canceller { Canceller { kind: .Duckdb, id: d.id } }
+pub fn cancel_duckdb(c: Canceller) needs { base.C } fails { base.Fault } { let _ = base.C.duck_interrupt(c.id) }
+
+/// Prepares a statement and binds its values. The caller finishes it.
+priv fn duck_prepare(id: u64, sql: str, binds: Vec<Option<str>>) -> u64 needs { base.C } fails { base.Fault } {
+    let query = base.C.duck_prepare(id, sql)
+    if query == 0 { fail base.c_fault() }
+    for i in 0..binds.len() {
+        let at: i32 = i.to_i32() + 1
+        let ok = match binds[i] {
+            .Some(text) => base.C.duck_bind(query, at, 0, text)
+            .None => base.C.duck_bind(query, at, 1, "")
+        }
+        if ok == 0 {
+            let e = base.c_fault()
+            base.C.duck_finish(query)
+            fail e
+        }
+    }
+    query
+}
+
+priv fn duck_names(query: u64) -> Vec<str> needs { base.C } {
+    let names: Vec<str> = []
+    for i in 0..base.C.duck_width(query) { names.push(base.c_text { mut out => base.C.duck_name(query, i, mut out) }) }
+    names
+}
+
+/// The row a result is on.
+priv fn duck_row(query: u64, width: i32, mut b: RowBuilder) -> Row needs { base.C } {
+    for i in 0..width {
+        if base.C.duck_null(query, i) != 0 {
+            b.push_null()
+        } else {
+            b.push(base.c_text { mut out => base.C.duck_text(query, i, mut out) })
+        }
+    }
+    b.finish()
+}
+
+/// Hands over a result's rows as they come, until `emit` says stop.
+priv fn duck_send(query: u64, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let width = base.C.duck_width(query)
+    let b = RowBuilder.new(cell)
+    loop {
+        let got = base.C.duck_next(query)
+        if got < 0 { fail base.c_fault() }
+        if got == 0 { return }
+        if !emit(.Row(duck_row(query, width, mut b))) { return }
+    }
+}
+
+/// All the rows of a statement of our own.
+priv fn duck_rows(id: u64, sql: str, binds: Vec<Option<str>>) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    let query = duck_prepare(id, sql, binds)?
+    defer base.C.duck_finish(query)
+    if base.C.duck_run(query, 1) == 0 { fail base.c_fault() }
+    let rows: Vec<Row> = []
+    duck_send(query, WHOLE) { move ev =>
+        if move ev is .Row(row) { rows.push(row) }
+        true
+    }?
+    rows
+}
+
+priv fn duck_schema(r: Relation) -> str { match r.schema { .Some(s) => s.clone(), .None => "main" } }
+priv fn duck_named(r: Relation) -> Vec<Option<str>> { [.Some(duck_schema(r)), .Some(r.name.clone())] }
+
+/// The current database's schemas, `main` first, with their tables, views, sequences and macros.
+/// Attached databases are left out: their objects would need the database in every name.
+pub fn Duckdb.relations(mut d: Duckdb) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    let rows = duck_rows(d.id, """
+        SELECT * FROM (
+        SELECT schema_name AS schema, table_name AS name, 'table' AS kind FROM duckdb_tables()
+        WHERE database_name = current_database() AND NOT internal
+        UNION ALL
+        SELECT schema_name, view_name, 'view' FROM duckdb_views()
+        WHERE database_name = current_database() AND NOT internal
+        UNION ALL
+        SELECT schema_name, sequence_name, 'sequence' FROM duckdb_sequences()
+        WHERE database_name = current_database()
+        UNION ALL
+        SELECT DISTINCT schema_name, function_name, 'macro' FROM duckdb_functions()
+        WHERE database_name = current_database() AND NOT internal
+          AND function_type IN ('macro', 'table_macro')
+        ) ORDER BY schema <> 'main', schema, name
+        """, [])?
+    [
+        Relation {
+            schema: .Some(r.text(0))
+            name: r.text(1)
+            kind: match r.text(2) { "view" => .View, "sequence" => .Sequence, "macro" => .Function, _ => .Table }
+        } for r in rows
+    ]
+}
+
+/// The statement DuckDB keeps for it; a table's indexes follow it.
+pub fn Duckdb.definition(mut d: Duckdb, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let sql = match r.kind {
+        .View => """
+            SELECT sql FROM duckdb_views()
+            WHERE database_name = current_database() AND schema_name = ? AND view_name = ?
+            """
+        .Sequence => """
+            SELECT sql FROM duckdb_sequences()
+            WHERE database_name = current_database() AND schema_name = ? AND sequence_name = ?
+            """
+        // Macros keep only their body, so the statement is rebuilt around it, once for each
+        // overload.
+        .Function => """
+            SELECT 'CREATE MACRO ' || schema_name || '.' || function_name
+                || '(' || array_to_string(parameters, ', ') || ') AS '
+                || CASE function_type WHEN 'table_macro' THEN 'TABLE ' ELSE '' END
+                || macro_definition
+            FROM duckdb_functions()
+            WHERE database_name = current_database() AND schema_name = ? AND function_name = ?
+              AND function_type IN ('macro', 'table_macro')
+            """
+        _ => """
+            SELECT sql FROM (
+                SELECT 0 AS rank, sql FROM duckdb_tables()
+                WHERE database_name = current_database() AND schema_name = $$1 AND table_name = $$2
+                UNION ALL
+                SELECT 1, sql FROM duckdb_indexes()
+                WHERE database_name = current_database() AND schema_name = $$1 AND table_name = $$2
+                  AND sql IS NOT NULL
+            ) ORDER BY rank, sql
+            """
+    }
+    let rows = duck_rows(d.id, sql, duck_named(r))?
+    if rows.len() == 0 { fail base.Fault { msg: "no definition found for ${r.name}" } }
+    std.text.join([duck_statement(row.text(0)) for row in rows], "\n")
+}
+
+/// `CREATE … ;` once, whether or not the catalog's text ends in one.
+priv fn duck_statement(sql: str) -> str {
+    let text = sql.trim()
+    let end = std.text.rskip_bytes(text, text.len()) { b => b == ';' }
+    "${text[..end].clone().trim_end()};"
+}
+
+/// The first word of a statement, upper-cased.
+priv fn duck_word(sql: str) -> str {
+    let from = std.text.skip_bytes(sql, 0) { b => !std.text.is_ascii_alnum(b) && b < 128 }
+    let to = std.text.skip_bytes(sql, from) { b => is_word_byte(b) }
+    std.text.ascii_upper_str(base.part(sql, from, to))
+}
+
+/// Statements that return no rows of interest: DuckDB answers most with a lone `Count` or
+/// `Success` column, which reads better as a count of rows changed.
+priv fn duck_counts(sql: str) -> bool {
+    !base.among(duck_word(sql), [
+        "SELECT", "WITH", "FROM", "VALUES", "TABLE", "SHOW", "DESCRIBE", "DESC", "SUMMARIZE",
+        "EXPLAIN", "PRAGMA", "CALL", "PIVOT", "UNPIVOT",
+    ]) && !std.text.ascii_upper_str(sql).contains("RETURNING")
+}
+
+/// Types whose values read the same however they are turned into text. Everything else (decimals,
+/// floats, dates, lists, structs…) is cast to text by DuckDB, so it reads as DuckDB's own CLI
+/// shows it. `UHUGEINT` is too, since its largest values come back from Arrow as negative ones.
+priv fn duck_plain(data_type: str) -> bool {
+    base.among(data_type, [
+        "BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
+        "UINTEGER", "UBIGINT", "VARCHAR", "BLOB",
+    ])
+}
+
+/// The query to run in a query's place, casting the columns that need it. They are renamed by
+/// position, since a query's names may repeat.
+priv fn duck_shown(sql: str, types: Vec<str>) -> str {
+    if (types.find_index { t => !duck_plain(t) }) is .None { return sql.clone() }
+    let names = std.text.join(["\"c$i\"" for i in 0..types.len()], ", ")
+    let picks: Vec<str> = [if duck_plain(types[i]) { "\"c$i\"" } else { "CAST(\"c$i\" AS VARCHAR)" } for i in 0..types.len()]
+    "SELECT ${std.text.join(picks, ", ")} FROM (\n$sql\n) AS shokai_query($names)"
+}
+
+/// Runs every statement but the last as a batch, then streams the last one's result chunk by
+/// chunk.
+pub fn Duckdb.stream(mut d: Duckdb, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let statements = split_statements(text)
+    let popped = (try statements.pop()).ok()
+    let .Some(last) = popped else { return }
+    if statements.len() > 0 && base.C.duck_exec(d.id, std.text.join(statements, ";\n")) == 0 { fail base.c_fault() }
+    let counts = duck_counts(last)
+    // `DESCRIBE` binds a query without running it, and fails for what isn't one.
+    let described: Vec<Row> = if counts { [] } else { (try duck_rows(d.id, "DESCRIBE $last", [])).ok() ?? [] }
+    let query = duck_prepare(d.id, duck_shown(last, [r.text(1) for r in described]), [])?
+    defer base.C.duck_finish(query)
+    if base.C.duck_run(query, 1) == 0 { fail base.c_fault() }
+    let names: Vec<str> = if described.len() > 0 { [r.text(0) for r in described] } else { duck_names(query) }
+    if names.len() == 0 || counts && names == ["Success"] {
+        let _ = emit(.Affected(0))
+        return
+    }
+    if counts && names == ["Count"] {
+        let got = base.C.duck_next(query)
+        if got < 0 { fail base.c_fault() }
+        let count: u64 = if got == 1 { base.parse_u64(base.c_text { mut out => base.C.duck_text(query, 0, mut out) }) ?? 0 } else { 0 }
+        let _ = emit(.Affected(count))
+        return
+    }
+    let _ = emit(.Columns(move names))
+    duck_send(query, cell, emit)?
+}
+
+/// Each column's type, for casting the text that edits send.
+priv fn Duckdb.column_types(d: Duckdb, r: Relation) -> std.Map<str, str> needs { base.C } fails { base.Fault } {
+    let types: std.Map<str, str> = std.Map.new()
+    for row in duck_rows(d.id, """
+        SELECT column_name, data_type FROM duckdb_columns()
+        WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
+        """, duck_named(r))? {
+        let _ = types.insert(row.text(0), row.text(1))
+    }
+    types
+}
+
+/// The SQL engines' page, but with the key's values cast to its columns' types when a page starts
+/// after a key: DuckDB compares `(a, b) > ('1', 'x')` as two structs, and refuses structs of
+/// different types where it would cast a lone string.
+pub fn Duckdb.fetch_page(mut d: Duckdb, r: Relation, page: PageRequest) -> QueryResult needs { base.C } fails { base.Fault } {
+    let plain = PageRequest { after: .None, ..page.clone() }
+    if page.can_seek() && page.after is .Some(after) {
+        let types = d.column_types(r)?
+        let descending = page.order_by is .Some((_, .Descending))
+        let values: Vec<str> = []
+        for i in 0..page.key.len() {
+            if i >= after.len() { break }
+            let value = quote_single(after[i])
+            values.push(match types.get_view_str(page.key[i]) { .Some(t) => "CAST($value AS $t)", .None => value })
+        }
+        let columns = std.text.join([quote_double(k) for k in page.key], ", ")
+        let seek = "($columns) ${if descending { "<" } else { ">" }} (${std.text.join(values, ", ")})"
+        // A condition of the user's is wrapped in its own parentheses, so the two only join.
+        let own = (page.condition ?? "").trim()
+        plain.condition = .Some(if own == "" { seek } else { "($own) AND $seek" })
+        plain.offset = 0
+    }
+    let collect = Collect.new(Limits { cell_bytes: page.cell_bytes })
+    let started = base.C.now_us()
+    d.stream(page_sql(.Duckdb, r, plain), page.cell_bytes) { move ev => collect.take(move ev) }?
+    collect.result.elapsed_us = base.C.now_us() - started
+    collect.result
+}
+
+pub fn Duckdb.structure(mut d: Duckdb, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    let t = TableStructure {}
+    let constraints = duck_rows(d.id, """
+        SELECT constraint_type, to_json(constraint_column_names)::VARCHAR,
+               constraint_name, referenced_table,
+               to_json(referenced_column_names)::VARCHAR
+        FROM duckdb_constraints()
+        WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
+          AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
+        ORDER BY constraint_index
+        """, duck_named(r))?
+    let primary: Vec<str> = []
+    for c in constraints { if c.text(0) == "PRIMARY KEY" { primary = json_strings(c.text(1)); break } }
+    for row in duck_rows(d.id, """
+        SELECT column_name, data_type, is_nullable, column_default FROM duckdb_columns()
+        WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
+        ORDER BY column_index
+        """, duck_named(r))? {
+        let name = row.text(0)
+        t.columns.push(ColumnInfo {
+            primary_key: primary.contains(name)
+            name
+            data_type: row.text(1)
+            nullable: row.text(2) == "true"
+            default: row.value(3)
+        })
+    }
+    // Keys and unique constraints are indexes DuckDB keeps without listing them among its
+    // indexes.
+    for c in constraints {
+        let kind = c.text(0)
+        let columns = json_strings(c.text(1))
+        let name = c.value(2) ?? "${r.name}_${std.text.join(columns, "_")}"
+        if kind == "FOREIGN KEY" {
+            t.foreign_keys.push(ForeignKey { name, columns, ref_schema: r.schema.clone(), ref_table: c.text(3), ref_columns: json_strings(c.text(4)) })
+        } else {
+            t.indexes.push(IndexInfo { name, columns, unique: true, primary: kind == "PRIMARY KEY", partial: false })
+        }
+    }
+    for row in duck_rows(d.id, """
+        SELECT index_name, is_unique, is_primary,
+               to_json(TRY_CAST(expressions AS VARCHAR[]))::VARCHAR
+        FROM duckdb_indexes()
+        WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
+        ORDER BY index_name
+        """, duck_named(r))? {
+        t.indexes.push(IndexInfo {
+            name: row.text(0)
+            // The expressions are a list in text; plain columns are their names, quoted if need be.
+            columns: [unquote(c) for c in json_strings(row.text(3))]
+            unique: row.text(1) == "true"
+            primary: row.text(2) == "true"
+            partial: false
+        })
+    }
+    t
+}
+
+/// A placeholder that takes text and casts it to its column's type, so decimals, dates, lists and
+/// structs take the text the grid shows.
+priv fn duck_cast(types: std.Map<str, str>, column: str) -> str fails { base.Fault } {
+    let .Some(t) = types.get_view_str(column) else { fail base.Fault { msg: "no column named $column" } }
+    "CAST(CAST(? AS VARCHAR) AS $t)"
+}
+
+/// `"a" = ? AND "b" IS NULL`, adding the values for its placeholders to `binds`. Found by
+/// `rowid`, the row's other values are checked as the text they were shown as, which is DuckDB's
+/// own cast; blobs show only their size, so they aren't compared.
+priv fn duck_filter(types: std.Map<str, str>, key: Vec<ColumnValue>, how: Match, mut binds: Vec<Option<str>>) -> str fails { base.Fault } {
+    if key.len() == 0 { fail base.Fault { msg: "rows can only be changed in tables with a key" } }
+    if how is .AllColumns { fail base.Fault { msg: "DuckDB finds rows by their rowid" } }
+    let parts: Vec<str> = []
+    for i in 0..key.len() {
+        let column = quote_double(key[i].name)
+        if key[i].value is .None {
+            parts.push("$column IS NULL")
+            continue
+        }
+        parts.push(if how is .Key {
+            "$column = ${duck_cast(types, key[i].name)?}"
+        } else if i == 0 {
+            "rowid = CAST(CAST(? AS VARCHAR) AS BIGINT)"
+        } else if types.get_view_str(key[i].name) is .Some(t) && t == "BLOB" {
+            "CAST(? AS VARCHAR) IS NOT NULL"
+        } else {
+            "CAST($column AS VARCHAR) = CAST(? AS VARCHAR)"
+        })
+        binds.push(key[i].value.clone())
+    }
+    std.text.join(parts, " AND ")
+}
+
+priv fn duck_change(id: u64, types: std.Map<str, str>, table: str, change: RowChange) -> u64 needs { base.C } fails { base.Fault } {
+    let binds: Vec<Option<str>> = []
+    let sql = match change {
+        .Update { key, values, how } => {
+            let sets: Vec<str> = []
+            for v in values {
+                sets.push("${quote_double(v.name)} = ${duck_cast(types, v.name)?}")
+                binds.push(v.value.clone())
+            }
+            "UPDATE $table SET ${std.text.join(sets, ", ")} WHERE ${duck_filter(types, key, how, mut binds)?}"
+        }
+        .Insert(values) => {
+            let marks: Vec<str> = []
+            for v in values {
+                marks.push(duck_cast(types, v.name)?)
+                binds.push(v.value.clone())
+            }
+            if values.len() == 0 {
+                "INSERT INTO $table DEFAULT VALUES"
+            } else {
+                let names = std.text.join([quote_double(v.name) for v in values], ", ")
+                "INSERT INTO $table ($names) VALUES (${std.text.join(marks, ", ")})"
+            }
+        }
+        .Delete { key, how } => "DELETE FROM $table WHERE ${duck_filter(types, key, how, mut binds)?}"
+    }
+    let query = duck_prepare(id, sql, binds)?
+    defer base.C.duck_finish(query)
+    if base.C.duck_run(query, 0) == 0 { fail base.c_fault() }
+    let count = base.C.duck_changes(query).to_u64()
+    check_one(change, count)?
+    count
+}
+
+pub fn Duckdb.apply_changes(mut d: Duckdb, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    let types = d.column_types(r)?
+    let table = qualified_name(.Duckdb, r)
+    if base.C.duck_exec(d.id, "BEGIN TRANSACTION") == 0 { fail base.c_fault() }
+    let changed: u64 = 0
+    for change in changes {
+        match (try duck_change(d.id, types, table, change)) {
+            .Ok(n) => changed += n
+            .Err(e) => {
+                let _ = base.C.duck_exec(d.id, "ROLLBACK")
+                fail e.clone()
+            }
+        }
+    }
+    if base.C.duck_exec(d.id, "COMMIT") == 0 {
+        let e = base.c_fault()
+        let _ = base.C.duck_exec(d.id, "ROLLBACK")
+        fail e
+    }
+    changed
+}
+
+/// DuckDB's own reading statements, `FROM t` and `SUMMARIZE t`, are reads too.
+pub fn duckdb_writes(text: str) -> bool {
+    for one in split_statements(without_comments(text)) {
+        let reads = base.among(duck_word(one), ["FROM", "SUMMARIZE", "PIVOT", "UNPIVOT"])
+        if sql_writes(if reads { "SELECT $one" } else { one.clone() }) { return true }
+    }
+    false
+}

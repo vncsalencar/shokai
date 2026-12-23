@@ -1,0 +1,127 @@
+/// Where the app keeps its files, and reading and writing them.
+namespace base
+
+/// The config directory: `SHOKAI_CONFIG_DIR` when set, otherwise the platform's directory for the
+/// app: `~/Library/Application Support/dev.shokai.shokai` on macOS, `%APPDATA%\shokai\shokai\config`
+/// on Windows, and `~/.config/shokai` elsewhere.
+pub fn config_dir() -> Option<str> needs { base.C, base.Sys } {
+    if env("SHOKAI_CONFIG_DIR") is .Some(dir) { return .Some(dir.clone()) }
+    if std.os.target() is .Windows {
+        return if env("APPDATA") is .Some(dir) { .Some("$dir/shokai/shokai/config") } else { .None }
+    }
+    let home = env("HOME")?
+    if std.os.target() is .MacOs { return .Some("$home/Library/Application Support/dev.shokai.shokai") }
+    if env("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") { return .Some("$dir/shokai") }
+    .Some("$home/.config/shokai")
+}
+
+/// An environment variable that is set to something.
+pub fn env(name: str) -> Option<str> needs { base.C, base.Sys } {
+    let value = c_text { mut out => C.env(name, mut out) }
+    if value == "" { .None } else { .Some(value) }
+}
+
+/// The last part of a path.
+pub fn file_name(path: str) -> str {
+    match rcut(path, "/") { .Some((_, name)) => name.clone(), .None => path.clone() }
+}
+
+/// The last part of a path, without its extension.
+pub fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    match rcut(name, ".") { .Some((stem, _)) if stem != "" => stem.clone(), _ => name }
+}
+
+pub fn parent(path: str) -> str {
+    match rcut(path, "/") { .Some((dir, _)) => if dir == "" { "/" } else { dir.clone() }, .None => "." }
+}
+
+/// `~/key` as a full path.
+pub fn expand_home(path: str) -> str needs { base.C, base.Sys } {
+    if after(path, "~/") is .Some(rest) && env("HOME") is .Some(home) { "$home/$rest" } else { path.clone() }
+}
+
+/// A file error in words.
+pub fn io_fault(e: std.sys.IoError) -> Fault {
+    let why = match e.kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "it already exists"
+        .Other { code } => "error $code"
+        _ => "${e.kind}"
+    }
+    Fault { msg: if e.path == "" { why } else { "${e.path}: $why" } }
+}
+
+pub enum Read { Text(str), Missing, Failed(str) }
+
+/// A file's text. One that isn't there is told apart from one that can't be read.
+pub fn read_file(path: str) -> Read needs { base.C, base.Sys } {
+    try { .Text(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, path: at } => if kind is .NotFound { .Missing } else { .Failed(io_fault(std.sys.IoError { kind, path: at }).msg) }
+        std.Malformed { .. } => .Failed("$path: it isn't text")
+    }
+}
+
+/// A file's text, or `None` when it can't be read, whatever the reason.
+pub fn read_text(path: str) -> Option<str> needs { base.C, base.Sys } {
+    match read_file(path) { .Text(text) => .Some(text.clone()), _ => .None }
+}
+
+/// Makes a directory and those above it, where they don't exist.
+pub fn make_dir(path: str) needs { base.C, base.Sys } fails { Fault } {
+    if path == "" || path == "." || path == "/" || (std.sys.Fs.exists(path) ?? false) { return }
+    make_dir(parent(path))?
+    match (try std.sys.Fs.create_dir(path)) {
+        .Ok(_) => {}
+        .Err(e) => if !(e.kind is .Exists) { fail io_fault(e).context("couldn't create a directory") }
+    }
+}
+
+/// Writes to a temporary file and renames it over the old one, so a crash mid-write never leaves
+/// half a file. Makes the directory when there is none.
+pub fn write_file(path: str, text: [u8]) needs { base.C, base.Sys } fails { Fault } {
+    make_dir(parent(path))?
+    match (try std.sys.Fs.write_atomic(path, text)) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fault(e).context("couldn't write $path")
+    }
+}
+
+pub fn remove_file(path: str) needs { base.C, base.Sys } { let _ = try std.sys.Fs.remove(path) }
+
+/// The names of the files in a directory with an extension, without it.
+pub fn stems(dir: str, extension: str) -> Vec<str> needs { base.C, base.Sys } {
+    let out: Vec<str> = []
+    let listed = (try std.sys.Fs.list(dir)).ok()
+    if listed is .Some(entries) {
+        for e in entries { if e.name.ends_with(".$extension") { out.push(part(e.name, 0, e.name.len() - extension.len() - 1)) } }
+    }
+    out
+}
+
+/// When a file was last written, to notice changes made by another process. 0 when it isn't there.
+pub fn modified(path: str) -> i64 needs { base.C, base.Sys } {
+    match (try std.sys.Fs.stat(path)) { .Ok(st) => st.modified.ns, .Err(_) => 0 }
+}
+
+/// `2026-12-22 14:05:09` in the user's own time.
+pub fn local_time(at: u64) -> str needs { C } {
+    let t = std.time.Timestamp { ns: at.to_i64() * 1_000_000_000 }
+    std.time.format_civil(std.time.at_offset(t, C.utc_offset(at).to_i64() * 1_000_000_000), "%Y-%m-%d %H:%M:%S")
+}
+
+/// `5 min ago`, `yesterday`, for a list.
+pub fn ago(at: u64, now: u64) -> str {
+    let s = if now > at { now - at } else { 0 }
+    if s < 60 { "just now" }
+    else if s < 3600 { "${s / 60} min ago" }
+    else if s < 86_400 { "${s / 3600} h ago" }
+    else if s < 172_800 { "yesterday" }
+    else { "${s / 86_400} days ago" }
+}
+
+/// Opens a file or a folder in the program the desktop has for it.
+pub fn open_with_system(path: str) -> bool needs { C } {
+    C.run("${if std.os.target() is .MacOs { "open" } else { "xdg-open" }}\0$path", 0) == 0
+}

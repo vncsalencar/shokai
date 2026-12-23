@@ -1,0 +1,146 @@
+/// Drawing the screen's frame and the list on its left.
+namespace start
+
+pub fn draw(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    v.col("screen", ui.Box.fill()) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(look.tint(t.title_bar)), pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+        v.row("title", ui.Box { h: .Fixed(33.0), align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+            v.text("text", "Connections", v.style(look.ink(t.foreground, l.sm(), look.FACE_MEDIUM)))
+            l.button(mut v, "preferences", look.Button { icon: "settings", kind: .Ghost, small: true, tip: "Preferences  ${cx.keys(",")}" }, .Preferences)
+        }
+        line(mut v, "under", t.title_bar_border, .Fill, .Fixed(1.0))
+        v.row("body", ui.Box.fill()) { mut v =>
+            s.list(mut v, l)
+            line(mut v, "beside", t.sidebar_border, .Fixed(1.0), .Fill)
+            if s.pick is .NewProject | .Project { .. } { s.project_form(mut v, l) } else {
+                s.form(mut v, l, cx)
+                v.key_idle(.Char { ch: 118u32 }, ui.Mods { cmd: true }, .PasteUrl)
+            }
+        }
+    }
+}
+
+pub fn over(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    let names: Vec<str> = [d.label() for d in db.DRIVERS]
+    cx.look.choices(mut v, "drivers", s.drivers, names, .Some(driver_ix(s.kind)), 240.0, { move what => .Driver { what: move what } })
+}
+
+fn line(mut v: ui.View<Msg>, key: str, c: theme.Color, w: ui.Sizing, h: ui.Sizing) {
+    v.rect(key, ui.Box { w, h, style: v.style(ui.Style { bg: .Some(look.tint(c)) }) })
+}
+
+fn State.list(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    let side = v.style(ui.Style { bg: .Some(look.tint(t.sidebar)), focus_for: ui.Id.none() })
+    v.col("list", ui.Box { w: .Fixed(299.0), h: .Fill, style: side }) { mut v =>
+        v.no_tab()
+        v.row("find", ui.Box { pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            l.input(mut v, "search", s.fields[SEARCH], look.Field { hint: "Search connections", small: true, icon: "search", clear: true }, { move change => .Typed { at: SEARCH, change: move change } })
+        }
+        l.scroll_area(mut v, "rows", ui.Box.fill(), { key, to => .Scroll { key, to } }) { mut v =>
+            s.rows(mut v, l)
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Take
+            .Key { key: .Up, .. } => .Send(.Walk { down: false })
+            .Key { key: .Down, .. } => .Send(.Walk { down: true })
+            .Key { key: .Enter, .. } => .Send(.Open)
+            _ => .Pass
+        }
+    }
+}
+
+fn State.rows(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    v.col("all", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v => s.all_rows(mut v, l) }
+}
+
+fn State.all_rows(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    let all = s.kept.projects.len()
+    heading(mut v, l, "projects", "PROJECTS  $all", look.Button { tip: "Group connections to open them together", on: s.pick is .NewProject }, .NewProject)
+    for p in s.projects_shown() {
+        let members = s.kept.members(p)
+        let summary = if members.is_empty() { "No connections" } else { "${base.plural(members.len(), "connection")} · ${std.text.join([c.name.clone() for c in members], ", ")}" }
+        let pick = Pick.Project { id: p.id.clone() }
+        row(mut v, l, "project-${p.id}", pick == s.pick, pick) { mut v =>
+            v.row("badge", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), gap: 2.0, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(look.tint(t.muted)), radius: t.radius }) }) { mut v =>
+                for i in 0..std.num.min(3u64, members.len()) { dot(mut v, "dot-$i", l.tag(members[i].tag) ?? accent(l, members[i].params.kind), 6.0) }
+            }
+            two_lines(mut v, l, p.name, summary)
+        }
+    }
+    if all == 0 { aside(mut v, l, "no-projects", "Group connections to open them together in one window.", 0.0, 4.0, l.xs()) }
+    let count = s.kept.connections.len()
+    heading(mut v, l, "connections", "CONNECTIONS  $count", look.Button { on: s.pick is .New }, .New)
+    let shown = s.connections_shown()
+    for c in shown {
+        let pick = Pick.Saved { id: c.id.clone() }
+        row(mut v, l, "saved-${c.id}", pick == s.pick, pick) { mut v =>
+            tag_bar(mut v, l, c.tag, l.rem * 1.75)
+            badge(mut v, l, c.params.kind, 26.0)
+            two_lines(mut v, l, c.name, c.summary())
+        }
+    }
+    if shown.is_empty() { aside(mut v, l, "none", if count == 0 { "No saved connections yet. Fill in the form to add one." } else { "No connections match." }, 8.0, 8.0, l.sm()) }
+}
+
+fn heading(mut v: ui.View<Msg>, l: look.Look, key: str, text: str, move b: look.Button, move msg: Msg) {
+    v.row(key, ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 4.0 } }) { mut v =>
+        v.text("text", text, v.style(look.ink(l.t.muted_foreground, l.xs(), look.FACE_BOLD)))
+        l.button(mut v, "new", look.Button { label: "New", icon: "plus", kind: .Ghost, tiny: true, ..b }, move msg)
+    }
+}
+
+fn aside(mut v: ui.View<Msg>, l: look.Look, key: str, text: str, top: f32, bottom: f32, size: f32) {
+    v.row(key, ui.Box { pad: ui.Insets { left: 16.0, top, right: 16.0, bottom } }) { mut v =>
+        v.text_box("text", text, .Fill, .Hug, v.style(look.ink(l.t.muted_foreground, size)))
+    }
+}
+
+/// A row of the list. A press selects it, and a second one opens it.
+@inline
+fn row(mut v: ui.View<Msg>, l: look.Look, key: str, on: bool, pick: Pick, body: |mut ui.View<Msg>| -> ()) {
+    let t = l.t
+    v.row(key, ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: if on { .Some(look.tint(t.sidebar_accent)) } else { .None }, hover_bg: .Some(look.tint(if on { t.sidebar_accent } else { t.sidebar.under(t.sidebar_accent.opacity(0.5)) }))
+            radius: t.radius, pad: ui.Insets.xy(8.0, 5.0), focus_for: ui.Id.none()
+        })
+        v.row("in", ui.Box { gap: 10.0, align: .Center, style }) { mut v =>
+            v.no_tab()
+            v.cursor(.Pointer)
+            body(mut v)
+        }
+        v.on_input { move e => if e.kind is .Down { button: .Left, clicks } { .Send(.Press { row: pick.clone(), clicks }) } else { .Pass } }
+    }
+}
+
+fn two_lines(mut v: ui.View<Msg>, l: look.Look, name: str, summary: str) {
+    v.col("words", ui.Box {}) { mut v =>
+        v.text_box("name", name, .Fill, .Fixed(l.sm() * 1.43), v.style(look.ink(l.t.foreground, l.sm(), look.FACE_MEDIUM)))
+        v.text_box("summary", summary, .Fill, .Fixed(l.xs() * 1.34), v.style(look.ink(l.t.muted_foreground, l.xs())))
+    }
+}
+
+fn dot(mut v: ui.View<Msg>, key: str, c: theme.Color, size: f32) {
+    v.rect(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { bg: .Some(look.tint(c)), corners: .Capsule }) })
+}
+
+fn tag_bar(mut v: ui.View<Msg>, l: look.Look, tag: store.Tag, tall: f32) {
+    let bg: Option<ui.Color> = match l.tag(tag) { .Some(c) => .Some(look.tint(c)), .None => .None }
+    v.rect("tag", ui.Box { w: .Fixed(3.0), h: .Fixed(tall), style: v.style(ui.Style { bg, corners: .Capsule }) })
+}
+
+/// The colour an engine is known by.
+fn accent(l: look.Look, kind: db.DriverKind) -> theme.Color { l.engine(kind) }
+
+fn badge(mut v: ui.View<Msg>, l: look.Look, kind: db.DriverKind, size: f32) {
+    let c = accent(l, kind)
+    v.row("badge", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(look.tint(l.t.sidebar.under(c.opacity(0.15)))), radius: l.t.radius }) }) { mut v =>
+        v.text("text", kind.info().short, v.style(look.ink(c, l.xs(), look.FACE_BOLD)))
+    }
+}

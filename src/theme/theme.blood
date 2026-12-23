@@ -1,0 +1,280 @@
+/// Themes in gpui-kit's format: the ones built in, and any in the `themes` folder of the config
+/// directory. A theme names only some colours; the rest follow from those by the same rules as in
+/// gpui-kit, so the files look here as they do there.
+namespace theme
+
+@derive(Eq, std.Json)
+pub enum Mode { @std.Json(rename: "light") Light, @std.Json(rename: "dark") Dark }
+
+/// One theme as its file has it.
+@derive(std.Json)
+pub struct Config {
+    @std.Json(rename: "is_default") pub is_default: bool = false
+    pub name: str
+    pub mode: Mode = .Light
+    @std.Json(rename: "font.size") pub font_size: Option<f64> = .None
+    @std.Json(rename: "font.family") pub font_family: Option<str> = .None
+    @std.Json(rename: "mono_font.size") pub mono_font_size: Option<f64> = .None
+    @std.Json(rename: "mono_font.family") pub mono_font_family: Option<str> = .None
+    pub radius: Option<f64> = .None
+    @std.Json(rename: "radius.lg") pub radius_lg: Option<f64> = .None
+    pub shadow: Option<bool> = .None
+    priv colors: std.Map<str, Option<str>> = std.Map.new()
+    priv highlight: Option<Highlight> = .None
+}
+
+@derive(std.Json)
+priv struct Syntax { color: Option<str> = .None, font_style: Option<str> = .None, font_weight: Option<f64> = .None }
+
+@derive(std.Json)
+priv struct Highlight {
+    @std.Json(rename: "editor.foreground") foreground: Option<str> = .None
+    @std.Json(rename: "editor.background") background: Option<str> = .None
+    @std.Json(rename: "editor.active_line.background") active_line: Option<str> = .None
+    @std.Json(rename: "editor.line_number") line_number: Option<str> = .None
+    @std.Json(rename: "editor.active_line_number") active_line_number: Option<str> = .None
+    created: Option<str> = .None
+    deleted: Option<str> = .None
+    modified: Option<str> = .None
+    error: Option<str> = .None
+    warning: Option<str> = .None
+    syntax: std.Map<str, Syntax> = std.Map.new()
+}
+
+@derive(std.Json)
+priv struct File { themes: Vec<Config> = [] }
+
+/// How the editor colours one kind of token.
+@derive(Copy, Eq)
+pub struct Ink { pub color: Color, pub bold: bool = false, pub italic: bool = false }
+
+/// Every colour the app draws with.
+pub struct Theme {
+    pub name: str = ""
+    pub dark: bool = false
+    pub radius: f32 = 6.0
+    pub radius_lg: f32 = 8.0
+    pub shadow: bool = true
+
+    pub background: Color, pub foreground: Color, pub border: Color, pub input: Color
+    pub muted: Color, pub muted_foreground: Color, pub ring: Color, pub caret: Color
+    pub accent: Color, pub accent_foreground: Color, pub selection: Color, pub link: Color
+    pub overlay: Color, pub drag_border: Color, pub drop_target: Color
+    pub group_box: Color, pub popover: Color, pub popover_foreground: Color
+
+    pub button: Color, pub button_foreground: Color, pub button_hover: Color, pub button_active: Color
+    pub primary: Color, pub primary_foreground: Color, pub primary_hover: Color, pub primary_active: Color
+    pub secondary: Color, pub secondary_foreground: Color, pub secondary_hover: Color, pub secondary_active: Color
+    pub danger: Color, pub danger_foreground: Color
+    pub button_danger: Color, pub button_danger_foreground: Color, pub button_danger_hover: Color, pub button_danger_active: Color
+    pub button_warning: Color, pub button_warning_foreground: Color, pub button_warning_hover: Color, pub button_warning_active: Color
+    pub success: Color, pub info: Color, pub warning: Color
+
+    pub red: Color, pub green: Color, pub blue: Color, pub yellow: Color, pub magenta: Color, pub cyan: Color
+
+    pub list: Color, pub list_active: Color, pub list_active_border: Color, pub list_even: Color, pub list_head: Color, pub list_hover: Color
+    pub scrollbar: Color, pub scrollbar_thumb: Color, pub scrollbar_thumb_hover: Color
+    pub sidebar: Color, pub sidebar_foreground: Color, pub sidebar_border: Color, pub sidebar_accent: Color, pub sidebar_accent_foreground: Color
+    pub skeleton: Color, pub switch: Color, pub switch_thumb: Color
+    pub tab: Color, pub tab_foreground: Color, pub tab_active: Color, pub tab_active_foreground: Color, pub tab_bar: Color, pub tab_bar_segmented: Color
+    pub table: Color, pub table_active: Color, pub table_active_border: Color, pub table_even: Color, pub table_head: Color
+    pub table_head_foreground: Color, pub table_hover: Color, pub table_row_border: Color
+    pub title_bar: Color, pub title_bar_border: Color, pub status_bar: Color, pub status_bar_border: Color
+
+    pub editor: Color, pub editor_foreground: Color, pub editor_active_line: Color
+    pub editor_line_number: Color, pub editor_active_line_number: Color
+    pub created: Color, pub deleted: Color, pub modified: Color
+    /// By token kind, such as `keyword` or `string.special`.
+    priv syntax: Vec<(str, Ink)> = []
+}
+
+/// How to draw a kind of token. A kind the theme leaves out looks like its parent, `string` for
+/// `string.escape`, and like plain text without one.
+pub fn Theme.ink(t: Theme, kind: str) -> Ink {
+    let kind = kind.clone()
+    loop {
+        for (name, ink) in t.syntax { if name == kind { return ink } }
+        match base.rcut(kind, ".") {
+            .Some((up, _)) => kind = up.clone()
+            .None => return Ink { color: t.editor_foreground }
+        }
+    }
+}
+
+/// Reads one theme's colours, taking what it leaves out from `other`, the default of its mode.
+priv struct Reader { names: Names, own: std.Map<str, Option<str>>, other: std.Map<str, Option<str>> }
+
+priv fn Reader.find(r: Reader, key: str) -> Option<Color> {
+    let .Some(.Some(text)) = r.own.lookup_str(key) else { return .None }
+    r.names.parse(text)
+}
+/// The theme's colour, or what gpui-kit derives in its place.
+priv fn Reader.get(r: Reader, key: str, fallback: Color) -> Color { r.find(key) ?? fallback }
+/// The theme's colour, or the default theme's, for those nothing derives.
+priv fn Reader.need(r: Reader, key: str) -> Color {
+    if r.find(key) is .Some(c) { return c }
+    match r.other.lookup_str(key) { .Some(.Some(text)) => r.names.parse(text) ?? Color {}, _ => Color {} }
+}
+
+priv fn Names.ink(n: Names, text: Option<str>, fallback: Color) -> Color {
+    match text { .Some(t) => n.parse(t) ?? fallback, .None => fallback }
+}
+
+priv fn Config.resolve(c: Config, base_theme: Config, names: Names) -> Theme {
+    let r = Reader { names: Names { lines: names.lines.clone() }, own: c.colors.clone(), other: base_theme.colors.clone() }
+    let dark = c.mode == .Dark
+    let dim: f32 = if dark { 0.2 } else { 0.1 }
+    let background = r.need("background")
+    let foreground = r.need("foreground")
+    let border = r.need("border")
+    let input = r.get("input.border", border)
+    let muted = r.need("muted.background")
+    let muted_foreground = r.get("muted.foreground", muted.under(foreground.opacity(0.7)))
+    let red = r.need("base.red")
+    let green = r.need("base.green")
+    let blue = r.need("base.blue")
+    let yellow = r.need("base.yellow")
+    let magenta = r.need("base.magenta")
+    let cyan = r.need("base.cyan")
+    let primary = r.need("primary.background")
+    let primary_foreground = r.get("primary.foreground", foreground)
+    let secondary = r.need("secondary.background")
+    let secondary_active = r.get("secondary.active.background", secondary.darken(dim))
+    let accent = r.get("accent.background", secondary)
+    let accent_foreground = r.get("accent.foreground", foreground)
+    let danger = r.get("danger.background", red)
+    let warning = r.get("warning.background", yellow)
+    let list = r.get("list.background", background)
+    let list_active = r.get("list.active.background", background.under(primary.opacity(0.1)))
+    let list_active_border = r.get("list.active.border", background.under(primary.opacity(0.6)))
+    let list_even = r.get("list.even.background", list)
+    let list_head = r.get("list.head.background", list)
+    let list_hover = r.get("list.hover.background", accent.opacity(0.6))
+    let scrollbar_thumb = r.get("scrollbar.thumb.background", accent)
+    let title_bar = r.get("title_bar.background", background)
+    let title_bar_border = r.get("title_bar.border", border)
+    let plain = Highlight {}
+    // A theme with no highlighting keeps the default one of its mode.
+    let h = match c.highlight { .Some(h) => h.clone(), .None => match base_theme.highlight { .Some(h) => h.clone(), .None => plain } }
+    let editor_foreground = names.ink(h.foreground, foreground)
+    let line_number = names.ink(h.line_number, muted_foreground)
+    let t = Theme {
+        name: c.name.clone(), dark
+        radius: (c.radius ?? 6.0).to_f32(), radius_lg: (c.radius_lg ?? 8.0).to_f32(), shadow: c.shadow ?? true
+        background, foreground, border, input, muted, muted_foreground
+        ring: r.get("ring", blue), caret: r.get("caret", primary)
+        accent, accent_foreground
+        selection: r.get("selection.background", primary).at_most(0.3)
+        link: r.get("link", primary), overlay: r.need("overlay")
+        drag_border: r.get("drag.border", primary.opacity(0.65)), drop_target: r.get("drop_target.background", primary.opacity(0.2))
+        group_box: r.get("group_box.background", background.under(secondary.opacity(if dark { 0.3 } else { 0.4 })))
+        popover: r.get("popover.background", background), popover_foreground: r.get("popover.foreground", foreground)
+        button: r.get("button.background", if dark { input.opacity(0.3) } else { background })
+        button_foreground: r.get("button.foreground", foreground)
+        button_hover: r.get("button.hover.background", input.opacity(0.5)), button_active: r.get("button.active.background", input.opacity(0.7))
+        primary, primary_foreground
+        primary_hover: r.get("primary.hover.background", background.under(primary.opacity(0.9)))
+        primary_active: r.get("primary.active.background", primary.darken(dim))
+        secondary, secondary_foreground: r.get("secondary.foreground", foreground)
+        secondary_hover: r.get("secondary.hover.background", background.under(secondary.opacity(0.9))), secondary_active
+        danger, danger_foreground: r.get("danger.foreground", primary_foreground)
+        button_danger: r.get("button.danger.background", danger.opacity(0.2)), button_danger_foreground: r.get("button.danger.foreground", danger)
+        button_danger_hover: r.get("button.danger.hover.background", danger.opacity(0.3)), button_danger_active: r.get("button.danger.active.background", danger.opacity(0.4))
+        button_warning: r.get("button.warning.background", warning.opacity(0.2)), button_warning_foreground: r.get("button.warning.foreground", warning)
+        button_warning_hover: r.get("button.warning.hover.background", warning.opacity(0.3)), button_warning_active: r.get("button.warning.active.background", warning.opacity(0.4))
+        success: r.get("success.background", green), info: r.get("info.background", cyan), warning
+        red, green, blue, yellow, magenta, cyan
+        list, list_active: list_active.at_most(0.2), list_active_border, list_even, list_head, list_hover
+        scrollbar: r.get("scrollbar.background", background), scrollbar_thumb, scrollbar_thumb_hover: r.get("scrollbar.thumb.hover.background", scrollbar_thumb)
+        sidebar: r.get("sidebar.background", background.under(border.opacity(0.15))), sidebar_foreground: r.get("sidebar.foreground", foreground)
+        sidebar_border: r.get("sidebar.border", border), sidebar_accent: r.get("sidebar.accent.background", accent)
+        sidebar_accent_foreground: r.get("sidebar.accent.foreground", accent_foreground)
+        skeleton: r.get("skeleton.background", secondary), switch: r.get("switch.background", secondary_active), switch_thumb: r.get("switch.thumb.background", background)
+        tab: r.get("tab.background", background), tab_foreground: r.get("tab.foreground", foreground)
+        tab_active: r.get("tab.active.background", background), tab_active_foreground: r.get("tab.active.foreground", foreground)
+        tab_bar: r.get("tab_bar.background", background), tab_bar_segmented: r.get("tab_bar.segmented.background", secondary)
+        table: r.get("table.background", list), table_active: r.get("table.active.background", list_active).at_most(0.2)
+        table_active_border: r.get("table.active.border", list_active_border), table_even: r.get("table.even.background", list_even)
+        table_head: r.get("table.head.background", list_head), table_head_foreground: r.get("table.head.foreground", muted_foreground)
+        table_hover: r.get("table.hover.background", list_hover), table_row_border: r.get("table.row.border", border)
+        title_bar, title_bar_border
+        status_bar: r.get("status_bar.background", title_bar), status_bar_border: r.get("status_bar.border", title_bar_border)
+        editor: names.ink(h.background, background), editor_foreground, editor_active_line: names.ink(h.active_line, background)
+        editor_line_number: line_number, editor_active_line_number: names.ink(h.active_line_number, line_number)
+        created: names.ink(h.created, green), deleted: names.ink(h.deleted, red), modified: names.ink(h.modified, yellow)
+    }
+    for kind in h.syntax.keys() {
+        let .Some(s) = h.syntax.lookup_str(kind) else { continue }
+        t.syntax.push((kind.clone(), Ink { color: names.ink(s.color, editor_foreground), bold: (s.font_weight ?? 400.0) >= 600.0, italic: s.font_style == .Some("italic") }))
+    }
+    t
+}
+
+// ---- The set ------------------------------------------------------------------------------------
+
+const BUNDLED: [str; 8] = ["ayu", "catppuccin", "everforest", "flexoki", "gruvbox", "macos_classic", "solarized", "tokyonight"]
+
+/// Every theme there is, the defaults first, then by mode and name.
+pub struct Themes {
+    pub all: Vec<Config> = []
+    priv names: Names
+    /// When each of the user's files last changed, to tell when to read them again.
+    priv seen: str = ""
+}
+
+pub fn user_dir() -> Option<str> needs { base.C, base.Sys } {
+    let dir = "${base.config_dir()?}/themes"
+    if (try base.make_dir(dir)) is .Err(_) { return .None }
+    .Some(dir)
+}
+
+pub fn Themes.load() -> Themes needs { base.C, base.Sys } {
+    let set = Themes { names: Names.load() }
+    set.add("default", asset("default_theme"))
+    // The user's come before the bundled ones, so a file can replace a bundled theme by its name.
+    if user_dir() is .Some(dir) {
+        for name in base.stems(dir, "json") {
+            match base.read_file("$dir/$name.json") {
+                .Text(text) => set.add("$dir/$name.json", text)
+                .Failed(why) => base.log(.Error, "couldn't read a theme: $why")
+                .Missing => {}
+            }
+        }
+        set.seen = stamp(dir)
+    }
+    for name in BUNDLED { set.add(name, asset(name)) }
+    set.all.sort_by({ (a: Config, b: Config) -> Ordering =>
+        order(a).cmp(order(b))
+    })
+    set
+}
+
+priv fn order(c: Config) -> str { "${!c.is_default}${c.mode == .Dark}${std.text.lower(c.name)}" }
+
+priv fn Themes.add(mut s: Themes, source: str, text: str) needs { base.C, base.Sys } {
+    match (try std.json.decode<File>(text)) {
+        .Ok(file) => for t in file.themes { if !(s.all.any { have => have.name == t.name }) { s.all.push(t.clone()) } }
+        .Err(e) => base.log(.Error, "ignored invalid theme file: $source, ${e.expected} expected at ${e.field}")
+    }
+}
+
+priv fn stamp(dir: str) -> str needs { base.C, base.Sys } {
+    std.text.join([ "$name ${base.modified("$dir/$name.json")}" for name in base.stems(dir, "json") ], "\n")
+}
+
+/// Whether the user's theme files changed since they were read.
+pub fn Themes.stale(s: Themes) -> bool needs { base.C, base.Sys } {
+    let .Some(dir) = user_dir() else { return false }
+    stamp(dir) != s.seen
+}
+
+/// A theme by name, or its mode's default when there is none.
+pub fn Themes.get(s: Themes, name: str, dark: bool) -> Theme {
+    let mode: Mode = if dark { .Dark } else { .Light }
+    let fallback = (s.all.find_index { t => t.is_default && t.mode == mode }) ?? 0
+    let at = (s.all.find_index { t => t.name == name && t.mode == mode }) ?? fallback
+    s.all[at].resolve(s.all[fallback], s.names)
+}
+
+/// The names to choose from for one mode.
+pub fn Themes.choices(s: Themes, dark: bool) -> Vec<str> { [t.name.clone() for t in s.all if (t.mode == .Dark) == dark] }

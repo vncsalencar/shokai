@@ -1,0 +1,94 @@
+/// The value panel beside the cells: one for the notebook, on the grid last selected in. It only
+/// shows values, since what a cell ran has nothing to write an edit back to.
+namespace note
+
+fn State.panel_open(s: State, cx: look.Ctx) -> bool { s.book.panel.is_visible(cx.settings.value_panel.open) }
+
+fn side_at(cx: look.Ctx) -> ui.Id { cx.here.child("split").child("side") }
+
+/// The face of the cell the panel follows.
+priv fn State.source(s: State) -> Option<u64> { if s.book.panel_source is .Some(id) { s.face(id) } else { .None } }
+
+/// The grid's selected cell.
+priv fn Face.selected(f: Face) -> Option<(u64, u64)> { f.grid.cell(f.shown.rows.len(), f.shown.names.len()) }
+
+/// Keeps the panel on the selected cell, or on its row in Row mode.
+fn State.show_selected(mut s: State, cx: look.Ctx) {
+    if s.panel_open(cx) {
+        let by_row = s.value.wants_row(cx.settings.value_panel.mode)
+        let row: Option<logic.ValueRow> = .None
+        let cell: Option<logic.ValueCell> = .None
+        if s.source() is .Some(i) && s.faces[i].selected() is .Some((r, c)) {
+            let shown = s.faces[i].shown
+            if by_row { row = logic.value_row_of(shown.names, shown.rows, r, c) } else { cell = logic.value_cell_of(shown.names, shown.rows, r, c) }
+        }
+        if by_row { let _ = s.value.show_row(move row) } else { s.value.show(move cell) }
+    }
+    s.side.take(s.value)
+}
+
+/// What the panel was on is gone: the cell was deleted, or the notebook was read again.
+fn State.forget_shown(mut s: State, cx: look.Ctx) {
+    s.value.rows_moved { _ => .None }
+    s.show_selected(cx)
+}
+
+/// Opens the panel on a value of the cell it follows, with the cursor in it, to select and search.
+/// If it was closed it closes again when that is done.
+fn State.inspect(mut s: State, row: u64, col: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.source() else { return }
+    let .Some(cell) = logic.value_cell_of(s.faces[i].shown.names, s.faces[i].shown.rows, row, col) else { return }
+    s.book.panel.inspect(cx.settings.value_panel.open)
+    s.value.edit(cell)
+    s.side.take(s.value)
+    let c = ui.Cmds.new<aside.Msg>()
+    s.side.focus(mut c, side_at(cx))
+    look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+}
+
+/// Gives the grid the panel follows the keyboard.
+priv fn State.focus_grid(s: State, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.source() else { return }
+    let id = s.faces[i].id
+    let c = ui.Cmds.new<sheet.Msg>()
+    s.faces[i].grid.focus(mut c, at_grid(cx, id))
+    look.pass(mut cmds, move c, { move m: sheet.Msg => .Grid { room: .None, id, m: move m } })
+}
+
+fn State.toggle_panel(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let open = s.book.panel.toggle(cx.settings.value_panel.open)
+    if !open && s.side.inside { s.focus_grid(cx, mut cmds) }
+    s.set_open(open, mut cx)
+}
+
+/// A cell's own button for it.
+fn State.toggle_panel_for(mut s: State, id: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let open = s.book.toggle_panel_for(id, cx.settings.value_panel.open)
+    if !open && s.side.inside { s.focus_grid(cx, mut cmds) }
+    s.set_open(open, mut cx)
+}
+
+priv fn State.set_open(mut s: State, open: bool, mut cx: look.Ctx) {
+    if cx.settings.value_panel.open != open { cx.settings.value_panel.open = open; cx.wish(.SaveSettings) }
+    s.show_selected(cx)
+}
+
+fn State.panel_said(mut s: State, move m: aside.Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<aside.Msg>()
+    let events = s.side.on(mut s.value, move m, side_at(cx), mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: aside.Msg => .Aside { m: move m } })
+    for e in events {
+        match s.book.panel.on_event(e) {
+            .Nothing => {}
+            .FocusResult => { s.show_selected(cx); s.focus_grid(cx, mut cmds) }
+            .ClosePanel => { s.set_open(false, mut cx); s.focus_grid(cx, mut cmds) }
+            .SelectCell { row, col } => { s.select(row, col); s.show_selected(cx) }
+            .InspectCell { row, col } => { s.select(row, col); s.inspect(row, col, mut cx, mut cmds) }
+            .ShowSelection => s.show_selected(cx)
+        }
+    }
+}
+
+priv fn State.select(mut s: State, row: u64, col: u64) {
+    if s.source() is .Some(i) { s.faces[i].grid.sel = .Cell { row, col }; s.faces[i].grid.show_cell(row, col) }
+}

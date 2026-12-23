@@ -1,0 +1,518 @@
+/// What every engine answers with. Every value comes back as display text, or as nothing for
+/// NULL: a database client shows values, it never computes with them.
+namespace db
+
+/// What the sidebar lists. Tables and views (and collections, for document stores) open as data;
+/// the rest open as their definition.
+@derive(Copy, Eq, Ord, Hash)
+pub enum RelationKind {
+    Table
+    View
+    MaterializedView
+    /// A table that lives in another server, such as Postgres's foreign tables.
+    ForeignTable
+    Sequence
+    Function
+    Procedure
+    Trigger
+}
+
+/// Whether it has rows to show in a grid.
+pub fn RelationKind.has_rows(k: RelationKind) -> bool {
+    k is .Table | .View | .MaterializedView | .ForeignTable
+}
+
+/// The sidebar's heading for a group of them, inside a schema.
+pub fn RelationKind.plural(k: RelationKind) -> str {
+    match k {
+        .Table => "Tables"
+        .View => "Views"
+        .MaterializedView => "Materialized views"
+        .ForeignTable => "Foreign tables"
+        .Sequence => "Sequences"
+        .Function => "Functions"
+        .Procedure => "Procedures"
+        .Trigger => "Triggers"
+    }
+}
+
+pub fn RelationKind.name(k: RelationKind) -> str {
+    match k {
+        .Table => "table"
+        .View => "view"
+        .MaterializedView => "materialized view"
+        .ForeignTable => "foreign table"
+        .Sequence => "sequence"
+        .Function => "function"
+        .Procedure => "procedure"
+        .Trigger => "trigger"
+    }
+}
+
+@derive(Eq, Hash)
+pub struct Relation {
+    pub schema: Option<str>
+    pub name: str
+    pub kind: RelationKind
+}
+
+pub fn Relation.display_name(r: Relation) -> str {
+    match r.schema {
+        .Some(schema) if schema != "public" => "$schema.${r.name}"
+        _ => r.name.clone()
+    }
+}
+
+/// How much of a result is kept. A result can be any size; past these the rest is not kept, and
+/// the result says it was cut short. Preferences set them; these defaults serve metadata queries
+/// and anything without a say.
+@derive(Copy, Eq)
+pub struct Limits {
+    /// The most rows a result keeps.
+    pub max_rows: u64 = 100_000
+    /// The most bytes of text a result keeps, whatever its row count: wide rows of long values
+    /// reach this well before `max_rows`.
+    pub max_bytes: u64 = 268_435_456
+    /// The most bytes of one value kept for display. Longer values are cut here and marked as
+    /// cut; the table grid fetches the whole value when it is copied or edited.
+    pub cell_bytes: u64 = 65_536
+}
+
+/// No value is cut at this limit.
+pub const WHOLE: u64 = 1_073_741_823
+
+priv const NULL_FLAG: u32 = 0x8000_0000
+priv const CUT_FLAG: u32 = 0x4000_0000
+priv const OFFSET_MASK: u32 = 0x3fff_ffff
+
+/// One row's values, kept in a single string with the end of each value after it: two
+/// allocations a row, rather than one for every value.
+@derive(Eq)
+pub struct Row {
+    priv text: str = ""
+    /// Where each value ends in `text`, with flags in the top bits for NULL and for a value that
+    /// was cut short.
+    priv ends: Vec<u32> = []
+}
+
+pub fn Row.len(r: Row) -> u64 { r.ends.len() }
+
+/// Roughly what the row takes in memory.
+pub fn Row.byte_len(r: Row) -> u64 { r.text.len() + r.ends.len() * 4 }
+
+/// The value in a column as text, `None` for NULL or a column the row doesn't have.
+pub fn Row.get(r: Row, col: u64) -> Option<view str> {
+    if col >= r.ends.len() { return .None }
+    let end: u32 = r.ends[col]
+    if end & NULL_FLAG != 0 { return .None }
+    let start: u32 = if col == 0 { 0 } else { r.ends[col - 1] & OFFSET_MASK }
+    .Some(r.text[start.to_u64()..(end & OFFSET_MASK).to_u64()])
+}
+
+/// The value as text of its own, with NULL as an empty string.
+pub fn Row.text(r: Row, col: u64) -> str {
+    match r.get(col) { .Some(v) => v.to_owned(), .None => "" }
+}
+
+/// The value as text of its own.
+pub fn Row.value(r: Row, col: u64) -> Option<str> {
+    match r.get(col) { .Some(v) => .Some(v.to_owned()), .None => .None }
+}
+
+/// Whether the value was cut at `Limits.cell_bytes`.
+pub fn Row.is_cut(r: Row, col: u64) -> bool { col < r.ends.len() && r.ends[col] & CUT_FLAG != 0 }
+
+pub fn Row.to_vec(r: Row) -> Vec<Option<str>> { [r.value(i) for i in 0..r.len()] }
+
+/// Keeps values whole: for rows from a file, not from a server.
+pub fn Row.from(values: Vec<Option<str>>) -> Row {
+    let b = RowBuilder.new(WHOLE)
+    for v in values { match v { .Some(text) => b.push(text), .None => b.push_null() } }
+    b.finish()
+}
+
+/// Builds rows one value at a time.
+pub struct RowBuilder {
+    priv text: str = ""
+    priv ends: Vec<u32> = []
+    priv limit: u64
+}
+
+/// `limit` is the most bytes of a value to keep.
+pub fn RowBuilder.new(limit: u64) -> RowBuilder {
+    RowBuilder { limit: if limit < WHOLE { limit } else { WHOLE } }
+}
+
+pub fn RowBuilder.push_null(mut b: RowBuilder) { b.ends.push(b.text.len().to_u32() | NULL_FLAG) }
+
+pub fn RowBuilder.push(mut b: RowBuilder, value: str) {
+    // A row's text can't pass what the offsets hold, whatever the limit.
+    let room = OFFSET_MASK.to_u64() - b.text.len()
+    let limit = if b.limit < room { b.limit } else { room }
+    if value.len() <= limit {
+        b.text.push(value)
+        b.ends.push(b.text.len().to_u32())
+    } else {
+        b.text.push(value[..std.text.floor_char_boundary(value, limit)])
+        b.ends.push(b.text.len().to_u32() | CUT_FLAG)
+    }
+}
+
+pub fn RowBuilder.push_opt(mut b: RowBuilder, value: Option<str>) {
+    match value { .Some(text) => b.push(text), .None => b.push_null() }
+}
+
+/// Pushes the first part of a longer value, marked as cut, so the grid fetches the whole value
+/// when it is copied or edited.
+pub fn RowBuilder.push_partial(mut b: RowBuilder, value: str) {
+    b.push(value)
+    let last = b.ends.len() - 1
+    b.ends[last] = b.ends[last] | CUT_FLAG
+}
+
+/// Like `push`, for bytes that should be UTF-8. Anything else is shown by its size, the way a
+/// grid shows a blob. Only what the limit keeps of a long value is copied.
+pub fn RowBuilder.push_bytes(mut b: RowBuilder, value: [u8]) {
+    if !std.bytes.is_valid_utf8(value) {
+        b.push("BLOB (${value.len()} bytes)")
+    } else if value.len() <= b.limit {
+        b.push(std.text.from_utf8_lossy(value))
+    } else {
+        let end = b.limit
+        while end > 0 && value[end] & 0xc0 == 0x80 { end -= 1 }
+        b.push_partial(std.text.from_utf8_lossy(value[..end]))
+    }
+}
+
+/// The row built so far; the builder is left empty for the next.
+pub fn RowBuilder.finish(mut b: RowBuilder) -> Row {
+    let row = Row { text: b.text.clone(), ends: b.ends.clone() }
+    b.text.clear()
+    b.ends.clear()
+    row
+}
+
+/// What a running statement hands over as it arrives from the server. A driver passes each to
+/// the caller's closure, whose answer to a `Row` says whether more are wanted; when not, the
+/// driver stops the query if it safely can, or reads the rest without keeping it.
+pub enum Event {
+    /// A statement returned rows, with these columns. Rows that follow belong to it, until the
+    /// next of these.
+    Columns(Vec<str>)
+    Row(Row)
+    /// A statement that returns no rows finished, changing this many.
+    Affected(u64)
+}
+
+pub struct QueryResult {
+    pub columns: Vec<str> = []
+    pub rows: Vec<Row> = []
+    /// Rows changed by a statement that returns no result set.
+    pub affected: Option<u64> = .None
+    /// Whether rows past the `Limits` were left out.
+    pub truncated: bool = false
+    pub elapsed_us: u64 = 0
+}
+
+/// Collects a statement's results into a `QueryResult`. With several statements, the last one
+/// that returned rows is kept.
+pub struct Collect {
+    pub result: QueryResult = QueryResult {}
+    pub limits: Limits = Limits {}
+    priv bytes: u64 = 0
+    /// Whether a result set has begun, which makes counts from other statements beside the point.
+    priv started: bool = false
+}
+
+pub fn Collect.new(limits: Limits) -> Collect { Collect { limits } }
+
+/// Takes one event. `false` when the limits are reached and no more rows are wanted.
+pub fn Collect.take(mut c: Collect, move ev: Event) -> bool {
+    match move ev {
+        .Columns(columns) => {
+            c.result = QueryResult { columns }
+            c.bytes = 0
+            c.started = true
+        }
+        .Row(row) => {
+            let size = row.byte_len()
+            if c.result.rows.len() >= c.limits.max_rows || c.bytes + size > c.limits.max_bytes {
+                c.result.truncated = true
+                return false
+            }
+            c.bytes += size
+            c.result.rows.push(row)
+        }
+        .Affected(count) => if !c.started { c.result.affected = .Some(count) }
+    }
+    true
+}
+
+@derive(Eq)
+pub struct ColumnInfo {
+    pub name: str
+    /// The type as the engine spells it, such as `character varying(255)`.
+    pub data_type: str
+    pub nullable: bool
+    pub default: Option<str>
+    pub primary_key: bool
+}
+
+@derive(Eq)
+pub struct IndexInfo {
+    pub name: str
+    pub columns: Vec<str>
+    pub unique: bool
+    pub primary: bool
+    /// It covers only some rows (a `WHERE` clause), or the engine says it isn't usable, so its
+    /// uniqueness says nothing about the whole table.
+    pub partial: bool
+}
+
+/// A foreign key: these columns refer to those of another table.
+@derive(Eq)
+pub struct ForeignKey {
+    pub name: str
+    pub columns: Vec<str>
+    pub ref_schema: Option<str>
+    pub ref_table: str
+    pub ref_columns: Vec<str>
+}
+
+/// The table it refers to, as a relation to open.
+pub fn ForeignKey.target(k: ForeignKey) -> Relation {
+    Relation { schema: k.ref_schema.clone(), name: k.ref_table.clone(), kind: .Table }
+}
+
+@derive(Eq)
+pub struct TableStructure {
+    pub columns: Vec<ColumnInfo> = []
+    pub indexes: Vec<IndexInfo> = []
+    pub foreign_keys: Vec<ForeignKey> = []
+}
+
+pub fn TableStructure.primary_key(t: TableStructure) -> Vec<str> {
+    [c.name.clone() for c in t.columns if c.primary_key]
+}
+
+/// The columns an index lists, if they are whole columns of the table and all NOT NULL.
+priv fn whole_columns(t: TableStructure, listed: Vec<str>) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    for name in listed {
+        let plain = unquote(name)
+        let i = t.columns.find_index { c => c.name == name || c.name == plain }?
+        if t.columns[i].nullable { return .None }
+        found.push(t.columns[i].name.clone())
+    }
+    .Some(found)
+}
+
+/// The best key the table itself has: its primary key, or else the narrowest unique index over
+/// whole columns that are all NOT NULL and covering every row. NULLs are never equal to each
+/// other, so a unique index on a nullable column can hold any number of rows with NULL.
+pub fn TableStructure.row_key(t: TableStructure) -> Option<RowKey> {
+    let primary = t.primary_key()
+    if primary.len() > 0 { return .Some(.Primary(primary)) }
+    let best: Option<RowKey> = .None
+    let width: u64 = std.u64.MAX
+    for index in t.indexes {
+        if !index.unique || index.partial || index.columns.len() == 0 { continue }
+        if whole_columns(t, index.columns) is .Some(columns) && columns.len() < width {
+            width = columns.len()
+            best = .Some(.Unique { index: index.name.clone(), columns: columns.clone() })
+        }
+    }
+    best
+}
+
+/// An index column as an engine may list it: `"Name"` for a name that needs quoting, with
+/// doubled quotes inside.
+priv fn unquote(name: str) -> str {
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        name[1..name.len() - 1].clone().replace("\"\"", "\"")
+    } else {
+        name.clone()
+    }
+}
+
+/// How a table's rows are found again when they are edited. Every update and delete must then
+/// change exactly one row, or the commit is undone.
+@derive(Eq)
+pub enum RowKey {
+    Primary(Vec<str>)
+    /// A unique index whose columns are all NOT NULL.
+    Unique { index: str, columns: Vec<str> }
+    /// Columns the user picked, for a table with no key of its own. They may not be unique; a
+    /// commit that finds several rows is undone.
+    Chosen(Vec<str>)
+    /// The engine's own id for each row, such as Postgres's `ctid` or SQLite's `rowid`, loaded
+    /// with every page. The row's other values are checked too, in case the id was reused by
+    /// another row since.
+    RowId(str)
+    /// Every column whose values the engine can compare. Rows identical in all of them are
+    /// interchangeable, so one of them is changed; rows it can't tell apart otherwise are refused.
+    AllColumns
+}
+
+/// The columns that are the key, for a key made of columns.
+pub fn RowKey.columns(k: RowKey) -> Option<Vec<str>> {
+    match k {
+        .Primary(columns) => .Some(columns.clone())
+        .Chosen(columns) => .Some(columns.clone())
+        .Unique { columns, .. } => .Some(columns.clone())
+        .RowId(_) | .AllColumns => .None
+    }
+}
+
+/// Whether no two rows can share the key, so pages can follow it.
+pub fn RowKey.is_unique(k: RowKey) -> bool { !(k is .Chosen(_) | .AllColumns) }
+
+/// How an edit made with this key finds its row.
+pub fn RowKey.matching(k: RowKey) -> Match {
+    match k {
+        .RowId(_) => .RowId
+        .AllColumns => .AllColumns
+        _ => .Key
+    }
+}
+
+/// What the columns of an edit's `key` are, for the driver building its `WHERE`.
+@derive(Copy, Eq)
+pub enum Match {
+    /// Key columns, compared by value.
+    Key
+    /// The engine's row id first, then the row's other values, which the driver checks where it
+    /// can compare them as text.
+    RowId
+    /// Every loaded value of the row. The driver compares the columns it can, and changes one
+    /// row of those that match, if they are identical.
+    AllColumns
+}
+
+/// What the column holding the engine's row id is called in a page, last in its columns. The grid
+/// takes it out before showing the rows.
+pub const ROW_ID_COLUMN: str = "__shokai_row_id"
+
+/// Checks that an update or delete changed exactly one row; anything else means the row isn't the
+/// one that was loaded, and the commit is undone.
+pub fn check_one(change: RowChange, count: u64) fails { base.Fault } {
+    if change is .Insert(_) || count == 1 { return }
+    if count == 0 {
+        fail base.Fault { msg: "a row was changed or deleted by someone else; reload and try again" }
+    }
+    fail base.Fault { msg: "$count rows matched one edited row, so nothing was changed; choose key columns that tell the rows apart" }
+}
+
+@derive(Copy, Eq)
+pub enum SortDirection { Ascending, Descending }
+
+/// How a filter compares a column with its value.
+@derive(Copy, Eq, Hash)
+pub enum FilterOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    /// The value appears in the column's text, ignoring case.
+    Contains
+    NotContains
+    StartsWith
+    EndsWith
+    /// The value is a comma-separated list.
+    In
+    IsNull
+    IsNotNull
+}
+
+/// In the order the filter bar lists them.
+pub const FILTER_OPS: [FilterOp; 13] = [
+    FilterOp.Eq, FilterOp.Ne, FilterOp.Contains, FilterOp.NotContains, FilterOp.StartsWith,
+    FilterOp.EndsWith, FilterOp.Lt, FilterOp.Le, FilterOp.Gt, FilterOp.Ge, FilterOp.In,
+    FilterOp.IsNull, FilterOp.IsNotNull,
+]
+
+pub fn FilterOp.label(op: FilterOp) -> str {
+    match op {
+        .Eq => "="
+        .Ne => "≠"
+        .Lt => "<"
+        .Le => "≤"
+        .Gt => ">"
+        .Ge => "≥"
+        .Contains => "contains"
+        .NotContains => "doesn't contain"
+        .StartsWith => "starts with"
+        .EndsWith => "ends with"
+        .In => "in"
+        .IsNull => "is NULL"
+        .IsNotNull => "is not NULL"
+    }
+}
+
+/// Whether it compares with a value at all.
+pub fn FilterOp.takes_value(op: FilterOp) -> bool { !(op is .IsNull | .IsNotNull) }
+
+/// One condition on a table's rows. A page's filters all apply.
+@derive(Eq, Hash)
+pub struct Filter {
+    pub column: str
+    pub op: FilterOp
+    pub value: str
+}
+
+@derive(Eq)
+pub struct PageRequest {
+    pub offset: u64 = 0
+    pub limit: u64
+    pub order_by: Option<(str, SortDirection)> = .None
+    /// The primary key's columns, which every page is ordered by after the chosen sort. Without a
+    /// total order the server may hand back the same row on two pages and never show another; a
+    /// key makes paging stable.
+    pub key: Vec<str> = []
+    /// The key of the last row already loaded. When set, the page starts after it instead of at
+    /// `offset`, which the server finds through the key's index however deep the page is, where
+    /// an offset makes it read and throw away every row before.
+    pub after: Option<Vec<str>> = .None
+    /// The most bytes of one value to keep; longer ones are cut.
+    pub cell_bytes: u64 = 65_536
+    /// Conditions every row must meet.
+    pub filters: Vec<Filter> = []
+    /// A condition written in the engine's own language, such as SQL after `WHERE`, met along
+    /// with `filters`.
+    pub condition: Option<str> = .None
+    /// The engine's row id, such as `ctid`, to load with each row as a last column named
+    /// `ROW_ID_COLUMN`, for tables edited by it. `key` is then that id alone.
+    pub row_id: Option<str> = .None
+}
+
+/// Whether pages can start after a key rather than at an offset: only when the order is the key's
+/// own, since a sort on another column would need its value and NULLs in the condition as well.
+pub fn PageRequest.can_seek(p: PageRequest) -> bool {
+    if p.key.len() == 0 { return false }
+    match p.order_by {
+        .None => true
+        .Some((column, _)) => p.key.len() == 1 && p.key[0] == column
+    }
+}
+
+/// A column name and its value as text, `None` for NULL.
+@derive(Eq)
+pub struct ColumnValue { pub name: str, pub value: Option<str> }
+
+/// One edit to a table's rows, each found by its `key` as `how` says.
+@derive(Eq)
+pub enum RowChange {
+    Update { key: Vec<ColumnValue>, values: Vec<ColumnValue>, how: Match }
+    /// Columns left out take their defaults.
+    Insert(Vec<ColumnValue>)
+    Delete { key: Vec<ColumnValue>, how: Match }
+}
+
+priv fn col(name: str, nullable: bool, primary_key: bool) -> ColumnInfo {
+    ColumnInfo { name: name.clone(), data_type: "int", nullable, default: .None, primary_key }
+}
+priv fn uniq(name: str, move columns: Vec<str>, partial: bool) -> IndexInfo {
+    IndexInfo { name: name.clone(), columns, unique: true, primary: false, partial }
+}

@@ -1,0 +1,194 @@
+/// Lists to search in a dialog: the command palette, the saved connections, a server's databases
+/// and past queries. `logic.PaletteState` finds and highlights; this scrolls and draws.
+namespace app
+
+/// What a list is for, with what its entries stand for.
+pub enum Listing {
+    Palette
+    Connections { saved: Vec<store.Saved> }
+    Databases { on: str, names: Vec<str> }
+    History { on: str, entries: Vec<store.Entry> }
+}
+
+pub struct Picker {
+    pub listing: Listing
+    pub title: str
+    pub hint: str
+    pub wide: f32
+    pub list: logic.PaletteState
+    pub field: ui.TextField = ui.TextField {}
+    pub y: f32 = 0.0
+}
+
+pub enum PickerMsg {
+    Query { change: ui.FieldChange }
+    Step { down: bool }
+    Take
+    Point { ix: u64 }
+    Pick { ix: u64 }
+    Scroll { y: f32 }
+    Escape
+    Shut
+}
+
+/// How tall a line of the list is, and the list at most.
+fn item_high(l: look.Look) -> f32 { std.f32.floor(l.sm() * l.line + 16.99) }
+fn head_high(l: look.Look) -> f32 { std.f32.floor(l.xs() * l.line + 15.0) }
+fn list_most(l: look.Look) -> f32 { l.rem * 18.75 }
+
+fn Picker.top_of(p: Picker, row: u64, l: look.Look) -> f32 {
+    let y: f32 = 0.0
+    for i in 0..row { y += if p.list.rows[i] is .Heading(_) { head_high(l) } else { item_high(l) } }
+    y
+}
+
+/// The list's own height, and how much of it shows.
+fn Picker.heights(p: Picker, l: look.Look) -> (f32, f32) {
+    let all = p.top_of(p.list.rows.len(), l)
+    (all, std.f32.min(all, list_most(l) - 8.0))
+}
+
+/// Scrolls as little as it must for the highlighted line to be in sight.
+fn Picker.reveal(mut p: Picker, l: look.Look) {
+    let (all, high) = p.heights(l)
+    let row = p.list.selected_row() ?? 0
+    // The first item brings its heading along.
+    let from = if row == 1 && p.list.rows[0] is .Heading(_) { 0.0 } else { p.top_of(row, l) }
+    let to = p.top_of(row, l) + item_high(l)
+    if from < p.y { p.y = from }
+    if to > p.y + high { p.y = to - high }
+    p.y = std.f32.max(0.0, std.f32.min(p.y, all - high))
+}
+
+/// What came of a message: the entry picked, or that the list is done with.
+pub enum Outcome { Open, Shut, Picked { target: logic.PaletteTarget } }
+
+pub fn Picker.on(mut p: Picker, move m: PickerMsg, l: look.Look) -> Outcome {
+    match move m {
+        .Query { change } => {
+            let _ = p.field.apply_change(change)
+            p.list.set_query(p.field.value)
+            p.reveal(l)
+        }
+        .Step { down } => { p.list.step(down); p.reveal(l) }
+        .Take => if p.list.confirm() is .Some(target) { return .Picked { target } }
+        .Point { ix } => p.list.selected = .Some(ix)
+        .Pick { ix } => return .Picked { target: p.list.item(ix).target }
+        .Scroll { y } => { let (all, high) = p.heights(l); p.y = std.f32.max(0.0, std.f32.min(y, all - high)) }
+        .Escape => {
+            if p.list.escape() { return .Shut }
+            p.field.set("")
+            p.reveal(l)
+        }
+        .Shut => return .Shut
+    }
+    .Open
+}
+
+/// Where its field is, for the focus.
+pub fn picker_field() -> ui.Id { ui.key("root").child("picker").child("pane").child("box").child("search").child("field") }
+
+pub fn picker_draw(mut v: ui.View<Msg>, p: Picker, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    l.dialog(mut v, "picker", p.wide, .Space { m: .Picker { m: .Shut } }) { mut v =>
+        v.text("title", p.title, v.style(look.ink(t.foreground, l.base(), look.FACE_BOLD)))
+        v.key(.Escape, ui.Mods {}, .Space { m: .Picker { m: .Escape } })
+        v.key(.Down, ui.Mods {}, .Space { m: .Picker { m: .Step { down: true } } })
+        v.key(.Up, ui.Mods {}, .Space { m: .Picker { m: .Step { down: false } } })
+        v.key(.Enter, ui.Mods {}, .Space { m: .Picker { m: .Take } })
+        let frame = v.style(ui.Style { border: .Some(look.tint(t.border)), border_w: 1.0, radius: t.radius_lg, clip_children: true })
+        v.col("box", ui.Box { pad: ui.Insets.all(1.0), style: frame }) { mut v =>
+            v.row("search", ui.Box { h: .Fixed(l.rem * 2.0 + 1.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                l.icon(mut v, "icon", "search", l.sm(), t.muted_foreground)
+                l.bare_field(mut v, "field", p.hint, p.field, l.rem * 2.0, { move change => .Space { m: .Picker { m: .Query { change: move change } } } })
+            }
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(t.border)) }) })
+            if p.list.rows.is_empty() {
+                v.row("none", ui.Box { h: .Fixed(48.0 + l.sm() * l.line), align: .Center, justify: .Center }) { mut v => v.text("none", "No results found.", v.style(look.ink(t.muted_foreground, l.sm()))) }
+                return
+            }
+            p.lines(mut v, l)
+        }
+    }
+}
+
+fn Picker.lines(p: Picker, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    let (all, high) = p.heights(l)
+    let first: u64 = 0
+    let top: f32 = -p.y
+    let count = p.list.rows.len()
+    while first < count {
+        let tall = if p.list.rows[first] is .Heading(_) { head_high(l) } else { item_high(l) }
+        if top + tall > 0.0 { break }
+        top += tall
+        first += 1
+    }
+    let end = first
+    let at = top
+    while end < count && at < high { at += if p.list.rows[end] is .Heading(_) { head_high(l) } else { item_high(l) }; end += 1 }
+    let y = p.y
+    v.col("list", ui.Box { h: .Fixed(high + 8.0), pad: ui.Insets.all(4.0) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fixed(high) }, ui.ListAt { first, end, anchor: first, top, sticky: .None, count }) { mut v =>
+            for r in first..end {
+                match p.list.rows[r] {
+                    .Heading(g) => v.row_ix(r, ui.Box { h: .Fixed(head_high(l)), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        v.text("name", p.list.groups[g].label, v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_MEDIUM)))
+                    }
+                    .Item(i) => {
+                        let on = p.list.selected == .Some(i)
+                        let it = p.list.item(i)
+                        let style = v.style(ui.Style { radius: std.f32.max(0.0, t.radius_lg - 5.0), bg: if on { .Some(look.tint(t.accent)) } else { .None } })
+                        let fg = if on { t.accent_foreground } else { t.foreground }
+                        v.row_ix(r, ui.Box { h: .Fixed(item_high(l)), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v =>
+                            if !it.icon.is_empty() { l.icon(mut v, "icon", it.icon, l.rem, if on { fg } else { t.muted_foreground }) }
+                            if p.listing is .Connections { saved } && it.target is .Entry(k) {
+                                let dot = v.style(ui.Style { bg: .Some(look.tint(l.dot(logic.Source.of(saved[k])))), radius: l.rem * 0.25 })
+                                v.rect("dot", ui.Box { w: .Fixed(l.rem * 0.5), h: .Fixed(l.rem * 0.5), style: dot })
+                            }
+                            // One line, cut where it doesn't fit.
+                            v.text_box("label", it.label, if it.detail.is_empty() { .Fill } else { .Hug }, .Fixed(l.sm() * 1.8), v.style(look.ink(fg, l.sm(), if it.detail.is_empty() { look.FACE_UI } else { look.FACE_MEDIUM })))
+                            if !it.detail.is_empty() { v.text("detail", it.detail, v.style(look.ink(t.muted_foreground, l.xs()))) }
+                        }
+                        v.on_input { move e =>
+                            match e.kind {
+                                .Down { button: .Left, .. } => .Take
+                                .Up { .. } => .Send(.Space { m: .Picker { m: .Pick { ix: i } } })
+                                .Move => if on { .Take } else { .Send(.Space { m: .Picker { m: .Point { ix: i } } }) }
+                                .Wheel { dy, .. } => .Send(.Space { m: .Picker { m: .Scroll { y: y + dy } } })
+                                _ => .Take
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- what each list has
+
+pub fn palette_picker(contents: logic.PaletteContents, now: u64) -> Picker {
+    Picker { listing: .Palette, title: logic.PALETTE_TITLE, hint: logic.PALETTE_PLACEHOLDER, wide: 560.0, list: logic.PaletteState.new(logic.palette_groups(contents, now)) }
+}
+
+pub fn connections_picker(move saved: Vec<store.Saved>) -> Picker {
+    let list = logic.PaletteState.new(logic.connection_groups(saved))
+    Picker { listing: .Connections { saved }, title: logic.CONNECTIONS_TITLE, hint: logic.CONNECTIONS_PLACEHOLDER, wide: 520.0, list }
+}
+
+pub fn databases_picker(on: str, move names: Vec<str>) -> Picker {
+    let list = logic.PaletteState.new(logic.name_groups(names))
+    Picker { listing: .Databases { on: on.clone(), names }, title: "Open another database", hint: "Search databases…", wide: 640.0, list }
+}
+
+pub fn history_picker(on: str, move entries: Vec<store.Entry>, now: u64) -> Picker {
+    let labels: Vec<str> = []
+    for e in entries {
+        let outcome = if e.error is .Some(_) { "failed" } else if e.rows is .Some(n) { "$n rows" } else { "" }
+        labels.push("${e.summary()}   ·  ${base.ago(e.at, now)} · $outcome")
+    }
+    let list = logic.PaletteState.new(logic.name_groups(labels))
+    Picker { listing: .History { on: on.clone(), entries }, title: "Query history", hint: "Search past queries…", wide: 640.0, list }
+}

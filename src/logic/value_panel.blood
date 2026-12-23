@@ -1,0 +1,436 @@
+/// The panel beside a grid that shows the selection in full: the selected value in an editor, with
+/// JSON spread out and checked, or every column of the selected row. From
+/// `workspace/value_panel.rs`: what it shows, what is being edited, and what an edit stores. The
+/// layout, the slide in and out and the editor widget are the screen's.
+///
+/// The widget holds the text being typed, and hands it to the calls that need it. When `loads`
+/// changes, the widget takes `text`, `placeholder`, `readonly` and `json` (its highlighting) from
+/// here. Table tabs edit through the panel; query and notebook results only show.
+namespace logic
+
+pub const VALUE_PANEL_MIN_WIDTH: f32 = 240.0
+pub const VALUE_PANEL_MAX_WIDTH: f32 = 1200.0
+/// How long after a drag of the panel's edge its width is saved.
+pub const VALUE_PANEL_SAVE_MS: u64 = 400
+/// Characters a folded field shows, which is more than fits anyway.
+priv const VP_LINE_CHARS: u64 = 300
+/// A value longer than this folds, to be expanded in place.
+priv const VP_LONG_CHARS: u64 = 120
+
+pub const VALUE_NO_CELL: str = "Select a cell to see its value"
+pub const VALUE_NO_ROW: str = "Select a cell to see its row"
+
+/// A cell as the panel shows it.
+@derive(Eq)
+pub struct ValueCell {
+    pub row: u64
+    pub col: u64
+    pub column: str
+    /// The column's type as the engine spells it, once the structure is in.
+    pub data_type: Option<str> = .None
+    pub value: Option<str> = .None
+    /// Only the start of the value was loaded.
+    pub cut: bool = false
+    /// The whole of a cut value can be fetched, by the row's key.
+    pub loadable: bool = false
+    pub editable: bool = false
+    /// Changed in the grid and not yet committed.
+    pub edited: bool = false
+}
+
+/// A row as the panel shows it in Row mode: each of its cells, and which one the grid has
+/// selected.
+@derive(Eq)
+pub struct ValueRow {
+    pub row: u64
+    pub col: u64
+    pub cells: Vec<ValueCell>
+    /// Marked to be deleted by the next commit.
+    pub deleted: bool = false
+}
+
+/// A field of the row, as text worked out once a row.
+@derive(Eq)
+pub struct ValueField {
+    /// One line, cut to fit: what a folded field shows.
+    pub line: str
+    /// The whole value laid out to read, for a value too long or tall for one line; JSON spread
+    /// out.
+    pub full: Option<str> = .None
+}
+
+pub fn ValueField.of(cell: ValueCell) -> ValueField {
+    let .Some(value) = cell.value else { return ValueField { line: "NULL" } }
+    let line = ""
+    let count: u64 = 0
+    for c in value.chars() {
+        if count < VP_LINE_CHARS { if c == '\n' || c == '\r' { line.push("↵") } else { line.push_char(c) } }
+        count += 1
+        if count > VP_LINE_CHARS { break }
+    }
+    let full: Option<str> = .None
+    if !cell.cut && json_is_document(value) {
+        full = (try json_reformat(value, .Pretty)).ok()
+    } else if count > VP_LONG_CHARS || value.contains("\n") {
+        full = .Some(value.clone())
+    }
+    ValueField { line, full }
+}
+
+/// Postgres's `json` and `jsonb`, MySQL's and SQLite's `json`, and ClickHouse's `JSON`, also with
+/// its parameters.
+pub fn is_json_type(data_type: str) -> bool {
+    let t = std.text.ascii_lower_str(data_type.trim())
+    t == "json" || t == "jsonb" || t.starts_with("json(")
+}
+
+/// The column holds JSON by its type, so the database takes nothing else.
+pub fn ValueCell.declared_json(c: ValueCell) -> bool { c.data_type is .Some(t) && is_json_type(t) }
+
+/// Whether the value is JSON: by its column's type, or as an object or array. A value cut short
+/// can only be judged by how it starts.
+pub fn ValueCell.is_json(c: ValueCell) -> bool {
+    if c.declared_json() { return true }
+    let .Some(value) = c.value else { return false }
+    if !c.cut { return json_is_document(value) }
+    let start = value.trim_start_view()
+    start.starts_with("{") || start.starts_with("[")
+}
+
+/// A result's cell for the panel, or nothing for one the result doesn't have. Never editable: a
+/// result has nowhere to write back to.
+pub fn value_cell_of(names: Vec<str>, rows: Vec<db.Row>, row: u64, col: u64) -> Option<ValueCell> {
+    if row >= rows.len() || col >= rows[row].len() || col >= names.len() { return .None }
+    .Some(ValueCell { row, col, column: names[col].clone(), value: rows[row].value(col), cut: rows[row].is_cut(col) })
+}
+
+/// A result's row for Row mode.
+pub fn value_row_of(names: Vec<str>, rows: Vec<db.Row>, row: u64, col: u64) -> Option<ValueRow> {
+    let cells: Vec<ValueCell> = []
+    if row >= rows.len() { return .None }
+    for i in 0..names.len() { cells.push(value_cell_of(names, rows, row, i)?) }
+    .Some(ValueRow { row, col, cells })
+}
+
+/// What applying an edit stores.
+@derive(Eq)
+pub struct ValueEdit { pub row: u64, pub col: u64, pub value: Option<str> }
+
+/// What the panel asks of the tab it is in.
+@derive(Eq)
+pub enum ValuePanelEvent {
+    Apply(ValueEdit)
+    /// Done with the panel for now, edited or not: the grid takes focus.
+    Done
+    /// The whole of a cut value is wanted.
+    LoadWhole { row: u64, col: u64 }
+    Close
+    /// A field of the row was clicked: select its cell in the grid.
+    Select { row: u64, col: u64 }
+    /// A field of the row was double-clicked: open its cell in Value mode, to edit where it can
+    /// be edited.
+    Open { row: u64, col: u64 }
+    /// The panel wants showing again, since what it should show changed.
+    Resync
+}
+
+/// How a JSON value's check came out. Text that isn't JSON is only an error in a column of JSON.
+@derive(Copy, Eq)
+pub enum ValueCheck { Valid, Doubtful, Invalid }
+
+pub struct ValuePanel {
+    pub cell: Option<ValueCell> = .None
+    /// Worked out once a cell, since it reads the whole value.
+    pub json: bool = false
+    /// What the editor was given, so a change can be told from a look.
+    pub text: str = ""
+    pub placeholder: str = ""
+    pub readonly: bool = true
+    /// Counts the times the editor should take the text and settings above.
+    pub loads: u64 = 0
+    pub dirty: bool = false
+    /// Where the text stops being JSON, while it is meant to be JSON.
+    pub error: Option<JsonError> = .None
+    /// The cell whose whole value was fetched into the panel; the grid only has its start, which
+    /// mustn't replace it.
+    pub whole: Option<(u64, u64)> = .None
+    /// Long lines wrap.
+    pub wrap: bool = true
+    /// The width while the panel is being dragged wider or narrower, until it is saved.
+    pub dragged_width: Option<f32> = .None
+    /// The row Row mode shows, and its fields as text.
+    pub row: Option<ValueRow> = .None
+    pub fields: Vec<ValueField> = []
+    /// Fields expanded in Row mode, by column name, so moving to another row keeps them open.
+    pub expanded: Vec<str> = []
+    /// A value opened to edit or read from Row mode, shown in Value mode until that is done.
+    pub opened: bool = false
+}
+
+/// Whether the panel shows a whole row, rather than one value, so the grid should hand it rows.
+/// `mode` is `value_panel.mode` from the settings.
+pub fn ValuePanel.wants_row(p: ValuePanel, mode: str) -> bool { mode == "row" && !p.opened && !p.dirty }
+
+/// Shows a row in Row mode, or nothing. Whether that changed anything.
+pub fn ValuePanel.show_row(mut p: ValuePanel, move row: Option<ValueRow>) -> bool {
+    if p.row == row { return false }
+    p.fields.clear()
+    if row is .Some(r) { for c in r.cells { p.fields.push(ValueField.of(c)) } }
+    p.row = row
+    true
+}
+
+/// The Value | Row switch was used; the caller stores the mode in the settings. It is disabled
+/// while a change hasn't been applied, which switching would hide.
+pub fn ValuePanel.mode_changed(mut p: ValuePanel) -> ValuePanelEvent {
+    p.opened = false
+    .Resync
+}
+
+/// Expands or folds a field in Row mode.
+pub fn ValuePanel.toggle_field(mut p: ValuePanel, column: str) {
+    match (p.expanded.find_index { c => c == column }) {
+        .Some(i) => { let _ = p.expanded.swap_remove(i) ?? "" }
+        .None => p.expanded.push(column.clone())
+    }
+}
+
+/// Whether the row's `i`th field is shown in full.
+pub fn ValuePanel.is_expanded(p: ValuePanel, i: u64) -> bool {
+    let .Some(row) = p.row else { return false }
+    i < p.fields.len() && p.fields[i].full is .Some(_) && base.among(row.cells[i].column, p.expanded)
+}
+
+/// Shows a cell, or nothing. Changes not yet applied keep the panel on their cell instead.
+pub fn ValuePanel.show(mut p: ValuePanel, move cell: Option<ValueCell>) {
+    if p.dirty || p.cell == cell { return }
+    if cell is .Some(c) && c.cut && p.has_whole(c.row, c.col) { return }
+    p.load(cell)
+}
+
+/// Shows a cell to put the cursor in, which the caller does. Changes not yet applied to another
+/// cell are kept, and that cell gets the cursor instead.
+pub fn ValuePanel.edit(mut p: ValuePanel, move cell: ValueCell) {
+    p.opened = true
+    p.show(.Some(cell))
+}
+
+/// Shows the whole of a value whose start the grid has. Whether the editor should take the focus,
+/// which it does only when asked to and nothing is being changed.
+pub fn ValuePanel.show_whole(mut p: ValuePanel, move cell: ValueCell, move value: Option<str>, focus: bool) -> bool {
+    if p.dirty { return false }
+    p.whole = .Some((cell.row, cell.col))
+    p.load(.Some(ValueCell { value, cut: false, ..cell }))
+    if focus { p.opened = true }
+    focus
+}
+
+/// Follows the cell to where `moved` says its row now is, or with its row gone, drops it and
+/// anything typed in it. The next `show` loads whatever is selected then.
+pub fn ValuePanel.rows_moved(mut p: ValuePanel, moved: u64 -> Option<u64>) {
+    // Row mode is shown again from the grid as it is now.
+    p.row = .None
+    p.fields.clear()
+    let .Some(cell) = p.cell else { return }
+    let old = cell.clone()
+    match moved(old.row) {
+        .Some(row) => {
+            if row == old.row { return }
+            if p.whole is .Some((_, col)) { p.whole = .Some((row, col)) }
+            p.cell = .Some(ValueCell { row, ..old })
+        }
+        .None => {
+            p.cell = .None
+            p.whole = .None
+            p.dirty = false
+            p.error = .None
+            p.opened = false
+        }
+    }
+}
+
+pub fn ValuePanel.has_whole(p: ValuePanel, row: u64, col: u64) -> bool { p.whole == .Some((row, col)) }
+
+/// Whether Apply is refused: the column takes only JSON, and the text isn't.
+pub fn ValuePanel.is_blocked(p: ValuePanel) -> bool { p.error is .Some(_) && p.cell is .Some(c) && c.declared_json() }
+
+/// The edit typed in the panel, taken as applied: what Apply stores, and what a commit includes
+/// before it runs. Nothing while the text isn't the JSON its column requires.
+pub fn ValuePanel.take_edit(mut p: ValuePanel, text: str) -> Option<ValueEdit> {
+    if !p.dirty || p.is_blocked() { return .None }
+    let .Some(cell) = p.cell else { return .None }
+    if !cell.editable { return .None }
+    let edit = ValueEdit { row: cell.row, col: cell.col, value: stored_value(cell.value, text, p.json) }
+    p.text = text.clone()
+    p.dirty = false
+    .Some(edit)
+}
+
+priv fn ValuePanel.load(mut p: ValuePanel, move cell: Option<ValueCell>) {
+    if !(cell is .Some(c) && p.has_whole(c.row, c.col)) { p.whole = .None }
+    p.json = false
+    p.text = ""
+    p.placeholder = ""
+    p.readonly = true
+    if cell is .Some(c) {
+        p.json = c.is_json()
+        p.readonly = !c.editable || c.cut
+        if c.value is .Some(value) {
+            // One-line JSON is spread out to be read; applying lays it out the way it was again.
+            p.text = if p.json && !c.cut && !value.contains("\n") { json_reformat(value, .Pretty) ?? value.clone() } else { value.clone() }
+        } else {
+            p.placeholder = "NULL"
+        }
+    }
+    p.cell = cell
+    p.dirty = false
+    p.error = .None
+    p.loads += 1
+}
+
+/// The text in the editor changed.
+pub fn ValuePanel.on_change(mut p: ValuePanel, text: str) {
+    p.dirty = text != p.text
+    let null_kept = text == "" && p.cell is .Some(c) && c.value is .None
+    p.error = .None
+    if p.json && !null_kept && (try json_validate(text)) is .Err(e) { p.error = .Some(e.clone()) }
+}
+
+/// The editor lost the focus. Clicking away from a value opened from Row mode, with nothing
+/// changed, goes back to the row.
+pub fn ValuePanel.on_blur(mut p: ValuePanel) -> Option<ValuePanelEvent> {
+    if !p.opened || p.dirty { return .None }
+    p.opened = false
+    .Some(.Resync)
+}
+
+/// Apply, or with nothing changed, done. Invalid JSON stays, with what's wrong with it on show.
+pub fn ValuePanel.apply(mut p: ValuePanel, text: str) -> Option<ValuePanelEvent> {
+    if p.dirty {
+        let edit = p.take_edit(text)?
+        p.opened = false
+        return .Some(.Apply(edit))
+    }
+    p.opened = false
+    .Some(.Done)
+}
+
+/// Puts back the value as it was, or with nothing changed, hands the cursor back to the grid.
+pub fn ValuePanel.cancel(mut p: ValuePanel) -> ValuePanelEvent {
+    p.revert()
+    p.opened = false
+    .Done
+}
+
+pub fn ValuePanel.close(mut p: ValuePanel) -> ValuePanelEvent {
+    p.revert()
+    p.opened = false
+    .Close
+}
+
+priv fn ValuePanel.revert(mut p: ValuePanel) {
+    if !p.dirty { return }
+    p.dirty = false
+    p.error = .None
+    p.loads += 1
+}
+
+/// Set NULL, whatever is typed.
+pub fn ValuePanel.set_null(mut p: ValuePanel) -> Option<ValuePanelEvent> {
+    let .Some(cell) = p.cell else { return .None }
+    let edit = ValueEdit { row: cell.row, col: cell.col, value: .None }
+    p.dirty = false
+    p.opened = false
+    .Some(.Apply(edit))
+}
+
+/// Whether Set NULL would do anything.
+pub fn ValuePanel.can_set_null(p: ValuePanel) -> bool { p.dirty || (p.cell is .Some(c) && c.value is .Some(_)) }
+
+/// Lays the JSON out again. In an editable cell that's an edit, undone like one, though applying
+/// it stores nothing new: the text to replace the editor's with comes back. Otherwise it only
+/// changes the view, through `loads`.
+pub fn ValuePanel.lay_out(mut p: ValuePanel, text: str, layout: JsonLayout) -> Option<str> {
+    let laid = (try json_reformat(text, layout)).ok()?
+    if p.is_editable() { return .Some(laid) }
+    p.text = laid
+    p.loads += 1
+    .None
+}
+
+pub fn ValuePanel.is_editable(p: ValuePanel) -> bool { p.cell is .Some(c) && c.editable && !c.cut }
+
+/// Whether the Format and Compact buttons show.
+pub fn ValuePanel.can_lay_out(p: ValuePanel) -> bool { p.json && p.error is .None && p.cell is .Some(c) && !c.cut }
+
+/// The width to draw at: the one being dragged to, or the saved one, which every panel shares.
+pub fn ValuePanel.width(p: ValuePanel, saved: f32) -> f32 {
+    std.f32.clamp(p.dragged_width ?? saved, VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_MAX_WIDTH)
+}
+
+/// Takes a new width from a drag. Whether it changed; the caller then calls `width_settled`
+/// `VALUE_PANEL_SAVE_MS` later, unless another change comes first.
+pub fn ValuePanel.resize(mut p: ValuePanel, width: f32) -> bool {
+    let width = std.f32.clamp(width, VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_MAX_WIDTH)
+    if p.dragged_width == .Some(width) { return false }
+    p.dragged_width = .Some(width)
+    true
+}
+
+/// The width to save in the settings, once a drag has settled.
+pub fn ValuePanel.width_settled(mut p: ValuePanel) -> Option<f32> {
+    let width = p.dragged_width
+    p.dragged_width = .None
+    width
+}
+
+/// `NULL`, or the size of what would be stored, not of the text spread out to read. `text` is the
+/// editor's.
+pub fn ValuePanel.size_label(p: ValuePanel, text: str) -> str {
+    let .Some(cell) = p.cell else { return "" }
+    if !p.dirty { return match cell.value { .Some(v) => value_byte_size(v.len()), .None => "NULL" } }
+    value_byte_size(match stored_value(cell.value, text, p.json) { .Some(v) => v.len(), .None => 0 })
+}
+
+/// How the JSON check came out, for a value that is JSON and wholly loaded. `Valid` is labelled
+/// `JSON`, the others `Not valid JSON`; `error` says where.
+pub fn ValuePanel.check(p: ValuePanel) -> Option<ValueCheck> {
+    let .Some(cell) = p.cell else { return .None }
+    if !p.json || cell.cut { return .None }
+    .Some(if p.error is .None { .Valid } else if cell.declared_json() { .Invalid } else { .Doubtful })
+}
+
+pub fn ValueCheck.label(c: ValueCheck) -> str { if c is .Valid { "JSON" } else { "Not valid JSON" } }
+
+/// The note over a value that was cut. With `loadable`, a `Load all` button goes with it.
+pub fn ValueCell.cut_note(c: ValueCell) -> Option<str> {
+    if !c.cut { return .None }
+    let size = match c.value { .Some(v) => v.len(), .None => 0 }
+    .Some("Only the first ${value_byte_size(size)} was loaded.")
+}
+
+/// `Row 3 · 5 columns`; a row marked to be deleted also says `Marked to delete`.
+pub fn ValueRow.heading(r: ValueRow) -> str { "Row ${r.row + 1} · ${base.plural(r.cells.len(), "column")}" }
+
+pub fn value_byte_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1_048_576 { return "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1024.0, 1)} KB" }
+    "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1_048_576.0, 1)} MB"
+}
+
+/// What an edit in the panel stores. JSON that is the same document as before keeps the text it
+/// had, so spreading it out to read is no change; JSON that did change goes back on one line when
+/// it was on one line, the way the column held it.
+pub fn stored_value(original: Option<str>, text: str, json: bool) -> Option<str> {
+    let .Some(old) = original else {
+        // As in the grid, an empty editor leaves a NULL alone.
+        return if text == "" { .None } else { .Some(text.clone()) }
+    }
+    if json {
+        if json_same_document(old, text) { return .Some(old.clone()) }
+        if !old.contains("\n") && (try json_reformat(text, json_one_line_layout(old))) is .Ok(line) { return .Some(line.clone()) }
+    }
+    .Some(text.clone())
+}
+
+priv fn vp_test_cell(value: Option<str>) -> ValueCell { ValueCell { row: 1, col: 2, column: "c", value: value.clone(), editable: true } }

@@ -1,0 +1,50 @@
+/// What a connection's safety setting does before anything runs, from `workspace/safety.rs`:
+/// statements that write are confirmed, or refused on a read-only connection. The connection
+/// decides what writes (`db.Conn.writes`), since only it knows its language.
+namespace logic
+
+/// The connection a tab is on, as much of it as the workspace needs.
+@derive(Eq)
+pub struct Source {
+    pub id: str
+    pub name: str
+    pub tag: store.Tag = .None
+    pub kind: db.DriverKind
+    /// Resolved, so never `ByTag`.
+    pub safety: store.Safety = .Off
+}
+
+pub fn Source.of(c: store.Saved) -> Source {
+    Source { id: c.id.clone(), name: c.name.clone(), tag: c.tag, kind: c.params.kind, safety: c.care() }
+}
+
+/// A question before something that writes, with the action's name on its button.
+@derive(Eq)
+pub struct Confirmation {
+    pub title: str
+    pub description: str
+    pub ok: str
+}
+
+@derive(Eq)
+pub enum Guard {
+    Run
+    /// Refused, for this reason.
+    Refuse(str)
+    Ask(Confirmation)
+}
+
+/// Whether the connection must be asked if the text writes, before `guard`.
+pub fn Source.checks_writes(s: Source) -> bool { !(s.safety is .Off) }
+
+/// What to do with a statement. A failed check of whether it writes counts as a write, so nothing
+/// slips past: pass `true` for it.
+pub fn guard(s: Source, writes: bool) -> Guard {
+    if s.safety is .Off || !writes { return .Run }
+    if s.safety is .ReadOnly { return .Refuse("${s.name} is read-only, and this would change it.") }
+    .Ask(Confirmation {
+        title: "Run this on ${s.name}?"
+        description: "It changes data or schema. This connection asks before anything that writes."
+        ok: "Run"
+    })
+}

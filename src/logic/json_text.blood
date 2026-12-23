@@ -1,0 +1,238 @@
+/// JSON laid out again by its whitespace alone (json_text.rs, all of it). Strings, numbers and
+/// keys are copied byte for byte, so `1.10` stays `1.10`, a 20-digit id keeps every digit and
+/// keys keep their order, none of which decoding the text and encoding it again would promise.
+namespace logic
+
+/// How a document is laid out.
+@derive(Copy, Eq)
+pub enum JsonLayout {
+    /// A key or an item a line, indented two spaces a level.
+    Pretty
+    /// No whitespace at all: `{"a":1,"b":[1,2]}`.
+    Compact
+    /// One line with a space after each `:` and `,`, the way Postgres and MySQL print `jsonb`
+    /// and `json`: `{"a": 1, "b": [1, 2]}`.
+    Spaced
+}
+
+/// Where a text stops being JSON, and why.
+@derive(Eq)
+pub struct JsonError {
+    /// From 1, in characters.
+    pub line: u64
+    pub column: u64
+    pub message: str
+}
+
+/// `Line 3, column 1: expected a value`.
+pub fn JsonError.show(e: JsonError) -> str { "Line ${e.line}, column ${e.column}: ${e.message}" }
+
+/// The document laid out as `layout` says, or where it isn't JSON.
+pub fn json_reformat(text: str, layout: JsonLayout) -> str fails { JsonError } {
+    js_walk(text, .Some(layout))?
+}
+
+pub fn json_validate(text: str) fails { JsonError } {
+    let _ = js_walk(text, .None)?
+}
+
+/// Whether the text is a JSON object or array, the values worth a JSON editor. A bare string or
+/// number is JSON too, but nobody needs help with one.
+pub fn json_is_document(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() && std.text.is_ascii_space(text.byte(i)) { i += 1 }
+    if i == text.len() || !(text.byte(i) == '{' || text.byte(i) == '[') { return false }
+    (try json_validate(text)) is .Ok(_)
+}
+
+/// Whether two texts are the same document, whatever their whitespace.
+pub fn json_same_document(a: str, b: str) -> bool {
+    let .Some(x) = (try json_reformat(a, .Compact)).ok() else { return false }
+    let .Some(y) = (try json_reformat(b, .Compact)).ok() else { return false }
+    x == y
+}
+
+/// The one-line layout a text is already in: spaced if laying it out spaced changes nothing,
+/// compact otherwise.
+pub fn json_one_line_layout(text: str) -> JsonLayout {
+    let .Some(spaced) = (try json_reformat(text, .Spaced)).ok() else { return .Compact }
+    if spaced == text { .Spaced } else { .Compact }
+}
+
+/// What may come next.
+@derive(Copy, Eq)
+priv enum JsExpect {
+    /// The document, or a property's value.
+    Value
+    /// An array's item after a comma.
+    Item
+    /// An array's first item, or its end.
+    FirstItem
+    /// A property's name after a comma.
+    Key
+    /// An object's first property, or its end.
+    FirstKey
+    Colon
+    /// A comma or the end of the container.
+    Next
+    End
+}
+
+/// Checks the text as JSON, and with a layout, writes it out laid out so. Containers are tracked
+/// on a stack rather than by recursion, so however deep a document nests it can't overflow the
+/// thread's stack.
+priv fn js_walk(text: str, layout: Option<JsonLayout>) -> str fails { JsonError } {
+    let b: [u8] = text
+    let n = b.len()
+    let writes = layout is .Some(_)
+    let pretty = layout == .Some(.Pretty)
+    let spaced = layout == .Some(.Spaced)
+    let colon_space = pretty || spaced
+    let out: Vec<u8> = Vec.with_capacity_u8(if writes { n + n / 4 } else { 0 })
+    // The closing bracket of each open container.
+    let stack: Vec<u8> = []
+    let expect: JsExpect = .Value
+    let at: u64 = 0
+    loop {
+        while at < n && (b[at] == ' ' || b[at] == '\t' || b[at] == '\n' || b[at] == '\r') { at += 1 }
+        if expect == .End {
+            if at == n { break }
+            fail js_error(b, at, "there is more text after the end of the document")
+        }
+        if at == n {
+            fail js_error(b, at, if expect == .Value && stack.len() == 0 { "the value is empty" } else { "the document ends too soon" })
+        }
+        let c: u8 = b[at]
+        let close: u8 = if stack.len() == 0 { '}' } else { stack[stack.len() - 1] }
+        if expect == .Colon {
+            if c != ':' { fail js_error(b, at, "expected ':' after the property name") }
+            if writes { out.push(':') }
+            if colon_space { out.push(' ') }
+            at += 1
+            expect = .Value
+            continue
+        }
+        if expect == .Next {
+            if c == ',' {
+                if writes { out.push(',') }
+                if spaced { out.push(' ') }
+                at += 1
+                expect = if close == '}' { .Key } else { .Item }
+                continue
+            }
+            if c != close { fail js_error(b, at, if close == '}' { "expected ',' or '}'" } else { "expected ',' or ']'" }) }
+            stack.truncate(stack.len() - 1)
+            if pretty { js_new_line(mut out, stack.len()) }
+            if writes { out.push(close) }
+            at += 1
+            expect = js_after(stack)
+            continue
+        }
+        if (expect == .FirstItem || expect == .FirstKey) && (c == ']' || c == '}') {
+            if c != close { fail js_error(b, at, "this bracket doesn't close the one that is open") }
+            stack.truncate(stack.len() - 1)
+            if writes { out.push(close) }
+            at += 1
+            expect = js_after(stack)
+            continue
+        }
+        let key = expect == .FirstKey || expect == .Key
+        if key && c != '"' { fail js_error(b, at, "expected a property name in double quotes") }
+        if pretty && expect != .Value { js_new_line(mut out, stack.len()) }
+
+        let end = at
+        if c == '"' {
+            end = js_string_end(b, at)?
+            expect = if key { .Colon } else { js_after(stack) }
+        } else if c == '{' || c == '[' {
+            end = at + 1
+            stack.push(if c == '{' { '}' } else { ']' })
+            expect = if c == '{' { .FirstKey } else { .FirstItem }
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            let .Some(to) = js_number_end(b, at) else { fail js_error(b, at, "invalid number") }
+            end = to
+            expect = js_after(stack)
+        } else {
+            for word in ["true", "false", "null"] { if std.text.matches_at(text, at, word) { end = at + word.len() } }
+            if end == at { fail js_error(b, at, "expected a value") }
+            expect = js_after(stack)
+        }
+        if writes { out.push_bytes(b[at..end]) }
+        at = end
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn js_after(stack: Vec<u8>) -> JsExpect { if stack.len() == 0 { .End } else { .Next } }
+
+priv fn js_new_line(mut out: Vec<u8>, depth: u64) {
+    out.push('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+/// Where the string starting at `start`, on its opening quote, ends: just past its closing quote.
+priv fn js_string_end(b: [u8], start: u64) -> u64 fails { JsonError } {
+    let n = b.len()
+    let at = start + 1
+    while at < n {
+        let c: u8 = b[at]
+        if c == '"' { return at + 1 }
+        if c == '\\' {
+            let e: u8 = if at + 1 < n { b[at + 1] } else { 0 }
+            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                at += 2
+            } else if e == 'u' && js_hex4(b, at + 2) {
+                at += 6
+            } else {
+                fail js_error(b, at, "invalid escape in a string")
+            }
+        } else if c < 0x20 {
+            fail js_error(b, at, "a string can't hold a line break or tab as it is; write \\n or \\t")
+        } else {
+            at += 1
+        }
+    }
+    fail js_error(b, start, "this string is never closed")
+}
+
+priv fn js_hex4(b: [u8], at: u64) -> bool {
+    if at + 4 > b.len() { return false }
+    for i in at..at + 4 { if !std.text.is_ascii_hexdigit(b[i]) { return false } }
+    true
+}
+
+priv fn js_digits(b: [u8], at: u64) -> Option<u64> {
+    let end = at
+    while end < b.len() && std.text.is_ascii_digit(b[end]) { end += 1 }
+    if end > at { .Some(end) } else { .None }
+}
+
+/// Where the number starting at `start` ends, if it is a number as JSON writes them: no leading
+/// zeros, no bare dot, no `+`.
+priv fn js_number_end(b: [u8], start: u64) -> Option<u64> {
+    let n = b.len()
+    let at = start
+    if b[at] == '-' { at += 1 }
+    if at == n { return .None }
+    at = if b[at] == '0' { at + 1 } else { js_digits(b, at)? }
+    if at < n && b[at] == '.' { at = js_digits(b, at + 1)? }
+    if at < n && (b[at] == 'e' || b[at] == 'E') {
+        at += 1
+        if at < n && (b[at] == '+' || b[at] == '-') { at += 1 }
+        at = js_digits(b, at)?
+    }
+    .Some(at)
+}
+
+priv fn js_error(b: [u8], at: u64, message: str) -> JsonError {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..at {
+        if b[i] == '\n' { line += 1; column = 1 } else if b[i] & 0xc0 != 0x80 { column += 1 }
+    }
+    JsonError { line, column, message: message.clone() }
+}
+
+priv fn js_why(text: str) -> JsonError {
+    match (try json_validate(text)) { .Ok(_) => JsonError { line: 0, column: 0, message: "" }, .Err(e) => e.clone() }
+}

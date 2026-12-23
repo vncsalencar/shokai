@@ -1,0 +1,277 @@
+/// What the form does: filling it, reading it, and saving, testing and opening what it says.
+namespace start
+
+fn State.trimmed(s: State, at: u64) -> str { s.fields[at].value.trim().clone() }
+
+fn driver_ix(kind: db.DriverKind) -> u64 { db.DRIVERS.find_index({ d => d == kind }) ?? 0 }
+
+/// Whether text is worth trying as a connection URL.
+fn looks_like_url(text: str) -> bool { text.contains("://") && !text.contains("\n") }
+
+/// The fields in which a URL fills the whole form, and Enter connects.
+fn takes_url(at: u64) -> bool { (at >= NAME && at <= SOCKET) || (at >= SSH_HOST && at <= SSH_USER) || at == SSH_SECRET }
+
+fn State.type_in(mut s: State, at: u64, change: ui.FieldChange, mut cmds: ui.Cmds<Msg>) {
+    let before = s.fields[at].value.clone()
+    let _ = s.fields[at].apply_change(change)
+    if s.fields[at].value == before || !(at == URL || takes_url(at)) { return }
+    s.typed += 1
+    // `postgres://` alone would do, so wait until typing pauses.
+    if looks_like_url(s.trimmed(at)) { cmds.after(std.time.millis(350), .Paused { at, count: s.typed }) }
+}
+
+fn State.paused(mut s: State, at: u64) needs { base.C, base.Sys } {
+    let text = s.trimmed(at)
+    if !looks_like_url(text) { return }
+    if at != URL {
+        if (try db.ConnectParams.parse(text)) is .Err(_) { return }
+        s.fields[at].set("")
+    }
+    s.fill_url(text)
+}
+
+/// Fills the form from a URL, wherever it came from.
+fn State.fill_url(mut s: State, url: str) needs { base.C, base.Sys } {
+    match (try db.ConnectParams.parse(url)) {
+        .Ok(p) => {
+            s.fill(p)
+            let name = s.trimmed(NAME)
+            if name == "" || s.auto_name is .Some(old) && old == name {
+                let chosen = store.default_name(p)
+                s.fields[NAME].set(chosen)
+                s.auto_name = .Some(chosen)
+            }
+            s.fields[URL].set("")
+            s.hush()
+        }
+        .Err(e) => s.error = .Some(e.msg.clone())
+    }
+}
+
+fn port_text(port: Option<u16>) -> str { match port { .Some(p) => "$p", .None => "" } }
+
+fn State.fill(mut s: State, p: db.ConnectParams) {
+    s.kind = p.kind
+    s.ssl = p.ssl
+    s.fields[HOST].set(p.host)
+    s.fields[PORT].set(port_text(p.port))
+    s.fields[USER].set(p.user)
+    s.fields[PASSWORD].set(p.password)
+    s.fields[DATABASE].set(p.database)
+    s.fields[PATH].set(p.path)
+    s.fields[SOCKET].set(p.socket)
+    s.fields[CA].set(p.tls.ca)
+    s.fields[CERT].set(p.tls.cert)
+    s.fields[KEY].set(p.tls.key)
+    let ssh = p.ssh.clone() ?? db.SshTunnel {}
+    s.ssh = ssh.host != ""
+    s.fields[SSH_HOST].set(ssh.host)
+    s.fields[SSH_PORT].set(port_text(ssh.port))
+    s.fields[SSH_USER].set(ssh.user)
+    s.fields[SSH_KEY].set(ssh.key_path)
+    s.fields[SSH_SECRET].set(ssh.secret)
+    s.options.set_text(std.text.join(["${o.key}=${o.value}" for o in p.options], "\n"))
+    s.password_shown = false
+    s.secret_shown = false
+    // What is in use there is shown, so it's never forgotten.
+    s.advanced = p.socket != "" || !p.tls.is_empty() || p.options.len() > 0
+}
+
+fn State.new_connection(mut s: State) {
+    s.pick = .New
+    s.tag = .None
+    s.safety = .ByTag
+    s.keep = true
+    s.fields[NAME].set("")
+    s.fill(db.ConnectParams.new(s.kind))
+    s.hush()
+}
+
+fn State.set_driver(mut s: State, kind: db.DriverKind) {
+    if s.kind == kind { return }
+    let info = kind.info()
+    // The port follows the driver unless it was changed by hand.
+    let port = s.trimmed(PORT)
+    if port == "" || port == port_text(s.kind.info().default_port) { s.fields[PORT].set(port_text(info.default_port)) }
+    if s.trimmed(HOST) == "" && !info.file { s.fields[HOST].set("localhost") }
+    // An engine that can't negotiate TLS starts plain: `Prefer` would mean nothing to it.
+    if !info.supports.tls_negotiation && s.ssl is .Prefer { s.ssl = info.default_ssl }
+    s.kind = kind
+    s.hush()
+}
+
+fn port_of(text: str, what: str) -> Option<u16> fails { base.Fault } {
+    if text == "" { return .None }
+    match base.parse_u64(text) {
+        .Some(n) if n > 0 && n <= 65535 => .Some(n.to_u16())
+        _ => fail base.Fault { msg: "The $what must be a number from 1 to 65535." }
+    }
+}
+
+/// The form as connection parameters, or what is wrong with it.
+fn State.params(s: State) -> db.ConnectParams fails { base.Fault } {
+    let p = db.ConnectParams.new(s.kind)
+    if s.kind.is_file() {
+        p.path = s.trimmed(PATH)
+        if p.path == "" { fail base.Fault { msg: "Choose a database file." } }
+    } else {
+        p.host = s.trimmed(HOST)
+        if p.host == "" { fail base.Fault { msg: "Enter a host." } }
+        p.port = port_of(s.trimmed(PORT), "port")?
+        p.user = s.trimmed(USER)
+        // A password may begin or end with a space.
+        p.password = s.fields[PASSWORD].value.clone()
+        p.database = s.trimmed(DATABASE)
+        p.ssl = s.ssl
+        p.socket = s.trimmed(SOCKET)
+        p.tls = db.TlsFiles { ca: s.trimmed(CA), cert: s.trimmed(CERT), key: s.trimmed(KEY) }
+        if (p.tls.cert == "") != (p.tls.key == "") { fail base.Fault { msg: "A client certificate needs its key, and a key its certificate." } }
+        if s.ssh {
+            let host = s.trimmed(SSH_HOST)
+            if host == "" { fail base.Fault { msg: "Enter the SSH host, or turn off the SSH tunnel." } }
+            p.ssh = .Some(db.SshTunnel {
+                host, port: port_of(s.trimmed(SSH_PORT), "SSH port")?, user: s.trimmed(SSH_USER)
+                key_path: s.trimmed(SSH_KEY), secret: s.fields[SSH_SECRET].value.clone()
+            })
+        }
+    }
+    for text in s.options.text.lines() {
+        let line = text.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let .Some((key, value)) = base.cut(line, "=") else { fail base.Fault { msg: "Options are key=value, one per line: $line" } }
+        p.set_option(key.trim(), value.trim())
+    }
+    p.read_only = s.safety.resolve(s.tag) is .ReadOnly
+    p
+}
+
+/// Saves the form and returns what was saved, or says why it couldn't.
+fn State.save(mut s: State, mut cx: look.Ctx) -> Option<store.Saved> needs { base.C, base.Sys } {
+    let p = match (try s.params()) { .Ok(p) => p.clone(), .Err(e) => { s.error = .Some(e.msg.clone()); return .None } }
+    if s.trimmed(NAME) == "" { s.fields[NAME].set(store.default_name(p)) }
+    let c = s.saved() ?? store.Saved.new("", .None, p, true)
+    c.name = s.trimmed(NAME)
+    c.tag = s.tag
+    c.safety = s.safety
+    c.save_password = s.keep
+    c.set_params(p)
+    if (try s.kept.put(c)) is .Err(e) { s.error = .Some("Couldn't save: ${e.msg}"); return .None }
+    s.pick = .Saved { id: c.id.clone() }
+    s.error = .None
+    s.keep_passwords(c, p, mut cx)
+    .Some(c)
+}
+
+/// Keeps the credential store in step with the choice to save passwords. An empty field leaves a
+/// saved password as it is.
+fn State.keep_passwords(mut s: State, c: store.Saved, p: db.ConnectParams, mut cx: look.Ctx) {
+    let secret = match p.ssh { .Some(ssh) => ssh.secret.clone(), .None => "" }
+    let put: Vec<(str, str)> = []
+    let forget: Vec<str> = []
+    if c.save_password {
+        if p.password == "" && secret == "" { return }
+        if p.password != "" { put.push((c.id.clone(), p.password.clone())) }
+        if secret != "" { put.push((c.ssh_secret_id(), secret)) } else if !c.has_ssh() { forget.push(c.ssh_secret_id()) }
+    } else {
+        forget.push(c.id.clone())
+        forget.push(c.ssh_secret_id())
+    }
+    s.keeping.push(s.vault_job(.Keep { put, forget }, mut cx))
+}
+
+fn State.vault_job(s: State, move what: work.Vault, mut cx: look.Ctx) -> u64 {
+    cx.desk.ask(s.vault, work.Credentials { params: db.ConnectParams.new(.Sqlite) }, .Vault(what))
+}
+
+/// The saved connection whose stored passwords fill the empty fields, if it has any.
+fn secrets_of(c: Option<store.Saved>) -> str { match c { .Some(c) if c.save_password => c.id.clone(), _ => "" } }
+
+fn State.test(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    if s.testing is .Some(_) { return }
+    let p = match (try s.params()) { .Ok(p) => p.clone(), .Err(e) => { s.error = .Some(e.msg.clone()); return } }
+    s.hush()
+    let conn = cx.number()
+    let ticket = cx.desk.ask(conn, work.Credentials { params: p, secrets: secrets_of(s.saved()) }, .Try)
+    s.testing = .Some((conn, ticket))
+}
+
+fn State.save_and_connect(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    if s.opening is .Some(_) { return }
+    let .Some(c) = s.save(mut cx) else { return }
+    // `save` read the same form without fault.
+    if (try s.params()) is .Ok(p) { s.connect(p, .Some(c), mut cx) }
+}
+
+fn State.connect(mut s: State, p: db.ConnectParams, saved: Option<store.Saved>, mut cx: look.Ctx) {
+    s.hush()
+    let conn = cx.number()
+    let ticket = cx.desk.ask(conn, work.Credentials { params: p.clone(), secrets: secrets_of(saved) }, .Try)
+    s.opening = .Some(Opening { conn, ticket, saved: saved.clone() })
+}
+
+/// A worker has answered.
+fn State.reply(mut s: State, r: work.Reply, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    if (s.keeping.find_index { t => t == r.ticket }) is .Some(i) {
+        let _ = try s.keeping.remove(i)
+        if r.outcome is .Failed(why) { s.notice = .Some("$why. The password wasn't saved, so enter it each time you connect.") }
+        return
+    }
+    if s.testing is .Some((conn, ticket)) && ticket == r.ticket {
+        s.testing = .None
+        cx.desk.close(conn)
+        s.tested = match r.outcome {
+            .Tried { description, elapsed_us, .. } => .Passed { text: "Connected to $description in ${elapsed_us / 1000} ms" }
+            .Failed(why) => .Failed { why: why.clone() }
+            _ => .Not
+        }
+        return
+    }
+    let .Some(o) = s.opening else { return }
+    if o.ticket != r.ticket { return }
+    let conn = o.conn
+    let was = o.saved.clone()
+    s.opening = .None
+    match r.outcome {
+        .Tried { description, params, .. } => {
+            let c = match was {
+                .Some(c) => { let _ = try s.kept.touch(c.id); c.clone() }
+                .None => {
+                    let c = store.Saved.new("", .None, params, false)
+                    c.id = unsaved_id(params.kind, description)
+                    c.safety = .Off
+                    c
+                }
+            }
+            s.conn = conn
+            s.leave(.Connection { saved: c, credentials: work.Credentials { params: params.clone() } }, mut cx)
+        }
+        .Failed(why) => { cx.desk.close(conn); s.error = .Some(why.clone()) }
+        _ => cx.desk.close(conn)
+    }
+}
+
+/// What a connection that isn't saved keeps its files under: the same each time it's opened.
+fn unsaved_id(kind: db.DriverKind, description: str) -> str {
+    let out = ""
+    for ch in std.text.lower("${kind.label()}-$description").chars() { if std.text.is_alphanumeric(ch) { out.push_char(ch) } else { out.push("-") } }
+    while out.starts_with("-") { out = base.tail(out, 1) }
+    while out.ends_with("-") { out = base.part(out, 0, out.len() - 1) }
+    out
+}
+
+fn State.duplicate(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let .Some(c) = s.saved() else { return }
+    let copy = c.duplicate()
+    if (try s.kept.put(copy)) is .Err(e) { s.error = .Some("Couldn't save: ${e.msg}"); return }
+    if c.save_password {
+        let _ = s.vault_job(.Copy { names: [(c.id.clone(), copy.id.clone()), (c.ssh_secret_id(), copy.ssh_secret_id())] }, mut cx)
+    }
+    s.select(.Saved { id: copy.id.clone() })
+}
+
+fn State.delete(mut s: State, id: str, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let ssh = match s.kept.get(id) { .Some(c) => c.ssh_secret_id(), .None => return }
+    if (try s.kept.remove(id)) is .Err(e) { s.error = .Some("Couldn't delete: ${e.msg}"); return }
+    let _ = s.vault_job(.Keep { put: [], forget: [id.clone(), ssh] }, mut cx)
+    s.first()
+}

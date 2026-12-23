@@ -1,0 +1,186 @@
+/// A table's rows, structure, definition and diagram. What the tab decides is `logic.TableTab`'s;
+/// this carries out what that asks for (`act.blood`), draws it (`view.blood`, `filter.blood`), and
+/// has the parts the kit needs: the grid, the value panel, the text fields and the menus.
+namespace table
+
+pub enum Msg {
+    View { to: logic.TableView }
+    Grid { m: sheet.Msg }
+    Aside { m: aside.Msg }
+    Chart { m: chart.Msg }
+    /// The definition's editor.
+    Text { m: pen.Msg }
+    Filter { m: FilterMsg }
+    /// A menu was asked for by a button at this place of the window.
+    OpenMenu { what: About, at: ui.Rect }
+    Menu { m: look.MenuMsg }
+    Filters
+    Panel
+    Import
+    AddRow
+    EditDefinition
+    Reload
+    Discard
+    Commit
+    /// The next frame of a changed cell's glow.
+    Glow { count: u64 }
+    /// A section of the structure that is wider than the view goes sideways.
+    Slide { ix: u64, x: f32 }
+    /// The bar beside the structure.
+    Scroll { id: ui.Id, to: f32 }
+}
+
+/// What happens in the filter bar.
+pub enum FilterMsg {
+    Value { ix: u64, change: ui.FieldChange }
+    Raw { change: ui.FieldChange }
+    Remove { ix: u64 }
+    Add
+    Mode
+    Clear
+    Apply
+}
+
+/// What the open menu is about.
+@derive(Copy, Eq)
+pub enum About { Nothing, Cell { row: u64, col: u64 }, Key, Export, Column { ix: u64 }, Op { ix: u64 } }
+
+/// What an answer that is waited for is to: a ticket's, or a question's to the user.
+enum Wait {
+    Structure
+    Definition
+    Whole { job: logic.WholeJob }
+    Apply
+    Export { path: str }
+    Csv
+    Import
+    Agree { then: logic.TabConfirmed }
+    ExportTo { format: store.Format, request: db.PageRequest }
+    ImportFrom { columns: Vec<str> }
+}
+
+pub struct State {
+    /// The connection it is on, by its id.
+    pub on: str
+    pub relation: db.Relation
+    pub t: logic.TableTab
+    pub sheet: sheet.Sheet = sheet.Sheet {}
+    pub side: aside.Panel
+    /// The definition, once it is in.
+    text: pen.Pen
+    /// Made the first time it is shown. None or one.
+    charts: Vec<chart.State> = []
+    /// The filter bar's fields, one for each condition, and the one for a condition by hand.
+    values: Vec<ui.TextField> = []
+    raw: ui.TextField = ui.TextField {}
+    /// How far each section of the structure is slid sideways.
+    slid: Vec<f32> = []
+    menu: Option<look.Menu> = .None
+    about: About = .Nothing
+    /// The page on its way.
+    page: Option<(u64, logic.PageJob)> = .None
+    waits: Vec<(u64, Wait)> = []
+    /// When the last changed cell lit up, and how long ago that is now.
+    lit_us: u64 = 0
+    lit_ms: u64 = 0
+    /// The width of a character the columns' widths were worked out with.
+    char_width: f32
+}
+
+pub fn State.title(s: State) -> str { s.t.title() }
+/// A Lucide name.
+pub fn State.icon(s: State) -> str { if s.relation.kind is .View | .MaterializedView { "eye" } else { "table-2" } }
+/// Whether it is waiting for the server, which its tab shows.
+pub fn State.busy(s: State) -> bool { s.t.is_busy() }
+/// Whether closing it would lose something, and what to ask first.
+pub fn State.unsaved(s: State) -> Option<logic.Confirmation> {
+    if s.t.closable() { return .None }
+    let n = s.t.change_count()
+    .Some(logic.Confirmation { title: "Close ${s.title()} without committing?", description: "${base.plural(n, "pending change")} will be lost.", ok: "Discard and close" })
+}
+/// The left and right halves of the status bar.
+pub fn State.status(s: State, cx: look.Ctx) -> (str, str) { (s.title(), s.t.status_line()) }
+
+// ---- where things are, for the focus
+
+fn data_at(cx: look.Ctx) -> ui.Id { cx.here.child("page").child("data") }
+/// What the grid is shown in.
+fn grid_at(cx: look.Ctx) -> ui.Id { data_at(cx).child("split").child("rows").child("in") }
+/// What the value panel is shown in.
+fn side_at(cx: look.Ctx) -> ui.Id { data_at(cx).child("split").child("side") }
+fn value_at(cx: look.Ctx, ix: u64) -> ui.Id { data_at(cx).child("filters").child("row$ix").child("value").child("text") }
+
+// ---- its life
+
+/// A preview is replaced by the next table opened, until something is done in it.
+pub fn State.open(on: str, relation: db.Relation, filters: Vec<db.Filter>, preview: bool, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> State needs { base.C, base.Sys } {
+    let source: logic.Source = match cx.link(on) { .Some(i) => cx.links[i].source.clone(), .None => logic.Source { id: on.clone(), name: "", kind: .Sqlite } }
+    let char_width = logic.table_char_width(cx.settings.appearance)
+    let s = State {
+        on: on.clone(), relation: relation.clone(), char_width
+        t: logic.TableTab.new(relation, source, preview, cx.settings.results.limits().cell_bytes, char_width)
+        side: aside.Panel.new(), text: pen.Pen.new(if source.kind.is_sql() { .Sql(source.kind) } else { .Json }, "standard", "")
+    }
+    s.text.e.read_only = true
+    s.t.panel_open = cx.settings.value_panel.open
+    s.t.panel_mode = cx.settings.value_panel.mode.clone()
+    if filters.len() > 0 { s.t.show_filtered(filters) }
+    s.settle(mut cx, mut cmds)
+    s
+}
+
+pub fn State.is_preview(s: State) -> bool { s.t.preview }
+
+/// Opens an already open tab at other rows.
+pub fn State.show_filtered(mut s: State, filters: Vec<db.Filter>, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.t.pin()
+    if filters.len() > 0 { s.t.show_filtered(filters) }
+    s.settle(mut cx, mut cmds)
+}
+
+pub fn State.info(s: State) -> str { std.json.encode(s.t.info()) }
+
+pub fn State.restore(on: str, info: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Option<State> needs { base.C, base.Sys } {
+    let .Some(kept) = (try std.json.decode<logic.TableTabInfo>(info)).ok() else { return .None }
+    if kept.name == "" || cx.link(on) is .None { return .None }
+    .Some(State.open(on, kept.relation(), [], kept.preview, mut cx, mut cmds))
+}
+
+/// The tab came to the front: the focus goes to what it is for.
+pub fn State.focus(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match s.t.view {
+        .Data => s.focus_grid(cx, mut cmds)
+        .Definition => cmds.focus(cx.here.child("page").child("definition").child("text"))
+        .Diagram => s.with_chart(.Focus, mut cx, mut cmds)
+        .Structure => {}
+    }
+}
+
+/// The settings changed, or the connection's tables were read again.
+pub fn State.refresh(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if cx.link(s.on) is .Some(i) {
+        s.t.source = cx.links[i].source.clone()
+        s.t.grid.read_only = s.t.source.safety is .ReadOnly
+    }
+    s.t.grid.cell_bytes = cx.settings.results.limits().cell_bytes
+    s.t.panel_open = cx.settings.value_panel.open
+    s.t.panel_mode = cx.settings.value_panel.mode.clone()
+    let width = logic.table_char_width(cx.settings.appearance)
+    if width != s.char_width {
+        logic.scale_widths(mut s.t.grid.widths, s.char_width, width)
+        s.char_width = width
+        s.t.grid.char_width = width
+    }
+    s.with_chart(.Refresh, mut cx, mut cmds)
+    s.settle(mut cx, mut cmds)
+}
+
+/// The tab is going: calls off what it asked for and writes what is pending.
+pub fn State.close(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    if cx.link(s.on) is .Some(i) {
+        let conn = cx.links[i].conn
+        if s.page is .Some((ticket, _)) { cx.desk.call_off(conn, ticket) }
+        for w in s.waits { if w.1 is .Structure | .Definition | .Whole { .. } { cx.desk.call_off(conn, w.0) } }
+    }
+    for c in mut s.charts { c.close(mut cx) }
+}

@@ -1,0 +1,583 @@
+/// JSON5, which the shell's arguments are written in, and Extended JSON read back into BSON.
+namespace db
+
+pub enum Json {
+    Null
+    Bool(bool)
+    Int(i64)
+    /// Only what doesn't fit an `Int`.
+    UInt(u64)
+    Float(f64)
+    Str(str)
+    Arr(Vec<Json>)
+    Obj(Vec<JsonField>)
+}
+pub struct JsonField { pub name: str, pub value: Json }
+
+/// Why a text isn't JSON5, and the byte where, if that is known yet.
+priv struct JsonFault { msg: str, at: Option<u64> }
+
+priv fn at_byte(msg: str, at: u64) -> JsonFault { JsonFault { msg: msg.clone(), at: .Some(at) } }
+priv fn at_end(what: str) -> JsonFault { JsonFault { msg: "EOF parsing $what", at: .None } }
+
+priv struct Json5 { text: str, at: u64 = 0, depth: u64 = 0 }
+
+/// The end of the text, where a character is looked for.
+priv const END: u32 = 0xffff_ffff
+/// Deeper than this isn't something a person wrote, and would run out of stack.
+priv const JSON_DEPTH: u64 = 500
+
+pub fn read_json5(text: str) -> Json fails { base.Fault } {
+    let r = Json5 { text: text.clone() }
+    match (try r.whole()) {
+        .Ok(v) => v.clone()
+        .Err(e) => match e.at {
+            .Some(at) => fail base.Fault { msg: "${e.msg} at ${line_column(text, at)}" }
+            .None => fail base.Fault { msg: e.msg.clone() }
+        }
+    }
+}
+
+priv fn line_column(text: str, at: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 1
+    let i: u64 = 0
+    while i < at && i < text.len() {
+        let c = std.text.decode_char(text, i)
+        i += c.len
+        if is_line_end(c.c) {
+            if c.c == 13 && i < at && text.byte(i) == 10 { i += 1 }
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+    }
+    "line $line column $column"
+}
+
+priv fn is_line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+priv fn is_json_space(c: u32) -> bool {
+    c >= 9 && c <= 13 || c == 32 || c == 0xa0 || c == 0x2028 || c == 0x2029 || c == 0xfeff
+        || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x202f || c == 0x205f || c == 0x3000
+}
+priv fn is_name_start(c: u32) -> bool {
+    if c < 128 { let b = c.to_u8(); return b == '$' || b == '_' || std.text.is_ascii_alpha(b) }
+    match std.text.Char.check(c) { .Some(x) => std.text.is_alphabetic(x), .None => false }
+}
+priv fn is_name_char(c: u32) -> bool {
+    if is_name_start(c) { return true }
+    if c < 128 { return std.text.is_ascii_digit(c.to_u8()) }
+    if c == 0x200c || c == 0x200d || c >= 0x300 && c <= 0x36f || c == 0x203f || c == 0x2040 { return true }
+    match std.text.Char.check(c) { .Some(x) => std.text.is_alphanumeric(x), .None => false }
+}
+
+priv fn Json5.peek(r: Json5) -> u32 {
+    if r.at >= r.text.len() { return END }
+    std.text.scalar_at(r.text, r.at)
+}
+priv fn Json5.next(mut r: Json5) -> u32 {
+    if r.at >= r.text.len() { return END }
+    let c = std.text.decode_char(r.text, r.at)
+    r.at += c.len
+    c.c
+}
+priv fn Json5.whole(mut r: Json5) -> Json fails { JsonFault } {
+    let v = r.value()?
+    r.space()?
+    if r.at < r.text.len() { fail at_byte("trailing characters", r.at) }
+    v
+}
+
+priv fn Json5.space(mut r: Json5) fails { JsonFault } {
+    loop {
+        let c = r.peek()
+        if c == END { return }
+        if is_json_space(c) { let _ = r.next(); continue }
+        if c != '/' { return }
+        let _ = r.next()
+        let at = r.at
+        let kind = r.next()
+        if kind == END { fail at_end("comment") }
+        if kind == '/' {
+            loop { let c = r.next(); if c == END || is_line_end(c) { break } }
+        } else if kind == '*' {
+            loop {
+                let c = r.next()
+                if c == END { break }
+                if c == '*' && r.peek() == '/' { let _ = r.next(); break }
+            }
+        } else {
+            fail at_byte("expected comment", at)
+        }
+    }
+}
+
+priv fn Json5.expect(mut r: Json5, word: str, what: str) fails { JsonFault } {
+    for i in 0..word.len() {
+        let at = r.at
+        let c = r.next()
+        if c == END { fail at_end(what) }
+        if c != word.byte(i) { fail at_byte("expected $what", at) }
+    }
+}
+
+priv fn Json5.value(mut r: Json5) -> Json fails { JsonFault } {
+    r.space()?
+    let at = r.at
+    let c = r.peek()
+    if c == END { fail at_end("value") }
+    if c == 'n' { r.expect("null", "null")?; return .Null }
+    if c == 't' { r.expect("true", "bool")?; return .Bool(true) }
+    if c == 'f' { r.expect("false", "bool")?; return .Bool(false) }
+    if c == '"' || c == '\'' { return .Str(r.string()?) }
+    if c == '[' || c == '{' {
+        if r.depth >= JSON_DEPTH { fail at_byte("nested too deeply", at) }
+        r.depth += 1
+        let _ = r.next()
+        match (try { if c == '[' { r.array()? } else { r.object()? } }) {
+            .Ok(v) => { r.depth -= 1; return v.clone() }
+            // What has no place of its own takes that of what it is in.
+            .Err(e) => fail JsonFault { msg: e.msg.clone(), at: .Some(e.at ?? at) }
+        }
+    }
+    if c == '+' || c == '-' || c == '.' || c == 'I' || c == 'N' || c >= '0' && c <= '9' { return r.number()? }
+    fail at_byte("expected value", at)
+}
+
+/// Whether a list ends here, stepping past its closer or the comma before its next item.
+priv fn Json5.ends(mut r: Json5, first: bool, close: u8, what: str) -> bool fails { JsonFault } {
+    r.space()?
+    if r.peek() == close { let _ = r.next(); return true }
+    if first { return false }
+    let at = r.at
+    let c = r.next()
+    if c == END { fail at_end(what) }
+    if c != ',' { fail at_byte("expected comma", at) }
+    r.space()?
+    if r.peek() == close { let _ = r.next(); return true }
+    false
+}
+
+priv fn Json5.array(mut r: Json5) -> Json fails { JsonFault } {
+    let items: Vec<Json> = []
+    while !r.ends(items.len() == 0, ']', "array")? { items.push(r.value()?) }
+    .Arr(items)
+}
+
+priv fn Json5.object(mut r: Json5) -> Json fails { JsonFault } {
+    let fields: Vec<JsonField> = []
+    let first = true
+    while !r.ends(first, '}', "object")? {
+        first = false
+        let c = r.peek()
+        if c == END { fail at_end("object") }
+        let name = if c == '"' || c == '\'' { r.string()? } else { r.name()? }
+        r.space()?
+        let at = r.at
+        let colon = r.next()
+        if colon == END { fail at_end("object") }
+        if colon != ':' { fail at_byte("expected colon", at) }
+        let value = r.value()?
+        // A name written twice keeps its first place and its last value.
+        match (fields.find_index { f => f.name == name }) {
+            .Some(i) => fields[i].value = value
+            .None => fields.push(JsonField { name, value })
+        }
+    }
+    .Obj(fields)
+}
+
+/// A field's name without quotes.
+priv fn Json5.name(mut r: Json5) -> str fails { JsonFault } {
+    let out = ""
+    let start = r.at
+    loop {
+        let at = r.at
+        let c = r.peek()
+        if c == END { fail at_end("identifier") }
+        let escaped = c == '\\'
+        if escaped {
+            let _ = r.next()
+            let u = r.next()
+            if u == END { fail at_end("identifier") }
+            if u != 'u' { fail at_byte("invalid escape sequence", at + 1) }
+            c = r.unicode(at)?
+        }
+        let fits = if at == start { is_name_start(c) } else { is_name_char(c) }
+        if !fits {
+            if at == start || escaped { fail at_byte("expected identifier", at) }
+            return out
+        }
+        out.push_scalar(c)
+        if !escaped { let _ = r.next() }
+    }
+}
+
+priv fn Json5.hex(mut r: Json5, at: u64, count: u64) -> u32 fails { JsonFault } {
+    let v: u32 = 0
+    for _ in 0..count {
+        let c = r.next()
+        if c == END { fail at_end("escape sequence") }
+        let .Some(d) = hex_digit(c) else { fail at_byte("invalid escape sequence", at) }
+        v = v * 16 + d.to_u32()
+    }
+    v
+}
+priv fn hex_digit(c: u32) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+/// What follows `\u`: a character, or the first half of one written as a pair.
+priv fn Json5.unicode(mut r: Json5, at: u64) -> u32 fails { JsonFault } {
+    let a = r.hex(at, 4)?
+    if a < 0xd800 || a > 0xdfff { return a }
+    let pair: Vec<u32> = [92, 117]
+    for want in pair {
+        let here = r.at
+        let c = r.next()
+        if c == END { fail at_end("escape sequence") }
+        if c != want { fail at_byte("invalid escape sequence", here) }
+    }
+    let b = r.hex(at, 4)?
+    if a > 0xdbff || b < 0xdc00 || b > 0xdfff {
+        fail at_byte("unpaired surrogate found: ${std.text.fmt_hex_u64(a.to_u64(), 0)}", at)
+    }
+    0x10000 + ((a - 0xd800) << 10) + (b - 0xdc00)
+}
+
+priv fn Json5.string(mut r: Json5) -> str fails { JsonFault } {
+    let quote = r.next()
+    let out = ""
+    let from = r.at
+    loop {
+        let at = r.at
+        let c = r.next()
+        if c == END { fail at_end("string") }
+        if c == quote {
+            out.push(r.text[from..at])
+            return out
+        }
+        if c == 10 || c == 13 { fail at_byte("line terminator in string", at) }
+        if c != '\\' { continue }
+        out.push(r.text[from..at])
+        let e = r.next()
+        if e == END { fail at_end("escape sequence") }
+        if is_line_end(e) {
+            if e == 13 && r.peek() == 10 { let _ = r.next() }
+        } else if e == 'b' {
+            out.push_scalar(8)
+        } else if e == 't' {
+            out.push_scalar(9)
+        } else if e == 'n' {
+            out.push_scalar(10)
+        } else if e == 'v' {
+            out.push_scalar(11)
+        } else if e == 'f' {
+            out.push_scalar(12)
+        } else if e == 'r' {
+            out.push_scalar(13)
+        } else if e == '0' {
+            let after = r.peek()
+            if after >= '0' && after <= '9' { fail at_byte("invalid escape sequence", at) }
+            out.push_scalar(0)
+        } else if e >= '1' && e <= '8' {
+            fail at_byte("invalid escape sequence", at)
+        } else if e == 'x' {
+            out.push_scalar(r.hex(at, 2)?)
+        } else if e == 'u' {
+            out.push_scalar(r.unicode(at)?)
+        } else {
+            out.push_scalar(e)
+        }
+        from = r.at
+    }
+}
+
+priv fn Json5.number(mut r: Json5) -> Json fails { JsonFault } {
+    let start = r.at
+    let negative = r.peek() == '-'
+    if negative || r.peek() == '+' { let _ = r.next() }
+    let at = r.at
+    let c = r.next()
+    if c == END { fail at_end("number") }
+    // JSON has no form for these, and they read as null.
+    if c == 'I' { r.expect("nfinity", "number")?; return .Null }
+    if c == 'N' { r.expect("aN", "number")?; return .Null }
+    if c == '0' {
+        let after = r.peek()
+        if after == 'x' || after == 'X' { let _ = r.next(); return r.hex_number(start, negative)? }
+        if after >= '0' && after <= '9' { fail at_byte("leading zero", start) }
+        if after != '.' && after != 'e' && after != 'E' { return .Int(0) }
+    } else if c != '.' && (c < '1' || c > '9') {
+        fail at_byte("expected number", at)
+    }
+    loop {
+        let c = r.peek()
+        if c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E' || c >= '0' && c <= '9' { let _ = r.next() } else { break }
+    }
+    let text = base.part(r.text, start, r.at)
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        let .Some(v) = (try std.num.parse_f64(text)).ok() else { fail at_byte("invalid float literal", start) }
+        return if v - v != 0.0 { .Null } else { .Float(v) }
+    }
+    let digits = base.tail(text, if negative || text.starts_with("+") { 1 } else { 0 })
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { fail at_byte("invalid digit found in string", start) } }
+    if negative {
+        if base.parse_i64("-$digits") is .Some(v) { return .Int(v) }
+    } else {
+        if base.parse_i64(digits) is .Some(v) { return .Int(v) }
+        if base.parse_u64(digits) is .Some(v) { return .UInt(v) }
+    }
+    if digits.len() < 39 { fail at_byte("JSON number out of range", start) }
+    fail at_byte("number too ${if negative { "small" } else { "large" }} to fit in target type", start)
+}
+
+priv fn Json5.hex_number(mut r: Json5, start: u64, negative: bool) -> Json fails { JsonFault } {
+    let at = r.at
+    let first = r.next()
+    if first == END { fail at_end("number") }
+    let .Some(v) = hex_digit(first) else { fail at_byte("expected number", at) }
+    while hex_digit(r.peek()) is .Some(d) {
+        if v >> 60 != 0 { fail at_byte("JSON number out of range", start) }
+        v = v << 4 | d
+        let _ = r.next()
+    }
+    if negative {
+        if v > 1 << 63 { fail at_byte("JSON number out of range", start) }
+        return .Int(if v == 1 << 63 { std.i64.MIN } else { -v.to_i64() })
+    }
+    if v >> 63 == 1 { .UInt(v) } else { .Int(v.to_i64()) }
+}
+
+/// A number as JSON shows it; `None` for what isn't one.
+pub fn Json.number_text(v: Json) -> Option<str> needs { base.C } {
+    match v { .Int(n) => .Some("$n"), .UInt(n) => .Some("$n"), .Float(n) => .Some(base.show_short(n)), _ => .None }
+}
+
+/// A value named for a message about one of the wrong kind.
+priv fn Json.named(v: Json) -> str needs { base.C } {
+    match v {
+        .Null => "null"
+        .Bool(b) => "boolean `$b`"
+        .Int(n) => "integer `$n`"
+        .UInt(n) => "integer `$n`"
+        .Float(n) => "floating point `${base.show_short(n)}`"
+        .Str(s) => "string ${json_text(s)}"
+        .Arr(_) => "sequence"
+        .Obj(_) => "map"
+    }
+}
+
+priv fn not_bson(why: str) -> base.Fault {
+    base.Fault { msg: "BSON error. Kind: A deserialization-related error occurred. Message: $why." }
+}
+
+/// The fields of an Extended JSON object, which has to have these and no others; the last ones
+/// may be left out.
+priv fn exactly(v: Json, names: Vec<str>, optional: u64) -> Vec<Option<Json>> needs { base.C } fails { base.Fault } {
+    let .Obj(fields) = v else { fail not_bson("invalid type: ${v.named()}, expected an object") }
+    let found: Vec<Option<Json>> = [.None for _ in names]
+    for f in fields {
+        let .Some(i) = (names.find_index { n => n == f.name }) else {
+            let list = std.text.join(["`$n`" for n in names], if names.len() == 2 { " or " } else { ", " })
+            fail not_bson("unknown field `${f.name}`, expected $list")
+        }
+        found[i] = .Some(f.value.clone())
+    }
+    for i in 0..names.len() - optional { if found[i] is .None { fail not_bson("missing field `${names[i]}`") } }
+    found
+}
+
+priv fn a_string(v: Option<Json>) -> str needs { base.C } fails { base.Fault } {
+    let one = v ?? .Null
+    match one { .Str(s) => s.clone(), _ => fail not_bson("invalid type: ${one.named()}, expected a string") }
+}
+priv fn a_u32(v: Option<Json>) -> u32 needs { base.C } fails { base.Fault } {
+    let one = v ?? .Null
+    match one {
+        .Int(n) if n >= 0 && n <= 0xffff_ffff => n.to_u32()
+        .Int(_) | .UInt(_) => fail not_bson("invalid value: ${one.named()}, expected u32")
+        _ => fail not_bson("invalid type: ${one.named()}, expected u32")
+    }
+}
+/// The 1 that a key at either end of the order holds.
+priv fn a_one(v: Option<Json>, name: str) needs { base.C } fails { base.Fault } {
+    let one = v ?? .Null
+    match one {
+        .Int(n) if n == 1 => {}
+        .Int(n) if n >= 0 && n < 256 => fail not_bson("invalid value: integer `$n`, expected value of $name should always be 1")
+        .Int(_) | .UInt(_) => fail not_bson("invalid value: ${one.named()}, expected u8")
+        _ => fail not_bson("invalid type: ${one.named()}, expected u8")
+    }
+}
+
+/// 24 hex digits, in lower case.
+pub fn read_object_id(text: str) -> str fails { base.Fault } {
+    let wrong = "BSON error. Kind: An ObjectId-related error occurred: "
+    if text.len() % 2 == 1 { fail base.Fault { msg: "${wrong}invalid hex string length ${text.len()}." } }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) {
+            let c = std.text.from_scalar(std.text.scalar_at(text, std.text.floor_char_boundary(text, i)))
+            fail base.Fault { msg: "${wrong}invalid character '$c' encountered at index $i." }
+        }
+    }
+    // What isn't text of the right length is told by its bytes, as the bson crate does.
+    if text.len() != 24 { fail base.Fault { msg: "${wrong}invalid hex string length ${text.len() / 2}." } }
+    std.text.ascii_lower_str(text)
+}
+
+/// A new id: the time, then what makes it this one.
+pub fn new_object_id() -> str needs { base.C } fails { base.Fault } {
+    "${std.text.fmt_hex_u64(base.C.unix_time() & 0xffff_ffff, 8)}${std.text.to_hex(base.random(8)?)}"
+}
+
+/// A UUID with or without its hyphens, in braces or as a URN, as its bytes.
+priv fn read_uuid(text: str) -> Option<Vec<u8>> {
+    let body = base.after(text, "urn:uuid:") ?? text.clone()
+    if body.starts_with("{") && body.ends_with("}") { body = base.part(body, 1, body.len() - 1) }
+    if body.len() == 36 {
+        for i in [8u64, 13, 18, 23] { if body.byte(i) != '-' { return .None } }
+        body = body.replace("-", "")
+    }
+    let out: Vec<u8> = []
+    let _ = (try out.push_hex_decoded(body)).ok()?
+    if body.len() == 32 && out.len() == 16 { .Some(out) } else { .None }
+}
+
+/// Extended JSON as the value it stands for.
+pub fn json_to_bson(v: Json) -> Bson needs { base.C } fails { base.Fault } {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => if n >= -2_147_483_648 && n <= 2_147_483_647 { .Int32(n.to_i32()) } else { .Int64(n) }
+        .UInt(n) => .Double(n.to_f64())
+        .Float(n) => .Double(n)
+        .Str(s) => .Str(s.clone())
+        .Arr(items) => {
+            let out: Vec<Bson> = []
+            for one in items { out.push(json_to_bson(one)?) }
+            .Array(out)
+        }
+        .Obj(fields) => {
+            for name in [
+                "$$oid", "$$symbol", "$$regularExpression", "$$numberInt", "$$numberLong", "$$numberDouble", "$$numberDecimal",
+                "$$binary", "$$uuid", "$$code", "$$timestamp", "$$date", "$$minKey", "$$maxKey", "$$dbPointer", "$$undefined",
+            ] {
+                if (fields.find_index { f => f.name == name }) is .Some(_) { return special_bson(name, v)? }
+            }
+            .Doc(fields_to_bson(fields)?)
+        }
+    }
+}
+
+priv fn fields_to_bson(fields: Vec<JsonField>) -> BsonDoc needs { base.C } fails { base.Fault } {
+    let d = BsonDoc {}
+    for f in fields {
+        if f.name.contains("\0") { fail base.Fault { msg: "a field's name can't hold a NUL character" } }
+        d.fields.push(BsonField { name: f.name.clone(), value: json_to_bson(f.value)? })
+    }
+    d
+}
+
+priv fn special_bson(name: str, v: Json) -> Bson needs { base.C } fails { base.Fault } {
+    if name == "$$code" {
+        let got = exactly(v, ["$$code", "$$scope"], 1)?
+        let code = a_string(got[0].clone())?
+        let scope = got[1].clone() ?? .Null
+        return match scope {
+            .Null => .Code(code)
+            .Obj(fields) => .CodeScope { code, scope: fields_to_bson(fields)? }
+            _ => fail not_bson("invalid type: ${scope.named()}, expected a map")
+        }
+    }
+    let body = exactly(v, [name.clone()], 0)?[0].clone()
+    match name {
+        "$$oid" => .ObjectId(read_object_id(a_string(body)?)?)
+        "$$symbol" => .Symbol(a_string(body)?)
+        "$$regularExpression" => {
+            let got = exactly(body ?? .Null, ["pattern", "options"], 0)?
+            let (pattern, options) = (a_string(got[0].clone())?, a_string(got[1].clone())?)
+            if pattern.contains("\0") || options.contains("\0") { fail base.Fault { msg: "a regular expression can't hold a NUL character" } }
+            .Regex { pattern, options: sorted_letters(options) }
+        }
+        "$$numberInt" => {
+            let text = a_string(body)?
+            match base.parse_i64(base.after(text, "+") ?? text.clone()) {
+                .Some(n) if n >= -2_147_483_648 && n <= 2_147_483_647 => .Int32(n.to_i32())
+                _ => fail not_bson("invalid value: string ${json_text(text)}, expected i32 as a string")
+            }
+        }
+        "$$numberLong" => .Int64(read_long(a_string(body)?)?)
+        "$$numberDouble" => {
+            let text = a_string(body)?
+            let .Some(n) = (try std.num.parse_f64(text)).ok() else {
+                fail not_bson("invalid value: string ${json_text(text)}, expected bson double as string")
+            }
+            .Double(n)
+        }
+        "$$numberDecimal" => {
+            let text = a_string(body)?
+            let .Some(bytes) = (try read_decimal(text)).ok() else {
+                fail not_bson("invalid value: string ${json_text(text)}, expected bson decimal128 as string")
+            }
+            .Decimal(bytes)
+        }
+        "$$binary" => {
+            let got = exactly(body ?? .Null, ["base64", "subType"], 0)?
+            let (data, kind) = (a_string(got[0].clone())?, a_string(got[1].clone())?)
+            let .Some(bytes) = (try base.unbase64(data)).ok() else {
+                fail not_bson("invalid value: string ${json_text(data)}, expected base64 encoded bytes")
+            }
+            let one: Vec<u8> = []
+            let _ = try one.push_hex_decoded(kind)
+            if one.len() != 1 || kind.len() != 2 { fail not_bson("invalid value: string ${json_text(kind)}, expected hexadecimal number as a string") }
+            .Binary { subtype: one[0], bytes }
+        }
+        "$$uuid" => {
+            let text = a_string(body)?
+            let .Some(bytes) = read_uuid(text) else {
+                fail not_bson("invalid value: string ${json_text(text)}, expected $$uuid value does not follow RFC 4122 format regarding length and hyphens")
+            }
+            .Binary { subtype: 4, bytes }
+        }
+        "$$timestamp" => {
+            let got = exactly(body ?? .Null, ["t", "i"], 0)?
+            .Timestamp { t: a_u32(got[0].clone())?, i: a_u32(got[1].clone())? }
+        }
+        "$$date" => match body ?? .Null {
+            .Int(ms) => .Date(ms)
+            .Str(text) => match read_rfc3339(text) {
+                .Some(ms) => .Date(ms)
+                .None => fail not_bson("invalid value: string ${json_text(text)}, expected rfc3339 formatted utc datetime")
+            }
+            .Obj(fields) => {
+                if fields.len() == 1 && fields[0].name == "$$numberLong" && fields[0].value is .Str(text) { return .Date(read_long(text)?) }
+                fail not_bson("data did not match any variant of untagged enum DateTimeBody")
+            }
+            _ => fail not_bson("data did not match any variant of untagged enum DateTimeBody")
+        }
+        "$$minKey" => { a_one(body, name)?; .MinKey }
+        "$$maxKey" => { a_one(body, name)?; .MaxKey }
+        "$$dbPointer" => {
+            let got = exactly(body ?? .Null, ["$$ref", "$$id"], 0)?
+            let target = a_string(got[0].clone())?
+            .DbPointer { target, id: read_object_id(a_string(exactly(got[1].clone() ?? .Null, ["$$oid"], 0)?[0].clone())?)? }
+        }
+        _ => match body ?? .Null {
+            .Bool(true) => .Undefined
+            .Bool(false) => fail not_bson("invalid value: boolean `false`, expected $$undefined should always be true")
+            other => fail not_bson("invalid type: ${other.named()}, expected a boolean")
+        }
+    }
+}
+
+priv fn read_long(text: str) -> i64 fails { base.Fault } {
+    let .Some(n) = base.parse_i64(base.after(text, "+") ?? text.clone()) else {
+        fail not_bson("invalid value: string ${json_text(text)}, expected i64 as a string")
+    }
+    n
+}

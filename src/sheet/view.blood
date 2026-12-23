@@ -1,0 +1,241 @@
+/// Draws the grid. All its text is painted on two nodes, the header and the cells, which costs a
+/// frame nothing but the shaping of what is in sight; only the header's marks and the field in a
+/// cell are nodes.
+namespace sheet
+
+const ICON: f32 = 12.0
+
+/// A rect for one line of text of `size` in the middle of a taller one: text in a rect of over 2.2
+/// times its size wraps, and starts from the top.
+priv fn line(x: f32, y: f32, w: f32, h: f32, size: f32) -> ui.Rect {
+    let tall = std.f32.min(h, size * 2.0)
+    ui.Rect.new(x, y + (h - tall) / 2.0, std.f32.max(0.0, w), tall)
+}
+
+priv fn fill<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: theme.Color, radius: f32 = 0.0) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: look.tint(c), radius })
+}
+
+/// `cell` is asked for the cells that show only.
+@inline
+pub fn show(mut v: ui.View<Msg>, key: str, s: Sheet, rows: u64, cols: Vec<Col>, l: look.Look, cell: |u64, u64| -> Cell) {
+    let t = l.t
+    let window = v.vp()
+    let r = v.placed(key) ?? ui.Rect.new(0.0, 0.0, window.w, window.h)
+    let seen = Seen { w: r.w, h: r.h }
+    let f = s.frame(seen, rows, cols, l)
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(look.tint(t.table)) })
+    v.stack(key, ui.Box { h: .Fill, style: clip }) { mut v =>
+        v.describe(ui.EXPANDED, "grid")
+        v.col("page", ui.Box.fill()) { mut v =>
+            if s.loading && rows == 0 { waiting(mut v, f, l); return }
+            header(mut v, f, cols, l)
+            v.col("cells", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                stripes(mut v, f, rows, l)
+                for i in f.r0..f.r1 {
+                    let y = i.to_f32() * f.row - f.y
+                    let x = f.left
+                    let ground = t.table
+                    for j in f.c0..f.c1 {
+                        let c = cell(i, j)
+                        if j == f.c0 { ground = s.row_marks(mut v, f, i, y, c.row_back, l) }
+                        s.cell_marks(mut v, f, i, j, x, y, cols[j].width, c, ground, l)
+                        x += cols[j].width
+                    }
+                }
+                if rows == 0 && cols.len() > 0 && !s.empty.is_empty() {
+                    let font = ui.Font.aligned(l.sm(), look.FACE_UI, .Center)
+                    let _ = v.paint_text(s.empty, ui.PaintText { at: line(0.0, 0.0, f.w, f.h, l.sm()), color: look.tint(t.muted_foreground), font })
+                }
+            }
+        }
+        s.field_draw(mut v, f, rows, cols, l)
+        s.bars_draw(mut v, f, l)
+    }
+    v.on_input { move e => answer(s, f, seen, rows, cols, move e) }
+}
+
+/// What an event in the grid is to it. Moves that change nothing are kept quiet.
+priv fn answer(s: Sheet, f: Frame, seen: Seen, rows: u64, cols: Vec<Col>, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let mods = e.mods
+    let what: What = match e.kind {
+        .Down { button, clicks } => .Press { x: e.x, y: e.y, button, clicks, wx: e.rect.x + e.x, wy: e.rect.y + e.y }
+        .Move => {
+            if s.held is .None {
+                let bar = f.bar_at(e.x, e.y)
+                let row: Option<u64> = if bar is .None { f.row_at(rows, e.y) } else { .None }
+                if bar == s.bar_over && row == s.row_over { return .Pass }
+            }
+            .Move { x: e.x, y: e.y }
+        }
+        .Up { .. } | .Cancel => .Release
+        .Leave => .Leave
+        .Wheel { dx, dy, precise } => .Wheel { dx, dy, precise }
+        .Key { key, .. } => if takes(s, key, mods) { .Key { key } } else { return .Pass }
+        .Focus => .Focus { on: true }
+        .Blur => .Focus { on: false }
+        _ => return .Pass
+    }
+    .Send(.Act { what, mods, seen })
+}
+
+/// Every second row's shade, and the line under each. They go on below the last row.
+priv fn stripes(mut v: ui.View<Msg>, f: Frame, rows: u64, l: look.Look) {
+    if rows == 0 { return }
+    let i = f.r0
+    loop {
+        let y = i.to_f32() * f.row - f.y
+        if y >= f.h { break }
+        if i % 2 == 1 { fill(mut v, 0.0, y, f.w, f.row, l.t.table.under(l.t.table_even)) }
+        fill(mut v, 0.0, y + f.row - 1.0, f.w, 1.0, l.t.table_row_border)
+        i += 1
+    }
+}
+
+/// Shades a row and says what colour that makes it. Colours that let through what is under them are
+/// mixed here, since the kit's own way of mixing makes them paler than themes mean them.
+priv fn Sheet.row_marks(s: Sheet, mut v: ui.View<Msg>, f: Frame, row: u64, y: f32, back: Option<theme.Color>, l: look.Look) -> theme.Color {
+    let t = l.t
+    let ground = if row % 2 == 1 { t.table.under(t.table_even) } else { t.table }
+    if back is .None && s.row_over != .Some(row) && s.sel != (Sel.Row { row }) { return ground }
+    if back is .Some(c) { ground = ground.under(c) }
+    if s.row_over == .Some(row) { ground = ground.under(t.table_hover) }
+    if s.sel == (Sel.Row { row }) { ground = ground.under(t.table_active) }
+    fill(mut v, 0.0, y, f.w, f.row - 1.0, ground)
+    ground
+}
+
+priv fn Sheet.cell_marks(s: Sheet, mut v: ui.View<Msg>, f: Frame, row: u64, col: u64, x: f32, y: f32, w: f32, c: Cell, ground: theme.Color, l: look.Look) {
+    let size = l.table_size
+    let under = ground
+    if c.back is .Some(b) { under = under.under(b) }
+    if s.sel == (Sel.Cell { row, col }) || s.sel == (Sel.Col { col }) { under = under.under(l.t.table_active) }
+    if under != ground { fill(mut v, x, y, w, f.row - 1.0, under) }
+    if s.editing == .Some((row, col)) { return }
+    if c.mark is .Some(b) { fill(mut v, x + f.pad - 4.0, y + 3.0, w - f.pad * 2.0, f.row - 7.0, under.under(b)) }
+    if s.outlined == .Some((row, col)) {
+        let edge = look.tint(under.under(l.t.table_active_border.opacity(0.5)))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, f.row - 1.0), fill: ui.Color.clear(), border_w: 1.0, border_color: edge })
+    }
+    if c.text.is_empty() { return }
+    let font = ui.Font.sized(size, if c.italic { look.FACE_TABLE_ITALIC } else { look.FACE_TABLE })
+    let color = look.tint(c.color ?? l.t.foreground)
+    let room = w - f.pad * 2.0
+    // No letter is narrower than a quarter of its size, so the rest can't show: don't shape it.
+    let most = (room / size * 4.0).to_u64() + 8
+    let text = c.text[..std.text.floor_char_boundary(c.text, std.num.min(most * 4, c.text.len()))]
+    let _ = v.paint_text(text, ui.PaintText { at: line(x + f.pad, y, room, f.row - 1.0, size), color, font })
+    if c.struck { fill(mut v, x + f.pad, y + f.row / 2.0, std.f32.min(room, v.measure_text(text, font)), 1.0, c.color ?? l.t.foreground) }
+}
+
+priv fn header(mut v: ui.View<Msg>, f: Frame, cols: Vec<Col>, l: look.Look) {
+    let t = l.t
+    let size = l.table_size
+    let bar = v.style(ui.Style { clip_children: true, bg: .Some(look.tint(t.table_head)) })
+    v.row("head", ui.Box { h: .Fixed(f.row), align: .Center, style: bar }) { mut v =>
+        let x = f.left
+        for i in f.c0..f.c1 {
+            let w = cols[i].width
+            let room = w - f.pad * 2.0 - (if cols[i].sortable { ICON + 4.0 } else { 0.0 })
+            let _ = v.paint_text(cols[i].name, ui.PaintText { at: line(x + f.pad, 0.0, room, f.row - 1.0, size), color: look.tint(t.table_head_foreground), font: ui.Font.sized(size, look.FACE_UI) })
+            x += w
+            fill(mut v, x - 1.0, 0.0, 1.0, f.row - 1.0, t.table_row_border)
+        }
+        fill(mut v, 0.0, f.row - 1.0, f.w, 1.0, t.border)
+        // The marks and the grips stand where they must by spacers that run up to each.
+        let x = f.left
+        let at: f32 = 0.0
+        for i in f.c0..f.c1 {
+            x += cols[i].width
+            let from = x - f.pad - 2.0 - ICON
+            if cols[i].sortable && from >= at && from + ICON < f.w {
+                v.spacer("a$i", .Fixed(from - at), .Fill)
+                let (name, color) = match cols[i].sorted {
+                    .None => ("chevrons-up-down", t.table_head.under(t.foreground.opacity(0.5)))
+                    .Up => ("arrow-up", t.foreground)
+                    .Down => ("arrow-down", t.foreground)
+                }
+                l.icon(mut v, "sort$i", name, ICON, color)
+                at = from + ICON
+            }
+            if x - GRIP >= at && x - GRIP < f.w {
+                v.spacer("b$i", .Fixed(x - GRIP - at), .Fill)
+                v.rect("grip$i", ui.Box { w: .Fixed(GRIP * 2.0), h: .Fill })
+                v.cursor(.ResizeEW)
+                at = x + GRIP
+            }
+        }
+    }
+}
+
+/// Rows that are not there yet.
+priv fn waiting(mut v: ui.View<Msg>, f: Frame, l: look.Look) {
+    let t = l.t
+    let blocks: [(f32, f32); 4] = [(f.pad, 96.0), (f.pad * 3.0 + 96.0, 192.0), (f.pad * 5.0 + 288.0, 64.0), (f.w - f.pad - 96.0, 96.0)]
+    fill(mut v, 0.0, 0.0, f.w, f.row, t.table_head)
+    for i in 0..5u64 {
+        let y = i.to_f32() * f.row
+        for b in blocks { fill(mut v, b.0, y + f.row / 4.0, b.1, f.row / 2.0, if i == 0 { t.skeleton.opacity(0.5) } else { t.skeleton }, 2.0) }
+        if i < 4 { fill(mut v, 0.0, y + f.row - 1.0, f.w, 1.0, t.table_row_border) }
+    }
+}
+
+/// The field in the cell being edited. Scrolled out of sight it stays, a point high at the edge,
+/// since without a place it would lose the keyboard.
+priv fn Sheet.field_draw(s: Sheet, mut v: ui.View<Msg>, f: Frame, rows: u64, cols: Vec<Col>, l: look.Look) {
+    let .Some((row, col)) = s.editing else { return }
+    if row >= rows || col >= cols.len() { return }
+    let end = f.row + f.h
+    let top = f.row + row.to_f32() * f.row - f.y
+    let from = std.f32.clamp(top, f.row, end - 1.0)
+    let to = std.f32.clamp(top + f.row - 1.0, from + 1.0, std.f32.max(from + 1.0, end))
+    let x = f.column(cols, col)
+    let left = std.f32.clamp(x, 0.0, f.w - 1.0)
+    let right = std.f32.clamp(x + cols[col].width, left + 1.0, std.f32.max(left + 1.0, f.w))
+    let place = v.style(ui.Style { pad: ui.Insets { left, top: from } })
+    v.col("place", ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        let air = std.f32.max(0.0, (to - from - l.table_size * 2.0) / 2.0)
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(f.pad + 4.0, air), caret_ink: .Some(look.tint(l.t.caret)), ..look.ink(l.t.foreground, l.table_size, look.FACE_TABLE) })
+        let hint = if s.hint.is_empty() { " " } else { s.hint }
+        v.text_field("field", hint, s.field, ui.FieldSpec { w: .Fixed(right - left), h: .Fixed(to - from), style }, { move change => .Typed { change: move change } })
+        v.on_input { move e =>
+            match e.kind {
+                .Key { key: .Enter, .. } => .Send(.Ended { how: .Enter })
+                .Key { key: .Tab, .. } => .Send(.Ended { how: .Tab { back: e.mods.shift } })
+                .Key { key: .Escape, .. } => .Send(.Ended { how: .Escape })
+                .Blur => .Send(.Ended { how: .Left })
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// The scrollbars, over the cells, and the ring that shows where the keys go.
+priv fn Sheet.bars_draw(s: Sheet, mut v: ui.View<Msg>, f: Frame, l: look.Look) {
+    let t = l.t
+    if s.focused && s.by_keys && s.editing is .None {
+        v.col("ring", ui.Box.fill()) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, f.w, f.row + f.h), fill: ui.Color.clear(), border_w: 1.0, border_color: look.tint(t.ring) })
+        }
+    }
+    let shown = v.style(ui.Style { fade_enter: true, fade_exit: true })
+    let y = f.over_y() && (s.bars || s.bar_over is .Y || s.held is .BarY { .. })
+    let x = f.over_x() && (s.bars || s.bar_over is .X || s.held is .BarX { .. })
+    if y {
+        v.col("bar-y", ui.Box { h: .Fill, style: shown }) { mut v =>
+            let fat = s.bar_over is .Y || s.held is .BarY { .. }
+            let (from, long) = thumb(f.h, f.h, f.tall, f.y)
+            let wide: f32 = if fat { 8.0 } else { 6.0 }
+            fill(mut v, f.w - 4.0 - wide, f.row + from + 2.0, wide, long - 4.0, if fat { t.scrollbar_thumb_hover } else { t.scrollbar_thumb }, std.f32.min(t.radius, wide / 2.0))
+        }
+    }
+    if x {
+        v.col("bar-x", ui.Box { h: .Fill, style: shown }) { mut v =>
+            let fat = s.bar_over is .X || s.held is .BarX { .. }
+            let (from, long) = thumb(f.track_x(), f.w, f.wide, f.x)
+            let high: f32 = if fat { 8.0 } else { 6.0 }
+            fill(mut v, from + 2.0, f.row + f.h - 4.0 - high, long - 4.0, high, if fat { t.scrollbar_thumb_hover } else { t.scrollbar_thumb }, std.f32.min(t.radius, high / 2.0))
+        }
+    }
+}

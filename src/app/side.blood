@@ -1,0 +1,274 @@
+/// What the sidebar lists: the open connections, their schemas and what is in them, folded and
+/// filtered. Plain data; `side_view.blood` draws it.
+namespace app
+
+/// Where a connection's relations stand.
+@derive(Eq)
+pub enum Status { Loading, Ready, Failed(str) }
+
+/// A line of the list. `src` counts the links, `ix` a link's relations, `depth` how far in it sits.
+@derive(Eq)
+pub enum Row {
+    Source { src: u64, shown: u64, open: bool }
+    /// What a connection does instead of listing: connecting, or why it couldn't.
+    Status { src: u64, depth: u64 }
+    Schema { src: u64, name: str, shown: u64, open: bool, depth: u64 }
+    /// A schema's objects of one kind that aren't tables or views.
+    Group { src: u64, schema: str, kind: db.RelationKind, shown: u64, open: bool, depth: u64 }
+    /// `nested`: under a schema's heading, so its name goes without the schema.
+    Relation { src: u64, ix: u64, nested: bool, depth: u64 }
+    Add
+}
+
+/// What opening a row asks of the workspace.
+pub enum SideGo { Nothing, Folded, Open { on: str, relation: db.Relation, pin: bool }, Reload { on: str }, Add }
+
+pub struct Side {
+    /// By connection.
+    pub status: Vec<(str, Status)> = []
+    /// Whether connections have headings: in a project, or with more than one.
+    pub headed: bool = false
+    pub filter: ui.TextField = ui.TextField {}
+    pub rows: Vec<Row> = []
+    /// What is unfolded, by `source_key`, `schema_key` and `group_key`.
+    pub open: Vec<str> = []
+    /// The connections whose default schema was unfolded once, so that folding it sticks.
+    pub applied: Vec<str> = []
+    /// The row the arrow keys are on.
+    pub cursor: Option<u64> = .None
+    /// What the tab in front shows.
+    pub active: Option<(str, db.Relation)> = .None
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// The list has the keyboard.
+    pub focused: bool = false
+}
+
+pub fn source_key(id: str) -> str { "source/$id" }
+pub fn schema_key(id: str, schema: str) -> str { "schema/$id/$schema" }
+pub fn group_key(id: str, schema: str, kind: db.RelationKind) -> str { "group/$id/$schema/${kind.plural()}" }
+
+fn schema_of(r: db.Relation) -> str { if r.schema is .Some(s) { s.clone() } else { "" } }
+
+/// Whether a connection's relations are in more than one schema.
+fn grouped(l: look.Link) -> bool {
+    if l.relations.is_empty() { return false }
+    let first = schema_of(l.relations[0])
+    for r in l.relations { if schema_of(r) != first { return true } }
+    false
+}
+
+/// Whether every character of the needle comes in the text, in that order. The needle is in lower
+/// case already.
+pub fn finds(text: str, needle: str) -> bool {
+    let want = [c for c in needle.chars()]
+    let i: u64 = 0
+    for c in std.text.lower(text).chars() { if i < want.len() && c == want[i] { i += 1 } }
+    i == want.len()
+}
+
+pub fn Row.depth(r: Row) -> u64 {
+    match r {
+        .Source { .. } | .Add => 0
+        .Status { depth, .. } | .Schema { depth, .. } | .Group { depth, .. } | .Relation { depth, .. } => depth
+    }
+}
+
+/// Whether a heading is unfolded. None for a line that isn't one.
+pub fn Row.unfolded(r: Row) -> Option<bool> {
+    match r {
+        .Source { open, .. } | .Schema { open, .. } | .Group { open, .. } => .Some(open)
+        _ => .None
+    }
+}
+
+pub fn Side.state_of(s: Side, id: str) -> Status {
+    for (k, st) in s.status { if k == id { return st.clone() } }
+    .Loading
+}
+
+pub fn Side.set_status(mut s: Side, id: str, move st: Status) {
+    s.status = [x.clone() for x in s.status if x.0 != id]
+    s.status.push((id.clone(), st))
+}
+
+fn Side.unfold(mut s: Side, key: str) -> bool {
+    if s.open.contains(key) { return false }
+    s.open.push(key.clone())
+    true
+}
+
+/// A connection joined, unfolded when it is the first or when it `shows` itself.
+pub fn Side.join(mut s: Side, id: str, shows: bool) {
+    s.set_status(id, .Loading)
+    if shows { let _ = s.unfold(source_key(id)) }
+}
+
+pub fn Side.folds(s: Side) -> Folds {
+    let f = Folds { open: s.open.clone(), applied: s.applied.clone() }
+    f.open.sort()
+    f.applied.sort()
+    f
+}
+
+/// Marks what the tab in front shows, unfolding what it is in when that is new.
+pub fn Side.set_active(mut s: Side, move to: Option<(str, db.Relation)>, links: Vec<look.Link>) -> bool {
+    if s.active == to { return false }
+    let changed = false
+    if to is .Some((id, r)) {
+        changed = s.unfold(source_key(id))
+        for l in links { if l.source.id == id && grouped(l) { if s.unfold(schema_key(id, schema_of(r))) { changed = true } } }
+    }
+    s.active = to
+    if changed { s.rebuild(links) }
+    changed
+}
+
+/// Works the rows out from the connections, the filter and what is unfolded. A filter shows
+/// everything it finds, unfolded.
+pub fn Side.rebuild(mut s: Side, links: Vec<look.Link>) {
+    let needle = std.text.lower(s.filter.value)
+    let searching = !needle.is_empty()
+    s.rows = []
+    for src in 0..links.len() {
+        let l = links[src]
+        let id = l.source.id.clone()
+        let many = grouped(l)
+        // The default schema starts out unfolded, once for each connection.
+        if many && !s.applied.contains(id) {
+            s.applied.push(id.clone())
+            let first = schema_of(l.relations[0])
+            for r in l.relations { if schema_of(r) == "public" { first = "public" } }
+            let _ = s.unfold(schema_key(id, first))
+        }
+        let found: Vec<u64> = [ix for ix in 0..l.relations.len() if !searching || finds(l.relations[ix].display_name(), needle)]
+        let base: u64 = if s.headed { 1 } else { 0 }
+        if s.headed {
+            if searching && found.is_empty() { continue }
+            let open = searching || s.open.contains(source_key(id))
+            s.rows.push(.Source { src, shown: found.len(), open })
+            if !open { continue }
+        }
+        if !(s.state_of(id) is .Ready) { s.rows.push(.Status { src, depth: base }); continue }
+        if !many {
+            s.push_relations(l, src, if l.relations.is_empty() { "" } else { schema_of(l.relations[0]) }, found, false, base, searching)
+            continue
+        }
+        // They come schema by schema.
+        let start: u64 = 0
+        while start < l.relations.len() {
+            let schema = schema_of(l.relations[start])
+            let end = start
+            while end < l.relations.len() && schema_of(l.relations[end]) == schema { end += 1 }
+            let inside: Vec<u64> = [ix for ix in found if ix >= start && ix < end]
+            if !searching || !inside.is_empty() {
+                let open = searching || s.open.contains(schema_key(id, schema))
+                s.rows.push(.Schema { src, name: schema.clone(), shown: inside.len(), open, depth: base })
+                if open { s.push_relations(l, src, schema, inside, true, base + 1, searching) }
+            }
+            start = end
+        }
+    }
+    if !searching { s.rows.push(.Add) }
+    if s.cursor is .Some(c) { s.cursor = if s.rows.is_empty() { .None } else { .Some(std.num.min(c, s.rows.len() - 1)) } }
+}
+
+/// Tables and views in the order they came, then a heading for each other kind of object.
+fn Side.push_relations(mut s: Side, l: look.Link, src: u64, schema: str, found: Vec<u64>, nested: bool, depth: u64, searching: bool) {
+    for ix in found { if l.relations[ix].kind.has_rows() { s.rows.push(.Relation { src, ix, nested, depth }) } }
+    let kinds: Vec<db.RelationKind> = []
+    for ix in found { let k = l.relations[ix].kind; if !k.has_rows() && !kinds.contains(k) { kinds.push(k) } }
+    for kind in kinds {
+        let of_kind: Vec<u64> = [ix for ix in found if l.relations[ix].kind == kind]
+        let open = searching || s.open.contains(group_key(l.source.id, schema, kind))
+        s.rows.push(.Group { src, schema: schema.clone(), kind, shown: of_kind.len(), open, depth })
+        if open { for ix in of_kind { s.rows.push(.Relation { src, ix, nested, depth: depth + 1 }) } }
+    }
+}
+
+pub fn Side.first_relation(s: Side) -> Option<u64> { s.rows.find_index { r => r is .Relation { .. } } }
+
+fn fold_key(r: Row, links: Vec<look.Link>) -> Option<str> {
+    match r {
+        .Source { src, .. } => .Some(source_key(links[src].source.id))
+        .Schema { src, name, .. } => .Some(schema_key(links[src].source.id, name))
+        .Group { src, schema, kind, .. } => .Some(group_key(links[src].source.id, schema, kind))
+        _ => .None
+    }
+}
+
+fn Side.toggle(mut s: Side, key: str, links: Vec<look.Link>) {
+    if !s.unfold(key) { s.open = [k.clone() for k in s.open if k != key] }
+    s.rebuild(links)
+}
+
+/// Opens a relation, folds or unfolds a heading, tries a failed connection again, or asks for
+/// another connection.
+pub fn Side.open_row(mut s: Side, i: u64, pin: bool, links: Vec<look.Link>) -> SideGo {
+    if i >= s.rows.len() { return .Nothing }
+    match s.rows[i].clone() {
+        .Relation { src, ix, .. } => .Open { on: links[src].source.id.clone(), relation: links[src].relations[ix].clone(), pin }
+        .Status { src, .. } => {
+            let on = links[src].source.id.clone()
+            if s.state_of(on) is .Failed(_) { .Reload { on } } else { .Nothing }
+        }
+        .Add => .Add
+        r => {
+            if fold_key(r, links) is .Some(key) { s.toggle(key, links) }
+            .Folded
+        }
+    }
+}
+
+/// Right: unfolds a heading, or steps into one already open. Left: folds it, or steps out to the
+/// one that holds the row.
+pub fn Side.turn(mut s: Side, right: bool, links: Vec<look.Link>) -> SideGo {
+    let .Some(i) = s.cursor else { return .Nothing }
+    let r = s.rows[i].clone()
+    if r.unfolded() is .Some(open) && open != right { return s.open_row(i, true, links) }
+    if right {
+        if r.unfolded() is .Some(_) { s.move_to(i + 1) }
+        return .Nothing
+    }
+    let j = i
+    while r.depth() > 0 && j > 0 {
+        j -= 1
+        if s.rows[j].depth() < r.depth() { s.move_to(j); break }
+    }
+    .Nothing
+}
+
+pub fn Side.move_to(mut s: Side, i: u64) {
+    if s.rows.is_empty() { return }
+    s.cursor = .Some(std.num.min(i, s.rows.len() - 1))
+}
+pub fn Side.step(mut s: Side, down: bool) {
+    let i = match s.cursor { .None => 0, .Some(c) => if down { c + 1 } else if c > 0 { c - 1 } else { 0 } }
+    s.move_to(i)
+}
+
+/// What a row says.
+pub fn Side.label(s: Side, r: Row, links: Vec<look.Link>) -> str {
+    match r {
+        .Source { src, .. } => "${links[src].source.name}  ${links[src].source.kind.label()}"
+        .Status { src, .. } => match s.state_of(links[src].source.id) { .Failed(why) => "${failure(why)} · Retry", _ => "Connecting…" }
+        .Schema { name, .. } => if name.is_empty() { "(no schema)" } else { name.clone() }
+        .Group { kind, .. } => kind.plural()
+        .Relation { src, ix, nested, .. } => if nested { links[src].relations[ix].name.clone() } else { links[src].relations[ix].display_name() }
+        .Add => "Add connection"
+    }
+}
+
+/// What failed: connecting, or listing once connected.
+pub fn failure(why: str) -> str { if why.contains("connect") { "Couldn't connect" } else { "Couldn't list tables" } }
+
+/// What stands above the list when it has nothing to list.
+pub fn Side.note(s: Side, links: Vec<look.Link>) -> str {
+    if !s.headed && links.len() > 0 && s.state_of(links[0].source.id) is .Ready && links[0].relations.is_empty() {
+        return "No tables or views. Create one in a query tab, then reload."
+    }
+    let any = false
+    for l in links { if !l.relations.is_empty() { any = true } }
+    if any && (s.rows.is_empty() || (s.rows.len() == 1 && s.rows[0] is .Add)) { return "Nothing matches the filter." }
+    ""
+}

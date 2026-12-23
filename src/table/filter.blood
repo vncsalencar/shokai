@@ -1,0 +1,85 @@
+/// Draws the filter bar over a table's rows: conditions that are picked, or one written by hand.
+namespace table
+
+fn filters(mut v: ui.View<Msg>, s: State, l: look.Look) {
+    let t = l.t
+    let b = s.t.filter_bar
+    let inset = scaled(l, 62.0)
+    let style = v.style(look.enter(ui.Style { bg: .Some(l.wash(t.muted.opacity(0.35))), pad: ui.Insets.xy(12.0, 8.0) }))
+    v.col("filters", ui.Box { gap: 6.0, style }) { mut v =>
+        if b.raw {
+            v.row("row0", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                lead(mut v, "Where", l)
+                entry(mut v, b.placeholder(), s.raw, l, { move change => .Filter { m: .Raw { change: move change } } })
+            }
+        } else {
+            for i in 0..std.num.min(b.conditions.len(), s.values.len()) {
+                let c = b.conditions[i]
+                v.row("row$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    lead(mut v, if i == 0 { "Where" } else { "and" }, l)
+                    picker(mut v, "column", if c.column == "" { "Column" } else { c.column }, .Column { ix: i }, s.about == (About.Column { ix: i }), l)
+                    picker(mut v, "op", c.op.label(), .Op { ix: i }, s.about == (About.Op { ix: i }), l)
+                    if c.op.takes_value() {
+                        entry(mut v, "Value", s.values[i], l, { move change => .Filter { m: .Value { ix: i, change: move change } } })
+                    } else { v.space() }
+                    l.button(mut v, "remove", look.Button { icon: "x", kind: .Ghost, tiny: true, tip: "Remove this condition" }, .Filter { m: .Remove { ix: i } })
+                }
+            }
+        }
+        v.row("tools", ui.Box { gap: 4.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: inset } }) }) { mut v =>
+            if !b.raw { l.button(mut v, "add", look.Button { icon: "plus", label: "Condition", kind: .Ghost, tiny: true }, .Filter { m: .Add }) }
+            l.button(mut v, "mode", look.Button { label: b.raw_label(), kind: .Ghost, tiny: true, on: b.raw, tip: "Write the condition in the engine's own language" }, .Filter { m: .Mode })
+            v.space()
+            l.button(mut v, "clear", look.Button { label: "Clear", kind: .Ghost, tiny: true }, .Filter { m: .Clear })
+            l.button(mut v, "apply", look.Button { label: "Apply  ↵", kind: .Primary, tiny: true }, .Filter { m: .Apply })
+        }
+        v.row("hint", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: inset } }) }) { mut v =>
+            v.text("text", logic.filter_hint(), v.style(look.ink(t.muted_foreground, l.xs())))
+        }
+    }
+    rule(mut v, "filters-line", t.border)
+}
+
+/// The word before a condition.
+fn lead(mut v: ui.View<Msg>, word: str, l: look.Look) {
+    v.row("lead", ui.Box { w: .Fixed(scaled(l, 56.0)), align: .Center }) { mut v => v.text("text", word, v.style(look.ink(l.t.muted_foreground, l.xs()))) }
+}
+
+/// A button with a caret that opens a menu of columns or of comparisons.
+fn picker(mut v: ui.View<Msg>, key: str, label: str, what: About, on: bool, l: look.Look) {
+    let t = l.t
+    let style = v.style(ui.Style {
+        bg: .Some(look.tint(if on { t.button_active } else { t.button })), hover_bg: .Some(look.tint(t.button_hover)), radius: t.radius
+        border: .Some(look.tint(t.input)), border_w: 1.0, pad: ui.Insets.xy(4.0, 0.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(l.rem * 1.25), gap: 4.0, align: .Center, style }) { mut v =>
+        v.describe(ui.EXPANDED, label)
+        v.text("label", label, v.style(look.ink(t.button_foreground, l.xs())))
+        l.icon(mut v, "caret", "chevron-down", l.rem * 0.75, t.button_foreground)
+    }
+    opens(mut v, what)
+}
+
+/// The field for a value. Enter applies the filters and Escape takes them away.
+fn entry(mut v: ui.View<Msg>, hint: str, f: ui.TextField, l: look.Look, send: |move ui.FieldChange| -> Msg) {
+    let t = l.t
+    let high = l.rem * 1.25
+    let frame = v.style(ui.Style {
+        bg: .Some(look.tint(t.background)), border: .Some(look.tint(t.input)), border_w: 1.0, radius: t.radius
+        pressed_border: .Some(look.tint(t.ring)), focus_for: v.scope_id().child("value").child("text"), pad: ui.Insets.xy(4.0, 0.0)
+    })
+    v.row("value", ui.Box { h: .Fixed(high), gap: 4.0, align: .Center, style: frame }) { mut v =>
+        let empty = f.value.is_empty()
+        let style = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), caret_ink: .Some(look.tint(t.caret)), pad: ui.Insets.all(0.0), focus_for: ui.Id.none()
+            ..look.ink(if empty { t.muted_foreground } else { t.foreground }, l.xs())
+        })
+        v.text_field("text", hint, f, ui.FieldSpec { h: .Fixed(high - 2.0), style }, send)
+        v.on_key(.Enter, ui.Mods {}, .Filter { m: .Apply })
+        v.on_key(.Escape, ui.Mods {}, .Filter { m: .Clear })
+        if !empty {
+            let all = ui.FieldChange { operation: .Cut, selection: ui.FieldSelection { anchor: 0, caret: f.value.len() }, basis: .Some(f.rev) }
+            l.button(mut v, "clear", look.Button { icon: "x", kind: .Ghost, tiny: true }, send(move all))
+        }
+    }
+}

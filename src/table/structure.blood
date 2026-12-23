@@ -1,0 +1,94 @@
+/// Draws a table's columns, indexes and foreign keys. Each section's grid is painted on one node, so
+/// that a table of a thousand columns costs no more than what shows of it.
+namespace table
+
+fn structure(mut v: ui.View<Msg>, s: State, found: db.TableStructure, l: look.Look) {
+    v.stack("structure", ui.Box.fill()) { mut v =>
+        let id = v.scope_id().child("scroll")
+        let window = v.vp()
+        let sight = v.placed("scroll") ?? ui.Rect.new(0.0, 0.0, window.w, window.h)
+        let whole: Option<ui.Rect> = .None
+        v.scroll("scroll", ui.Box.fill()) { mut v =>
+            whole = v.placed("content")
+            v.col("content", ui.Box { gap: 24.0, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
+                let all = logic.structure_sections(found)
+                for i in 0..all.len() { section(mut v, i, all[i], if i < s.slid.len() { s.slid[i] } else { 0.0 }, sight, l) }
+            }
+        }
+        if whole is .Some(w) { l.scrollbar(mut v, id, sight, w, { id, to => .Scroll { id, to } }) }
+    }
+}
+
+fn section(mut v: ui.View<Msg>, ix: u64, s: logic.StructureSection, slid: f32, sight: ui.Rect, l: look.Look) {
+    let t = l.t
+    v.col_ix(ix, ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", s.title, v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_BOLD)))
+        let row = std.f32.round(scaled(l, 30.0))
+        let tall = row * (s.rows.len() + 1).to_f32()
+        let name = ui.Font.sized(l.sm(), look.FACE_UI)
+        let head = ui.Font.sized(l.sm(), look.FACE_UI)
+        let mono = ui.Font.sized(l.sm(), look.FACE_CODE)
+        let badge = ui.Font.sized(l.xs(), look.FACE_BOLD)
+        let badge_w = v.measure_text("PK", badge) + 8.0
+        let widths: Vec<f32> = []
+        let wide: f32 = 0.0
+        for c in 0..s.headers.len() {
+            let w = v.measure_text(s.headers[c], head)
+            for r in s.rows {
+                let own = v.measure_text(r[c].text, if r[c].style is .Name | .KeyName { name } else { mono })
+                w = std.f32.max(w, if r[c].style is .KeyName { own + 8.0 + badge_w } else { own })
+            }
+            widths.push(w + 26.0)
+            wide += w + 26.0
+        }
+        let at = v.placed("box")
+        let room = (match at { .Some(r) => r.w, .None => sight.w - 32.0 }) - 2.0
+        let most = std.f32.max(0.0, wide - room)
+        let x0 = 0.0 - std.f32.min(slid, most)
+        let frame = v.style(ui.Style { border: .Some(look.tint(t.border)), border_w: 1.0, radius: t.radius, clip_children: true, pad: ui.Insets.all(1.0) })
+        v.col("box", ui.Box { style: frame }) { mut v =>
+            v.col("grid", ui.Box { h: .Fixed(tall), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, room, row), fill: look.tint(t.table_head) })
+                let from: u64 = 0
+                let to = s.rows.len() + 1
+                if at is .Some(r) {
+                    from = std.num.min(to, (std.f32.max(0.0, sight.y - r.y) / row).to_u64())
+                    to = std.num.min(to, (std.f32.max(0.0, sight.y + sight.h - r.y) / row).to_u64() + 1)
+                }
+                for i in from..std.num.max(from, to) {
+                    let y = i.to_f32() * row
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + row - 1.0, room, 1.0), fill: look.tint(t.table_row_border) })
+                    let x = x0 + 12.0
+                    for c in 0..widths.len() {
+                        let w = widths[c] - 24.0
+                        let place = ui.Rect.new(x, y + (row - 1.0 - l.sm() * 1.5) / 2.0, w, l.sm() * 1.5)
+                        x += widths[c]
+                        if i == 0 { let _ = v.paint_text(s.headers[c], ui.PaintText { at: place, color: look.tint(t.table_head_foreground), font: head }); continue }
+                        let cell = s.rows[i - 1][c]
+                        let (font, color) = match cell.style {
+                            .Name | .KeyName => (name, t.foreground)
+                            .Muted => (mono, t.muted_foreground)
+                            .Missing => (ui.Font.sized(l.sm(), look.FACE_UI_ITALIC), t.muted_foreground.opacity(0.6))
+                        }
+                        let _ = v.paint_text(cell.text, ui.PaintText { at: place, color: look.tint(color), font })
+                        if cell.style is .KeyName {
+                            let left = place.x + v.measure_text(cell.text, name) + 8.0
+                            let high = l.xs() * 1.45
+                            let top = y + (row - 1.0 - high) / 2.0
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top, badge_w, high), fill: l.wash(t.warning.opacity(0.2)), radius: 3.0 })
+                            let _ = v.paint_text("PK", ui.PaintText { at: ui.Rect.new(left + 4.0, top, badge_w, high), color: look.tint(t.warning), font: badge })
+                        }
+                    }
+                }
+            }
+            if most > 0.0 {
+                v.on_input { move e =>
+                    match e.kind {
+                        .Wheel { dx, dy, .. } if dx != 0.0 || e.mods.shift => .Send(.Slide { ix, x: std.f32.clamp(0.0 - x0 + (if dx != 0.0 { dx } else { dy }), 0.0, most) })
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,758 @@
+/// PostgreSQL, and the servers that speak its protocol, version 3.
+///
+/// What the user runs goes through the simple query protocol, where the server formats every
+/// value as text: any type, including enums, arrays and extension types, then shows exactly as
+/// psql would show it. The driver's own statements go through the extended one, with parameters.
+namespace db
+
+pub struct Postgres {
+    priv net: base.Net = base.Net.none()
+    priv name: str = ""
+    /// The server process answering this connection, and the secret that lets it be cancelled.
+    priv pid: u32 = 0
+    priv secret: Vec<u8> = []
+    /// How the connection was made, down to the one host that answered: a cancel request needs to
+    /// reach the server the same way.
+    priv params: ConnectParams = ConnectParams { kind: .Postgres, ssl: .Disable }
+    /// Whether the server has said how it stands since the last request.
+    priv idle: bool = false
+}
+
+// ---- Connection strings -------------------------------------------------------------------------
+
+/// libpq's connection string keywords, any of which starts one.
+priv const PG_KEYWORDS: [str; 12] = [
+    "host", "hostaddr", "port", "dbname", "user", "password", "sslmode", "service",
+    "application_name", "options", "connect_timeout", "sslrootcert",
+]
+
+/// `postgres://` and `postgresql://` URLs, and libpq's `host=… dbname=…`.
+pub fn parse_postgres(text: str) -> Option<ConnectParams> fails { base.Fault } {
+    for scheme in ["postgres://", "postgresql://", "pgsql://"] {
+        if base.after(text, scheme) is .Some(rest) {
+            let p = ConnectParams.new(.Postgres)
+            let parts = split_url(rest)?
+            parts.apply(mut p)
+            parts.apply_tls(mut p)
+            for q in parts.query { pg_keyword(mut p, q.key, q.value) }
+            return .Some(p)
+        }
+    }
+    // A `;` separates ADO.NET's keywords, not libpq's.
+    let (first, _) = base.cut(text, "=") ?? (text.clone(), "")
+    if text.contains("://") || text.contains(";") || !base.among(first.trim(), PG_KEYWORDS) { return .None }
+    let p = ConnectParams.new(.Postgres)
+    for pair in split_keywords(text, ' ')? { pg_keyword(mut p, pair.key, pair.value) }
+    .Some(p)
+}
+
+/// One libpq parameter, from a URL's query or a connection string.
+priv fn pg_keyword(mut p: ConnectParams, key: str, value: str) {
+    match key {
+        // A path is a socket directory; several hosts are tried in turn.
+        "host" => {
+            if value.starts_with("/") || value.starts_with("@") {
+                p.socket = value.clone()
+            } else if value != "" {
+                p.host = value.clone()
+            }
+        }
+        "port" => {
+            if base.parse_u64(value) is .Some(port) && port < 65_536 {
+                p.port = .Some(port.to_u16())
+            } else if p.host.contains(",") && value.contains(",") {
+                // With several hosts, libpq takes a port each.
+                let ports = value.split(",")
+                let hosts = p.host.split(",")
+                let all: Vec<str> = []
+                for i in 0..hosts.len() { if i < ports.len() { all.push("${hosts[i]}:${ports[i]}") } }
+                p.host = std.text.join(all, ",")
+                p.port = .None
+            }
+        }
+        "dbname" | "database" => p.database = value.clone()
+        "user" | "username" => p.user = value.clone()
+        "password" => p.password = value.clone()
+        "sslmode" | "ssl" => if SslMode.from_name(value) is .Some(mode) { p.ssl = mode }
+        "sslrootcert" => p.tls.ca = value.clone()
+        "sslcert" => p.tls.cert = value.clone()
+        "sslkey" => p.tls.key = value.clone()
+        // Prisma's and JDBC's names for the schema to use.
+        "schema" | "currentSchema" | "search_path" => p.set_option("search_path", value)
+        "application_name" | "options" | "connect_timeout" | "target_session_attrs" => p.set_option(key, value)
+        _ => {}
+    }
+}
+
+// ---- Messages -----------------------------------------------------------------------------------
+
+/// Starts a message of a type; `pg_end` fills in its length.
+priv fn pg_begin(mut out: Vec<u8>, tag: u8) -> u64 {
+    out.push(tag)
+    out.push_u32_be(0)
+    out.len() - 4
+}
+
+priv fn pg_end(mut out: Vec<u8>, start: u64) { out.put_u32_be(start, (out.len() - start).to_u32()) }
+
+priv fn push_c(mut out: Vec<u8>, text: str) {
+    out.push_str(text)
+    out.push(0)
+}
+
+/// A message with one string in it.
+priv fn pg_message(tag: u8, text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let start = pg_begin(mut out, tag)
+    push_c(mut out, text)
+    pg_end(mut out, start)
+    out
+}
+
+pub struct PgError { pub code: str, pub fault: base.Fault }
+
+/// An error or notice: fields, each a letter and its text.
+priv fn pg_error(mut n: base.Net) -> PgError needs { base.C } fails { base.Fault } {
+    let severity = "ERROR"
+    let code = ""
+    let message = ""
+    let more = ""
+    loop {
+        let field = n.u8()?
+        if field == 0 { break }
+        let value = n.until(0)?
+        if field == 'S' { severity = value }
+        else if field == 'C' { code = value }
+        else if field == 'M' { message = value }
+        else if field == 'D' { more.push("\nDETAIL: $value") }
+        else if field == 'H' { more.push("\nHINT: $value") }
+    }
+    PgError { code, fault: base.Fault { msg: "$severity: $message$more" } }
+}
+
+/// The columns of the rows to come.
+priv fn pg_columns(mut n: base.Net) -> Vec<str> needs { base.C } fails { base.Fault } {
+    let names: Vec<str> = []
+    for _ in 0..n.be(2)? {
+        names.push(n.until(0)?)
+        n.skip(18)?
+    }
+    names
+}
+
+priv fn pg_row(mut n: base.Net, mut b: RowBuilder) -> Row needs { base.C } fails { base.Fault } {
+    for _ in 0..n.be(2)? {
+        let len = n.be(4)?
+        if len == 0xffff_ffff { b.push_null(); continue }
+        n.fill(len)?
+        b.push_bytes(n.peek(len))
+        n.skip(len)?
+    }
+    b.finish()
+}
+
+/// `INSERT 0 5` counts five rows.
+priv fn pg_count(tag: str) -> u64 {
+    match base.rcut(tag, " ") { .Some((_, count)) => base.parse_u64(count) ?? 0, .None => 0 }
+}
+
+// ---- Connecting ---------------------------------------------------------------------------------
+
+/// A connection to one host, with TLS as `p` asks, before anything is said.
+priv fn pg_reach(p: ConnectParams) -> base.Net needs { base.C } fails { base.Fault } {
+    let port: u16 = p.port ?? 5432
+    let path = if p.socket == "" { "" } else { "${p.socket}/.s.PGSQL.$port" }
+    let n = base.Net.open(p.host, port, path, p.connect_timeout_ms())?
+    // TLS means nothing on a socket that never leaves the machine.
+    if p.ssl is .Disable || path != "" { return n }
+    match (try pg_tls(mut n, p)) {
+        .Ok(_) => {}
+        .Err(e) => { n.close(); fail e.clone() }
+    }
+    n
+}
+
+priv fn pg_tls(mut n: base.Net, p: ConnectParams) needs { base.C } fails { base.Fault } {
+    let ask: Vec<u8> = []
+    ask.push_u32_be(8)
+    ask.push_u32_be(80_877_103)
+    n.send(ask)?
+    if n.u8()? != 'S' {
+        if p.ssl is .Prefer { return }
+        fail base.Fault { msg: "the server doesn't offer TLS" }
+    }
+    // Anything already here came before TLS, from someone who isn't the server.
+    if n.ready() > 0 { fail base.Fault { msg: "the server said more than it should before TLS" } }
+    start_tls(n, p)?
+}
+
+/// Starts TLS on a connection as `p` asks: any certificate, or a checked one.
+pub fn start_tls(n: base.Net, p: ConnectParams) needs { base.C } fails { base.Fault } {
+    let mode: i32 = match p.ssl { .VerifyFull => 3, .VerifyCa => 2, _ => 1 }
+    let name = if p.tls_host != "" { p.tls_host.clone() } else { p.host.clone() }
+    if base.C.net_tls(n.id, mode, 0, name, p.tls.ca, p.tls.cert, p.tls.key) == 0 { fail base.c_fault() }
+}
+
+pub fn Postgres.open(p: ConnectParams) -> Postgres needs { base.C } fails { base.Fault } {
+    let hosts: Vec<str> = [h.trim() for h in p.host.split(",") if h.trim() != ""]
+    if p.socket != "" { hosts = [""] }
+    let failure = base.Fault { msg: "no host to connect to" }
+    let wants = p.option("target_session_attrs") ?? ""
+    for h in hosts {
+        let (host, port) = split_host_port(h)?
+        let one = ConnectParams { host, port: if port is .Some(_) { port } else { p.port }, ..p.clone() }
+        match (try Postgres.open_one(one, wants)) {
+            .Ok(d) => {
+                let found = d
+                found.name = pg_name(p)
+                return found
+            }
+            .Err(e) => failure = e.clone()
+        }
+    }
+    fail failure.context("could not connect")
+}
+
+/// `database @ host`.
+priv fn pg_name(p: ConnectParams) -> str {
+    // The server uses the user name when no database is given.
+    let database = if p.database != "" { p.database } else if p.user != "" { p.user } else { "postgres" }
+    let host = if p.tls_host != "" { p.tls_host } else if p.socket != "" { "socket" } else if p.host.contains(",") { "several hosts" } else { p.host }
+    "$database @ $host"
+}
+
+priv fn Postgres.open_one(p: ConnectParams, wants: str) -> Postgres needs { base.C } fails { base.Fault } {
+    let d = Postgres { net: pg_reach(p)?, params: p.clone() }
+    match (try d.start(wants)) {
+        .Ok(_) => {}
+        .Err(e) => { d.close(); fail e.clone() }
+    }
+    // A statement takes as long as it takes.
+    base.C.net_timeout(d.net.id, 0)
+    d
+}
+
+/// Introduces the client, logs in, and waits until the server is ready.
+priv fn Postgres.start(mut d: Postgres, wants: str) needs { base.C } fails { base.Fault } {
+    let p = d.params.clone()
+    let out: Vec<u8> = []
+    out.push_u32_be(0)
+    out.push_u32_be(196_608)
+    let settings: Vec<Setting> = [
+        Setting { key: "user", value: p.user.clone() },
+        Setting { key: "client_encoding", value: "UTF8" },
+        Setting { key: "application_name", value: p.option("application_name") ?? "shokai" },
+    ]
+    if p.database != "" { settings.push(Setting { key: "database", value: p.database.clone() }) }
+    // Startup options: `-c name=value`, which the server applies before anything runs.
+    let options = p.option("options") ?? ""
+    let path = p.option("search_path") ?? ""
+    if path != "" { options.push(" -c search_path=${path.replace(" ", "\\ ")}") }
+    if p.read_only { options.push(" -c default_transaction_read_only=on") }
+    if options.trim() != "" { settings.push(Setting { key: "options", value: options.trim() }) }
+    for s in settings { push_c(mut out, s.key); push_c(mut out, s.value) }
+    out.push(0)
+    out.put_u32_be(0, out.len().to_u32())
+    d.net.send(out)?
+    d.log_in()?
+    loop {
+        let tag = d.net.u8()?
+        let len = d.net.be(4)? - 4
+        if tag == 'E' { fail pg_error(mut d.net)?.fault }
+        if tag == 'K' {
+            d.pid = d.net.be(4)?.to_u32()
+            d.secret = d.net.bytes(len - 4)?
+            continue
+        }
+        d.net.skip(len)?
+        if tag == 'Z' { break }
+    }
+    d.idle = true
+    if wants == "read-write" || wants == "read-only" {
+        let answer = d.query("SELECT CASE WHEN current_setting('transaction_read_only') = 'on' THEN 'read-only' ELSE 'read-write' END", [])?
+        if answer.len() > 0 && answer[0].text(0) != wants { fail base.Fault { msg: "the server isn't $wants" } }
+    }
+}
+
+/// Answers whatever the server asks for until it is satisfied.
+priv fn Postgres.log_in(mut d: Postgres) needs { base.C } fails { base.Fault } {
+    let password = d.params.password.clone()
+    let scram: Option<Scram> = .None
+    loop {
+        let tag = d.net.u8()?
+        let len = d.net.be(4)? - 4
+        if tag == 'E' { fail pg_error(mut d.net)?.fault }
+        if tag == 'v' || tag == 'N' { d.net.skip(len)?; continue }
+        if tag != 'R' { fail base.Fault { msg: "the server doesn't speak Postgres's protocol" } }
+        let kind = d.net.be(4)?
+        let rest = d.net.bytes(len - 4)?
+        if kind == 0 { return }
+        if kind == 12 {
+            if scram is .Some(s) { s.check(std.text.from_utf8_lossy(rest))? }
+            continue
+        }
+        if password == "" { fail base.Fault { msg: "the server asks for a password" } }
+        if kind == 3 {
+            d.net.send(pg_message('p', password))?
+        } else if kind == 5 {
+            let inner: Vec<u8> = []
+            inner.push_str(std.text.to_hex(base.digest(1, "$password${d.params.user}")))
+            inner.push_bytes(rest)
+            d.net.send(pg_message('p', "md5${std.text.to_hex(base.digest(1, inner))}"))?
+        } else if kind == 10 {
+            let offered = std.text.from_utf8_lossy(rest).split("\0")
+            let hash = Vec.zeroed_u8(64)
+            let size = if base.among("SCRAM-SHA-256-PLUS", offered) { base.C.net_cert_hash(d.net.id, mut hash.slice_mut(0, 64)).to_u64() } else { 0 }
+            hash.truncate(size)
+            if size == 0 && !base.among("SCRAM-SHA-256", offered) { fail base.Fault { msg: "the server asks for a login method Shokai doesn't know" } }
+            let s = Scram.new(3, "", hash)?
+            let out: Vec<u8> = []
+            let start = pg_begin(mut out, 'p')
+            push_c(mut out, if size > 0 { "SCRAM-SHA-256-PLUS" } else { "SCRAM-SHA-256" })
+            let hello = s.hello()
+            out.push_u32_be(hello.len().to_u32())
+            out.push_str(hello)
+            pg_end(mut out, start)
+            d.net.send(out)?
+            scram = .Some(s)
+        } else if kind == 11 {
+            let .Some(s) = scram else { fail base.Fault { msg: "the server answered a login that didn't begin" } }
+            let current = s.clone()
+            let out: Vec<u8> = []
+            let start = pg_begin(mut out, 'p')
+            out.push_str(current.answer(std.text.from_utf8_lossy(rest), password)?)
+            pg_end(mut out, start)
+            d.net.send(out)?
+            scram = .Some(current)
+        } else {
+            fail base.Fault { msg: "the server asks for a login method Shokai doesn't know ($kind)" }
+        }
+    }
+}
+
+pub fn Postgres.close(mut d: Postgres) needs { base.C } {
+    if d.idle {
+        let bye: Vec<u8> = []
+        let start = pg_begin(mut bye, 'X')
+        pg_end(mut bye, start)
+        let _ = base.C.net_write(d.net.id, bye)
+    }
+    d.net.close()
+}
+
+pub fn Postgres.describe(d: Postgres) -> str { d.name.clone() }
+
+pub fn Postgres.canceller(d: Postgres) -> Canceller {
+    Canceller { kind: .Postgres, session: d.pid.to_u64(), key: std.text.to_hex(d.secret), params: .Some(d.params.clone()) }
+}
+
+/// Cancels through a second, short-lived connection, the way psql does.
+pub fn cancel_postgres(c: Canceller) needs { base.C } fails { base.Fault } {
+    let .Some(p) = c.params else { return }
+    let secret: Vec<u8> = []
+    let _ = secret.push_hex_decoded(c.key) ?? 0
+    let out: Vec<u8> = []
+    out.push_u32_be(12 + secret.len().to_u32())
+    out.push_u32_be(80_877_102)
+    out.push_u32_be(c.session.to_u32())
+    out.push_bytes(secret)
+    let n = match (try pg_reach(p)) { .Ok(n) => n, .Err(e) => fail e.context("couldn't cancel the query") }
+    defer n.close()
+    n.send(out)?
+    // The server closes the connection once it has passed the request on.
+    let _ = try n.pull()
+}
+
+// ---- Statements ---------------------------------------------------------------------------------
+
+/// Reads up to the server's next "ready", after an error or an answer that isn't wanted.
+priv fn Postgres.settle(mut d: Postgres) needs { base.C } fails { base.Fault } {
+    while !d.idle {
+        let tag = d.net.u8()?
+        let len = d.net.be(4)? - 4
+        d.net.skip(len)?
+        if tag == 'Z' { d.idle = true }
+    }
+}
+
+/// Rows reach `emit` as they come off the wire.
+///
+/// When it wants no more, a single statement is cancelled on the server so it stops sending.
+/// Several statements run in one implicit transaction, where a cancel would roll back the ones
+/// before, so those are read to the end without keeping anything.
+pub fn Postgres.stream(mut d: Postgres, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let can_stop = split_statements(text).len() <= 1
+    if text.contains("\0") { fail base.Fault { msg: "a statement can't hold a NUL character" } }
+    d.settle()?
+    d.net.send(pg_message('Q', text))?
+    d.idle = false
+    let b = RowBuilder.new(cell)
+    let wanted = true
+    let stopped = false
+    loop {
+        let tag = d.net.u8()?
+        let len = d.net.be(4)? - 4
+        if tag == 'D' && wanted {
+            wanted = emit(.Row(pg_row(mut d.net, mut b)?))
+            if !wanted && can_stop && !stopped {
+                stopped = true
+                // If it can't be stopped early, the rest is read and thrown away.
+                let _ = try cancel_postgres(d.canceller())
+            }
+        } else if tag == 'T' {
+            wanted = emit(.Columns(pg_columns(mut d.net)?))
+        } else if tag == 'C' {
+            let _ = emit(.Affected(pg_count(d.net.until(0)?)))
+        } else if tag == 'E' {
+            let error = pg_error(mut d.net)?
+            d.settle()?
+            // The cancel this stream sent itself, once the rows it kept were all it wanted.
+            if stopped && error.code == "57014" { return }
+            fail error.fault
+        } else if tag == 'G' {
+            d.net.skip(len)?
+            d.net.send(pg_message('f', "Shokai has no data to copy from"))?
+        } else {
+            d.net.skip(len)?
+            if tag == 'Z' { d.idle = true; return }
+        }
+    }
+}
+
+pub struct PgAnswer { pub rows: Vec<Row> = [], pub count: u64 = 0 }
+
+/// Runs one statement of the driver's own, with parameters sent as text.
+priv fn Postgres.run(mut d: Postgres, sql: str, binds: Vec<Option<str>>) -> PgAnswer needs { base.C } fails { base.Fault } {
+    d.settle()?
+    let out: Vec<u8> = []
+    let parse = pg_begin(mut out, 'P')
+    out.push(0)
+    push_c(mut out, sql)
+    out.push_u16_be(0)
+    pg_end(mut out, parse)
+    let bind = pg_begin(mut out, 'B')
+    out.push(0)
+    out.push(0)
+    out.push_u16_be(0)
+    out.push_u16_be(binds.len().to_u16())
+    for v in binds {
+        match v {
+            .Some(text) => { out.push_u32_be(text.len().to_u32()); out.push_str(text) }
+            .None => out.push_u32_be(0xffff_ffff)
+        }
+    }
+    out.push_u16_be(0)
+    pg_end(mut out, bind)
+    let execute = pg_begin(mut out, 'E')
+    out.push(0)
+    out.push_u32_be(0)
+    pg_end(mut out, execute)
+    let sync = pg_begin(mut out, 'S')
+    pg_end(mut out, sync)
+    d.net.send(out)?
+    d.idle = false
+    let answer = PgAnswer {}
+    let b = RowBuilder.new(WHOLE)
+    loop {
+        let tag = d.net.u8()?
+        let len = d.net.be(4)? - 4
+        if tag == 'D' {
+            answer.rows.push(pg_row(mut d.net, mut b)?)
+        } else if tag == 'C' {
+            answer.count = pg_count(d.net.until(0)?)
+        } else if tag == 'E' {
+            let error = pg_error(mut d.net)?
+            d.settle()?
+            fail error.fault
+        } else {
+            d.net.skip(len)?
+            if tag == 'Z' { d.idle = true; return answer }
+        }
+    }
+}
+
+priv fn Postgres.query(mut d: Postgres, sql: str, binds: Vec<Option<str>>) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    d.run(sql, binds)?.rows
+}
+
+// ---- What is there ------------------------------------------------------------------------------
+
+/// Tables, views, materialized views, foreign tables and sequences, then functions and
+/// procedures, in schemas the user can use. Partitions are left out for their parent, and
+/// extensions' functions for the extension.
+pub fn Postgres.relations(mut d: Postgres) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    let rows = d.query("""
+        SELECT * FROM (
+        SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS kind
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+          AND NOT c.relispartition
+          AND (c.relkind <> 'S' OR NOT EXISTS (
+              SELECT 1 FROM pg_depend d
+              WHERE d.objid = c.oid AND d.classid = 'pg_class'::regclass
+                AND d.deptype IN ('a', 'i')))
+          AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'
+          AND has_schema_privilege(n.oid, 'USAGE')
+        UNION ALL
+        SELECT n.nspname,
+               p.proname || '(' || oidvectortypes(p.proargtypes) || ')',
+               CASE p.prokind WHEN 'p' THEN 'P' ELSE 'F' END
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE p.prokind IN ('f', 'p')
+          AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND has_schema_privilege(n.oid, 'USAGE')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+        ) r
+        ORDER BY schema = 'public' DESC, schema, name
+        """, [])?
+    [
+        Relation {
+            schema: .Some(r.text(0))
+            name: r.text(1)
+            kind: match r.text(2) {
+                "v" => .View
+                "m" => .MaterializedView
+                "f" => .ForeignTable
+                "S" => .Sequence
+                "F" => .Function
+                "P" => .Procedure
+                _ => .Table
+            }
+        } for r in rows
+    ]
+}
+
+pub fn Postgres.databases(mut d: Postgres) -> Vec<str> needs { base.C } fails { base.Fault } {
+    let rows = d.query("""
+        SELECT datname FROM pg_database
+        WHERE datallowconn AND NOT datistemplate
+          AND has_database_privilege(datname, 'CONNECT')
+        ORDER BY datname
+        """, [])?
+    [r.text(0) for r in rows]
+}
+
+/// The first value of a statement's first row, or nothing.
+priv fn Postgres.one(mut d: Postgres, sql: str, binds: Vec<Option<str>>) -> str needs { base.C } fails { base.Fault } {
+    let rows = d.query(sql, binds)?
+    if rows.len() > 0 { rows[0].text(0) } else { "" }
+}
+
+pub fn Postgres.definition(mut d: Postgres, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let name = qualified_name(.Postgres, r)
+    match r.kind {
+        .View | .MaterializedView => {
+            let body = d.one("SELECT pg_get_viewdef($$1::text::regclass, true)", [.Some(name.clone())])?
+            let kind = if r.kind is .View { "VIEW" } else { "MATERIALIZED VIEW" }
+            "CREATE $kind $name AS\n${body.trim_end()}"
+        }
+        .Function | .Procedure => {
+            // The name carries its argument types: `f(integer, text)`.
+            let (base_name, arguments) = base.cut(r.name, "(") ?? (r.name.clone(), ")")
+            let signature = "${qualified_name(.Postgres, Relation { name: base_name, ..r.clone() })}($arguments"
+            d.one("SELECT pg_get_functiondef($$1::text::regprocedure)", [.Some(signature)])?
+        }
+        .Sequence => d.one("""
+            SELECT format('CREATE SEQUENCE %s AS %s START %s INCREMENT %s MINVALUE %s MAXVALUE %s CACHE %s%s;',
+                          $$1::text, data_type, start_value, increment_by, min_value,
+                          max_value, cache_size, CASE WHEN cycle THEN ' CYCLE' ELSE '' END)
+            FROM pg_sequences WHERE schemaname = $$2 AND sequencename = $$3
+            """, [.Some(name), .Some((r.schema ?? "").clone()), .Some(r.name.clone())])?
+        _ => d.create_table(r)?
+    }
+}
+
+/// A table's `CREATE TABLE`, from its columns and constraints, then its other indexes.
+priv fn Postgres.create_table(mut d: Postgres, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let name = qualified_name(.Postgres, r)
+    let lines: Vec<str> = []
+    for c in d.structure(r)?.columns {
+        let line = "    ${quote_double(c.name)} ${c.data_type}"
+        if c.default is .Some(default) { line.push(" DEFAULT $default") }
+        if !c.nullable { line.push(" NOT NULL") }
+        lines.push(line)
+    }
+    let constraints = d.query("""
+        SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint
+        WHERE conrelid = $$1::text::regclass
+        ORDER BY contype <> 'p', contype <> 'u', conname
+        """, [.Some(name.clone())])?
+    for row in constraints { lines.push("    CONSTRAINT ${quote_double(row.text(0))} ${row.text(1)}") }
+    let sql = "CREATE TABLE $name (\n${std.text.join(lines, ",\n")}\n);"
+    let indexes = d.query("""
+        SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i
+        WHERE i.indrelid = $$1::text::regclass
+          AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid)
+        ORDER BY 1
+        """, [.Some(name)])?
+    for row in indexes { sql.push("\n${row.text(0)};") }
+    sql
+}
+
+/// The strings of a JSON array, for lists a server sends as JSON.
+pub fn json_strings(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = (try std.json.decode_value_bytes(text, std.json.MAX_DEPTH)).ok()
+    if doc is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(match items[i] { .Str { value } => value.clone(), .Null => "", _ => items[i].encode() }) }
+    }
+    out
+}
+
+pub fn Postgres.structure(mut d: Postgres, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    let table: Vec<Option<str>> = [.Some(qualified_name(.Postgres, r))]
+    let t = TableStructure {}
+    for row in d.query("""
+        SELECT a.attname,
+               format_type(a.atttypid, a.atttypmod),
+               NOT a.attnotnull,
+               pg_get_expr(d.adbin, d.adrelid),
+               COALESCE(a.attnum = ANY(i.indkey), false)
+        FROM pg_attribute a
+        LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary
+        WHERE a.attrelid = $$1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+        """, table)? {
+        t.columns.push(ColumnInfo {
+            name: row.text(0)
+            data_type: row.text(1)
+            nullable: row.text(2) == "t"
+            default: row.value(3)
+            primary_key: row.text(4) == "t"
+        })
+    }
+    // Index columns are listed by their definitions, so expression indexes show their expressions.
+    for row in d.query("""
+        SELECT c.relname, i.indisunique, i.indisprimary,
+               array_to_json(ARRAY(SELECT pg_get_indexdef(i.indexrelid, k + 1, true)
+                     FROM generate_subscripts(i.indkey, 1) k ORDER BY k)),
+               i.indpred IS NOT NULL OR NOT i.indisvalid
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = $$1::text::regclass
+        ORDER BY NOT i.indisprimary, c.relname
+        """, table)? {
+        t.indexes.push(IndexInfo {
+            name: row.text(0)
+            unique: row.text(1) == "t"
+            primary: row.text(2) == "t"
+            columns: json_strings(row.text(3))
+            partial: row.text(4) == "t"
+        })
+    }
+    for row in d.query("""
+        SELECT con.conname,
+               array_to_json(ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(n, i)
+                     JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.n
+                     ORDER BY k.i)),
+               fn.nspname, fc.relname,
+               array_to_json(ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY k(n, i)
+                     JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.n
+                     ORDER BY k.i))
+        FROM pg_constraint con
+        JOIN pg_class fc ON fc.oid = con.confrelid
+        JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+        WHERE con.contype = 'f' AND con.conrelid = $$1::text::regclass
+        ORDER BY con.conname
+        """, table)? {
+        t.foreign_keys.push(ForeignKey {
+            name: row.text(0)
+            columns: json_strings(row.text(1))
+            ref_schema: .Some(row.text(2))
+            ref_table: row.text(3)
+            ref_columns: json_strings(row.text(4))
+        })
+    }
+    t
+}
+
+// ---- Edits --------------------------------------------------------------------------------------
+
+/// Adds a value and returns its placeholder, such as `$$1::text::integer`. Every value is sent as
+/// text and cast to its column's type, so enums, arrays, json and the rest all work.
+priv fn pg_bind(types: std.Map<str, str>, mut binds: Vec<Option<str>>, v: ColumnValue) -> str fails { base.Fault } {
+    let .Some(data_type) = types.get_view_str(v.name) else { fail base.Fault { msg: "no column named ${v.name}" } }
+    binds.push(v.value.clone())
+    "$$${binds.len()}::text::$data_type"
+}
+
+/// The `WHERE` that finds an edited row: by key columns, or by its `ctid` with every other loaded
+/// value compared as the text it was shown as, which any type can be cast to.
+priv fn pg_find(types: std.Map<str, str>, mut binds: Vec<Option<str>>, key: Vec<ColumnValue>, how: Match) -> str fails { base.Fault } {
+    if how is .AllColumns { fail base.Fault { msg: "Postgres finds rows by their ctid, not by every column" } }
+    if key.len() == 0 { fail base.Fault { msg: "rows can only be changed in tables with a key" } }
+    let parts: Vec<str> = []
+    for i in 0..key.len() {
+        let column = quote_double(key[i].name)
+        if how is .RowId && i == 0 {
+            if key[i].value is .None { fail base.Fault { msg: "the row's ctid wasn't loaded; reload and try again" } }
+            binds.push(key[i].value.clone())
+            parts.push("ctid = $$1::text::tid".replace("$$1", "$$${binds.len()}"))
+        } else if key[i].value is .None {
+            parts.push("$column IS NULL")
+        } else if how is .RowId {
+            binds.push(key[i].value.clone())
+            parts.push("$column::text = $$${binds.len()}::text")
+        } else {
+            parts.push("$column = ${pg_bind(types, mut binds, key[i])?}")
+        }
+    }
+    std.text.join(parts, " AND ")
+}
+
+priv fn Postgres.change(mut d: Postgres, table: str, types: std.Map<str, str>, change: RowChange) -> u64 needs { base.C } fails { base.Fault } {
+    let binds: Vec<Option<str>> = []
+    let sql = match change {
+        .Update { key, values, how } => {
+            let set: Vec<str> = []
+            for v in values { set.push("${quote_double(v.name)} = ${pg_bind(types, mut binds, v)?}") }
+            "UPDATE $table SET ${std.text.join(set, ", ")} WHERE ${pg_find(types, mut binds, key, how)?}"
+        }
+        .Insert(values) => {
+            if values.len() == 0 {
+                "INSERT INTO $table DEFAULT VALUES"
+            } else {
+                let names: Vec<str> = [quote_double(v.name) for v in values]
+                let marks: Vec<str> = []
+                for v in values { marks.push(pg_bind(types, mut binds, v)?) }
+                "INSERT INTO $table (${std.text.join(names, ", ")}) VALUES (${std.text.join(marks, ", ")})"
+            }
+        }
+        .Delete { key, how } => "DELETE FROM $table WHERE ${pg_find(types, mut binds, key, how)?}"
+    }
+    let count = d.run(sql, binds)?.count
+    check_one(change, count)?
+    count
+}
+
+pub fn Postgres.apply_changes(mut d: Postgres, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    let table = qualified_name(.Postgres, r)
+    // Each column's type without its modifier, such as `character varying` for `character
+    // varying(200)`: casting to these lets the server check lengths against the column itself.
+    let types: std.Map<str, str> = std.Map.new()
+    for row in d.query("""
+        SELECT a.attname, format_type(a.atttypid, NULL)
+        FROM pg_attribute a
+        WHERE a.attrelid = $$1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped
+        """, [.Some(table.clone())])? {
+        types.insert(row.text(0), row.text(1))
+    }
+    let _ = d.run("BEGIN", [])?
+    let changed: u64 = 0
+    for change in changes {
+        match (try d.change(table, types, change)) {
+            .Ok(n) => changed += n
+            .Err(e) => {
+                let _ = try d.run("ROLLBACK", [])
+                fail e.clone()
+            }
+        }
+    }
+    let _ = d.run("COMMIT", [])?
+    changed
+}

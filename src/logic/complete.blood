@@ -1,0 +1,258 @@
+/// Completions in the SQL editors (complete.rs): keywords, schemas, tables, and the columns of
+/// the tables a statement names. The tables come from the sidebar's listing; a table's columns
+/// are asked for the first time they're wanted, and kept. Drawing the list, running the fetch
+/// and keeping one `Completions` per connection is left to the editor's screen.
+namespace logic
+
+/// The keywords offered on every SQL engine, in the order they are listed.
+pub const COMPLETION_KEYWORDS: [str; 80] = [
+    "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE", "ILIKE", "BETWEEN",
+    "EXISTS", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "ON", "USING", "GROUP",
+    "BY", "ORDER", "ASC", "DESC", "HAVING", "LIMIT", "OFFSET", "DISTINCT", "AS", "CASE", "WHEN",
+    "THEN", "ELSE", "END", "UNION", "ALL", "INTERSECT", "EXCEPT", "WITH", "INSERT", "INTO",
+    "VALUES", "UPDATE", "SET", "DELETE", "RETURNING", "CREATE", "TABLE", "VIEW", "INDEX", "ALTER",
+    "DROP", "ADD", "COLUMN", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "UNIQUE",
+    "CHECK", "CONSTRAINT", "TRUNCATE", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN", "ANALYZE",
+    "COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "CAST", "TRUE", "FALSE",
+]
+
+/// The commands offered on Redis.
+pub const REDIS_COMMANDS: [str; 66] = [
+    "GET", "SET", "DEL", "UNLINK", "EXISTS", "EXPIRE", "TTL", "PTTL", "PERSIST", "TYPE", "KEYS",
+    "SCAN", "RENAME", "INCR", "DECR", "INCRBY", "MGET", "MSET", "APPEND", "STRLEN", "HGET", "HSET",
+    "HDEL", "HGETALL", "HKEYS", "HVALS", "HLEN", "HSCAN", "LPUSH", "RPUSH", "LPOP", "RPOP",
+    "LRANGE", "LLEN", "LINDEX", "LREM", "SADD", "SREM", "SMEMBERS", "SCARD", "SISMEMBER", "SSCAN",
+    "ZADD", "ZREM", "ZRANGE", "ZRANGEBYSCORE", "ZSCORE", "ZCARD", "ZINCRBY", "ZSCAN", "XADD",
+    "XRANGE", "XLEN", "XREAD", "PUBLISH", "INFO", "DBSIZE", "SELECT", "FLUSHDB", "PING", "CONFIG",
+    "CLIENT", "MEMORY", "OBJECT", "JSON.GET", "JSON.SET",
+]
+
+/// What a suggestion is, for its icon.
+@derive(Copy, Eq)
+pub enum CompletionKind { Keyword, Schema, Table, Column }
+
+@derive(Eq)
+pub struct CompletionItem {
+    /// What the list shows and what is put in the text.
+    pub label: str
+    pub kind: CompletionKind
+    /// The table's schema, or the column's table.
+    pub detail: Option<str> = .None
+}
+
+/// What to offer at a cursor.
+pub struct Completion {
+    /// The bytes of the text a suggestion replaces.
+    pub from: u64
+    pub to: u64
+    pub items: Vec<CompletionItem> = []
+    /// Tables whose columns are wanted and unknown. The caller fetches each one's structure, tells
+    /// `Completions.learn`, and adds them here with `Completion.add_columns`.
+    pub missing: Vec<db.Relation> = []
+    /// What has been typed of the name, in lower case.
+    pub needle: str = ""
+}
+
+@derive(Eq)
+priv enum CpColumns { Fetching, Known(Vec<str>) }
+
+/// One connection's tables, and the columns fetched so far.
+pub struct Completions {
+    pub kind: db.DriverKind
+    pub relations: Vec<db.Relation>
+    /// Each relation's `schema.name` and `name` in lower case.
+    priv keys: Vec<str>
+    priv names: Vec<str>
+    priv columns: std.Map<str, CpColumns>
+}
+
+/// Starts from what the sidebar lists. Make a new one when the list is loaded again: the columns
+/// are dropped with it, since the tables may have changed.
+pub fn Completions.new(kind: db.DriverKind, move relations: Vec<db.Relation>) -> Completions {
+    let keys: Vec<str> = [cp_table_key(r) for r in relations]
+    let names: Vec<str> = [std.text.lower(r.name) for r in relations]
+    Completions { kind, relations, keys, names, columns: std.Map.new() }
+}
+
+/// Keeps a table's columns; an empty list when they couldn't be fetched.
+pub fn Completions.learn(mut c: Completions, r: db.Relation, move columns: Vec<str>) {
+    c.columns.insert(cp_table_key(r), .Known(columns))
+}
+
+/// What to offer with the cursor at byte `offset`.
+pub fn Completions.complete(mut c: Completions, text: str, offset: u64) -> Completion {
+    let at = std.text.floor_char_boundary(text, if offset < text.len() { offset } else { text.len() })
+    let word = cp_word_before(text, at)
+    let out = Completion { from: word.start, to: at, needle: std.text.lower(word.part) }
+    if !c.kind.is_sql() {
+        if c.kind is .Redis && out.needle != "" { cp_push_words(mut out, REDIS_COMMANDS) }
+        return out
+    }
+    let bare = word.qualifier is .None
+    if bare && out.needle == "" { return out }
+
+    if word.qualifier is .Some(q) {
+        // `schema.` lists the schema's tables.
+        for r in c.relations {
+            if r.schema is .Some(s) && std.text.eq_ignore_ascii_case(s, q) && out.wants(r.name) {
+                out.items.push(CompletionItem { label: r.name.clone(), kind: .Table })
+            }
+        }
+    } else {
+        // Right after FROM and its like, a table is wanted.
+        let tables_only = base.among(cp_previous_word(text, word.start), ["FROM", "JOIN", "UPDATE", "INTO", "TABLE"])
+        if !tables_only {
+            cp_push_words(mut out, COMPLETION_KEYWORDS)
+            let seen: std.Map<str, bool> = std.Map.new()
+            for r in c.relations {
+                let .Some(s) = r.schema else { continue }
+                if seen.contains_str(s) { continue }
+                seen.insert(s.clone(), true)
+                if out.wants(s) { out.items.push(CompletionItem { label: s.clone(), kind: .Schema, detail: .Some("schema") }) }
+            }
+        }
+        for r in c.relations {
+            if (!tables_only || r.kind.has_rows()) && out.wants(r.name) {
+                out.items.push(CompletionItem { label: r.name.clone(), kind: .Table, detail: r.schema.clone() })
+            }
+        }
+        if tables_only { return out }
+    }
+
+    // The tables whose columns are wanted: the one before the dot, by name or alias, or every
+    // table the statement reads.
+    let used = tables_in(cp_statement_at(text, at))
+    let wanted: Vec<u64> = []
+    if word.qualifier is .Some(q) {
+        let named = q.clone()
+        for t in used { if t.alias is .Some(a) && std.text.eq_ignore_ascii_case(a, q) { named = t.name.clone(); break } }
+        wanted = c.find(named)
+    } else {
+        for t in used { for i in c.find(t.name) { wanted.push(i) } }
+    }
+    for i in wanted {
+        let r = c.relations[i].clone()
+        let key = c.keys[i].clone()
+        let known: Option<Vec<str>> = .None
+        if c.columns.get_view_str(key) is .Some(state) {
+            if state is .Known(columns) { known = .Some(columns.clone()) }
+        } else {
+            c.columns.insert(key, .Fetching)
+            out.missing.push(r.clone())
+        }
+        if known is .Some(columns) { out.add_columns(r, columns) }
+    }
+    out
+}
+
+/// The relations a name in a statement refers to, as places in `relations`: `schema.table`
+/// exactly, or a bare table name in any schema.
+priv fn Completions.find(c: Completions, name: str) -> Vec<u64> {
+    let wanted = std.text.lower(std.text.trim_matches(name, "\""))
+    let exact: Vec<u64> = [i for i in 0..c.keys.len() if c.keys[i] == wanted]
+    if exact.len() > 0 { return exact }
+    [i for i in 0..c.names.len() if c.names[i] == wanted && c.relations[i].kind.has_rows()]
+}
+
+/// Whether what has been typed is how a name starts, ignoring case.
+priv fn Completion.wants(c: Completion, name: str) -> bool {
+    c.needle == "" || std.text.lower(name).starts_with(c.needle)
+}
+
+/// Offers a table's columns too, those that match what has been typed.
+pub fn Completion.add_columns(mut c: Completion, r: db.Relation, columns: Vec<str>) {
+    for name in columns {
+        if c.wants(name) { c.items.push(CompletionItem { label: name.clone(), kind: .Column, detail: .Some(r.name.clone()) }) }
+    }
+}
+
+priv fn cp_push_words(mut c: Completion, words: [str]) {
+    for w in words { if c.wants(w) { c.items.push(CompletionItem { label: w.clone(), kind: .Keyword }) } }
+}
+
+/// Whether typing `new_text` opens the list: a dot, or the characters of a name.
+pub fn completion_trigger(new_text: str) -> bool {
+    if new_text == "." { return true }
+    for c in new_text.chars() { if !base.is_word(c) { return false } }
+    new_text != ""
+}
+
+/// A name's key in the column cache: `schema.table`, or `table`.
+priv fn cp_table_key(r: db.Relation) -> str {
+    match r.schema { .Some(s) => std.text.lower("$s.${r.name}"), .None => std.text.lower(r.name) }
+}
+
+/// The identifier being typed: `part` after the last dot, what came before the dot, if anything,
+/// and where `part` starts.
+@derive(Eq)
+priv struct CpWord { qualifier: Option<str>, part: str, start: u64 }
+
+priv fn cp_word_before(text: str, at: u64) -> CpWord {
+    let start = at
+    while start > 0 {
+        let prev = std.text.char_start_before(text, start)
+        let c = std.text.decode_char(text, prev).c
+        if !(base.is_word(c) || c == '.' || c == '"') { break }
+        start = prev
+    }
+    let word = base.part(text, start, at)
+    match base.rcut(word, ".") {
+        .Some((q, part)) => CpWord { qualifier: .Some(std.text.trim_matches(q, "\"")), part: std.text.trim_matches(part, "\""), start: at - part.len() }
+        .None => CpWord { qualifier: .None, part: std.text.trim_matches(word, "\""), start }
+    }
+}
+
+/// The word before `at`, in upper case.
+priv fn cp_previous_word(text: str, at: u64) -> str {
+    let end = std.text.rskip_bytes(text, at, { b => std.text.is_ascii_space(b) })
+    let start = std.text.rskip_bytes(text, end, { b => !std.text.is_ascii_space(b) })
+    std.text.ascii_upper_str(base.part(text, start, end))
+}
+
+/// The statement around the cursor: from the `;` before it to the one after.
+priv fn cp_statement_at(text: str, at: u64) -> str {
+    let start = at
+    while start > 0 && text.byte(start - 1) != ';' { start -= 1 }
+    base.part(text, start, std.text.find_byte_in(text, at, text.len(), ';'))
+}
+
+/// A table a statement reads, and the name it goes by there.
+@derive(Eq)
+pub struct TableUse { pub name: str, pub alias: Option<str> }
+
+/// The tables a statement reads, with their aliases: `FROM a x`, `JOIN b AS y`.
+pub fn tables_in(statement: str) -> Vec<TableUse> {
+    let words: Vec<str> = []
+    let b: [u8] = statement
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        while i < b.len() && !(std.text.is_ascii_space(b[i]) || b[i] == ',' || b[i] == '(' || b[i] == ')') { i += 1 }
+        if i > start { words.push(base.part(statement, start, i)) } else { i += 1 }
+    }
+    let found: Vec<TableUse> = []
+    for i in 0..words.len() {
+        if i + 1 >= words.len() || !base.among(std.text.ascii_upper_str(words[i]), ["FROM", "JOIN", "UPDATE", "INTO"]) { continue }
+        let name = words[i + 1].clone()
+        for q in ["\"", "`", "[", "]"] { name = name.replace(q, "") }
+        let alias: Option<str> = .None
+        if i + 2 < words.len() {
+            let next = std.text.ascii_upper_str(words[i + 2])
+            if next == "AS" { if i + 3 < words.len() { alias = .Some(words[i + 3].clone()) } }
+            else if !base.among(next, COMPLETION_KEYWORDS) { alias = .Some(words[i + 2].clone()) }
+        }
+        found.push(TableUse { name, alias })
+    }
+    found
+}
+
+priv fn cp_sample() -> Completions {
+    Completions.new(.Postgres, [
+        db.Relation { schema: .Some("public"), name: "users", kind: .Table }
+        db.Relation { schema: .Some("public"), name: "Orders", kind: .View }
+        db.Relation { schema: .Some("audit"), name: "users", kind: .Table }
+        db.Relation { schema: .Some("audit"), name: "user_log", kind: .Function }
+    ])
+}
+priv fn cp_labels(c: Completion) -> str { std.text.join([i.label.clone() for i in c.items], " ") }
+priv fn cp_end(mut c: Completions, text: str) -> Completion { c.complete(text, text.len()) }

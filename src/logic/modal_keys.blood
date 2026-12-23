@@ -1,0 +1,144 @@
+/// Which key means what in each mode of `modal.blood`: the key bindings of `workspace/modal.rs`.
+namespace logic
+
+/// A key press. `name` is what the key is called: `a`, `4`, `escape`, `left`, `space`, `enter`.
+/// `text` is what it types with its modifiers and keyboard layout, empty when it types nothing.
+@derive(Eq)
+pub struct Key {
+    pub name: str
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub cmd: bool = false
+    pub text: str = ""
+}
+
+/// The key that types this character: `Key.typing("G")`.
+pub fn Key.typing(text: str) -> Key {
+    Key { name: std.text.lower(text), shift: text != std.text.lower(text), text: text.clone() }
+}
+
+/// A key by name that types nothing: `Key.named("escape")`.
+pub fn Key.named(name: str) -> Key { Key { name: name.clone() } }
+
+/// Whether it is this key, without modifiers.
+pub fn Key.is_plain(k: Key, name: str) -> bool { k.name == name && !k.ctrl && !k.shift && !k.alt && !k.cmd }
+
+/// Whether a widget would change its text for it.
+pub fn Key.types(k: Key) -> bool {
+    if k.ctrl || k.alt || k.cmd { return false }
+    k.text != "" || base.among(k.name, ["enter", "backspace", "delete", "tab", "space"]) || md_key_char(k) != NO_CHAR
+}
+
+/// What Shift makes of a key on a US keyboard, for keys that come without their text.
+priv const MD_UNSHIFTED: str = "`1234567890-=[]\\;',./"
+priv const MD_SHIFTED: str = "~!@#$%^&*()_+{}|:\"<>?"
+
+/// The character a key types, `NO_CHAR` when it types none.
+priv fn md_key_char(k: Key) -> u32 {
+    if k.ctrl || k.cmd { return NO_CHAR }
+    if k.name == "space" { return 32 }
+    // With Alt some layouts type another character, and the bindings mean the key.
+    if !k.alt && k.text != "" {
+        let c = char_at(k.text, 0)
+        return if next_char(k.text, 0) == k.text.len() && c >= 32 && c != 127 { c } else { NO_CHAR }
+    }
+    let c = char_at(k.name, 0)
+    if c == NO_CHAR || next_char(k.name, 0) != k.name.len() { return NO_CHAR }
+    if !k.shift || c >= 128 { return c }
+    let i = std.bytes.find_byte(MD_UNSHIFTED, 0, MD_UNSHIFTED.len(), c.to_u8())
+    if i < MD_UNSHIFTED.len() { MD_SHIFTED.byte(i).to_u32() } else { std.text.ascii_upper(c.to_u8()).to_u32() }
+}
+
+/// Whether the next printable key is a character for the command, not a command.
+priv fn md_wants_char(p: MdPending) -> bool {
+    match p {
+        .Object { .. } | .Find { .. } | .Replace | .Go { .. } | .Match => true
+        .None | .Operator { .. } => false
+    }
+}
+
+/// The command a key means now, `None` for keys the current mode doesn't bind.
+priv fn md_command(m: Editor, k: Key) -> Option<MdCmd> {
+    if k.is_plain("escape") { return .Some(.Escape) }
+    if m.mode is .Insert { return .None }
+    let c = md_key_char(k)
+    if md_wants_char(m.pending) { return if c == NO_CHAR || k.alt { .None } else { .Some(.Char { c }) } }
+    if k.ctrl && !k.shift && !k.alt && !k.cmd && k.name == "r" { return .Some(.Undo { redo: true }) }
+    if k.is_plain("left") { return md_go(.Left) }
+    if k.is_plain("down") { return md_go(.Down) }
+    if k.is_plain("up") { return md_go(.Up) }
+    if k.is_plain("right") { return md_go(.Right) }
+    if c >= 128 { return .None }
+    let b: u8 = c.to_u8()
+    if k.alt {
+        if b == '.' { return .Some(.RepeatFind { reverse: false }) }
+        if b == '`' { return .Some(.Operator { op: .Upper }) }
+        return .None
+    }
+    let vim = m.keys is .Vim
+    if b >= '0' && b <= '9' { return .Some(.Digit { d: (b - '0').to_u64() }) }
+    match b {
+        'i' => .Some(.Insert { kind: .Before })
+        'a' => .Some(.Insert { kind: .After })
+        'I' => .Some(.Insert { kind: .LineStart })
+        'A' => .Some(.Insert { kind: .LineEnd })
+        'o' => .Some(.Insert { kind: .OpenBelow })
+        'O' => .Some(.Insert { kind: .OpenAbove })
+        'h' => md_go(.Left)
+        'j' => md_go(.Down)
+        'k' => md_go(.Up)
+        'l' => md_go(.Right)
+        'w' => md_go(.WordForward)
+        'b' => md_go(.WordBack)
+        'e' => md_go(.WordEnd)
+        'W' => md_go(.BigWordForward)
+        'B' => md_go(.BigWordBack)
+        'E' => md_go(.BigWordEnd)
+        '$' => md_go(.LineEnd)
+        '^' => md_go(.FirstNonBlank)
+        '{' => md_go(.ParagraphBack)
+        '}' => md_go(.ParagraphForward)
+        'G' => md_go(.DocEnd)
+        'n' => md_go(.SearchNext)
+        'N' => md_go(.SearchPrev)
+        'g' => .Some(.Go)
+        // Keys whose meaning differs between the two grammars.
+        '%' => if vim { md_go(.MatchBracket) } else { .Some(.SelectAll) }
+        ';' => .Some(if vim { .RepeatFind { reverse: false } } else { .Collapse })
+        ',' => .Some(.RepeatFind { reverse: true })
+        'm' => .Some(.Match)
+        'f' => .Some(.FindPrefix { kind: .Forward })
+        'F' => .Some(.FindPrefix { kind: .Back })
+        't' => .Some(.FindPrefix { kind: .TillForward })
+        'T' => .Some(.FindPrefix { kind: .TillBack })
+        'x' => .Some(.DeleteChar { back: false })
+        'X' => .Some(.DeleteChar { back: true })
+        'd' => .Some(.Operator { op: .Delete })
+        'y' => .Some(.Operator { op: .Yank })
+        'c' => .Some(.Operator { op: .Change })
+        'D' => .Some(.OperatorToEnd { op: .Delete })
+        'C' => .Some(.OperatorToEnd { op: .Change })
+        'r' => .Some(.ReplacePrefix)
+        '~' => .Some(.Operator { op: .Toggle })
+        '`' => .Some(.Operator { op: .Lower })
+        'J' => .Some(.Join)
+        '>' => .Some(.Operator { op: .Indent })
+        '<' => .Some(.Operator { op: .Outdent })
+        'p' => .Some(.Paste { before: false })
+        'P' => .Some(.Paste { before: true })
+        'u' => .Some(.Undo { redo: false })
+        'U' => .Some(.Undo { redo: true })
+        'v' => .Some(.Visual { linewise: false })
+        'V' => .Some(.Visual { linewise: true })
+        '/' => .Some(.Search { forward: true })
+        '?' => .Some(.Search { forward: false })
+        ':' => .Some(.CommandLine)
+        '*' => .Some(.SearchWord { forward: true })
+        '#' => .Some(.SearchWord { forward: false })
+        '.' => .Some(.Repeat)
+        _ => .None
+    }
+}
+
+priv fn md_go(motion: Motion) -> Option<MdCmd> { .Some(.Move { motion }) }

@@ -1,0 +1,112 @@
+/// Menus: a list of things to do at a point of the window, for the pointer and the keyboard.
+/// The screen keeps a `Menu` while one is open, draws it from its `over`, and asks `Menu.on` what
+/// was picked.
+namespace look
+
+pub struct Item {
+    pub label: str
+    pub icon: str = ""
+    /// The shortcut, at the right.
+    pub hint: str = ""
+    pub off: bool = false
+    /// Draws a line above it.
+    pub line: bool = false
+    /// The heading of those under it, which can't be picked.
+    pub head: bool = false
+}
+
+fn Item.works(i: Item) -> bool { !i.off && !i.head }
+
+pub struct Menu {
+    pub x: f32
+    pub y: f32
+    /// `x` is where its right side goes.
+    pub right: bool = false
+    pub items: Vec<Item>
+    pub at: Option<u64> = .None
+}
+
+pub enum MenuMsg { Point { at: Option<u64> }, Step { down: bool }, Take, Pick { ix: u64 }, Shut }
+pub enum Picked { Nothing, Item { ix: u64 }, Shut }
+
+pub fn Menu.on(mut m: Menu, msg: MenuMsg) -> Picked {
+    match msg {
+        .Point { at } => { m.at = at; .Nothing }
+        .Step { down } => {
+            let n = m.items.len()
+            let i = m.at ?? (if down { n - 1 } else { 0 })
+            for _ in 0..n {
+                i = if down { (i + 1) % n } else { (i + n - 1) % n }
+                if m.items[i].works() { m.at = .Some(i); break }
+            }
+            .Nothing
+        }
+        .Take => if m.at is .Some(ix) { .Item { ix } } else { .Nothing }
+        .Pick { ix } => if m.items[ix].works() { .Item { ix } } else { .Nothing }
+        .Shut => .Shut
+    }
+}
+
+pub fn Look.menu<Msg>(l: Look, mut v: ui.View<Msg>, key: str, m: Menu, send: |move MenuMsg| -> Msg) {
+    let t = l.t
+    let font = ui.Font.sized(l.sm(), FACE_UI)
+    let icons = false
+    let (words, hints, lines): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let heads: f32 = 0.0
+    for i in m.items {
+        if !i.icon.is_empty() { icons = true }
+        if i.line { lines += 1.0 }
+        if i.head { heads += 1.0 }
+        words = std.f32.max(words, v.measure_text(i.label, font))
+        if !i.hint.is_empty() { hints = std.f32.max(hints, v.measure_text(i.hint, font) + 24.0) }
+    }
+    let row = l.sm() * 1.86
+    let low = l.sm() * 1.3
+    let w = std.f32.max(128.0, std.f32.min(500.0, words + hints + (if icons { 20.0 } else { 0.0 }) + 26.0))
+    let h = 10.0 + row * m.items.len().to_f32() + 2.0 * (m.items.len().to_f32() - 1.0) + 8.0 * lines - (row - low) * heads
+    let size = v.vp()
+    let left = std.f32.max(8.0, std.f32.min(if m.right { m.x - w } else { m.x }, size.w - w - 8.0))
+    let top = std.f32.max(8.0, std.f32.min(m.y, size.h - h - 8.0))
+    let over = v.style(ui.Style { overlay: true })
+    v.stack(key, ui.Box { h: .Fill, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, send(.Shut))
+        v.key(.Down, ui.Mods {}, send(.Step { down: true }))
+        v.key(.Up, ui.Mods {}, send(.Step { down: false }))
+        v.key(.Enter, ui.Mods {}, send(.Take))
+        v.rect("outside", ui.Box.fill())
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(send(.Shut)) } else { .Take } }
+        let place = v.style(ui.Style { pad: ui.Insets { left, top } })
+        v.col("place", ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+            let pane = v.style(ui.Style { pad: ui.Insets.all(4.0), ..l.float() })
+            v.col("pane", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 2.0, style: pane }) { mut v =>
+                v.describe(ui.EXPANDED, "menu")
+                for i in 0..m.items.len() {
+                    let it = m.items[i]
+                    if it.line {
+                        let rule = v.style(ui.Style { bg: .Some(tint(t.border)) })
+                        v.col_at("line", i, ui.Box { h: .Fixed(6.0), justify: .Center }) { mut v => v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule }) }
+                    }
+                    let on = it.works() && m.at == .Some(i)
+                    let style = v.style(ui.Style { radius: t.radius, pad: ui.Insets.xy(8.0, 0.0), bg: if on { .Some(tint(t.accent)) } else { .None } })
+                    let fg = if !it.works() { t.muted_foreground } else if on { t.accent_foreground } else { t.popover_foreground }
+                    v.row_ix(i, ui.Box { h: .Fixed(if it.head { low } else { row }), gap: 8.0, align: .Center, style }) { mut v =>
+                        if icons {
+                            if it.icon.is_empty() { v.rect("icon", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0) }) } else { l.icon(mut v, "icon", it.icon, l.rem * 0.75, fg) }
+                        }
+                        v.text("label", it.label, v.style(ink(fg, l.sm())))
+                        if !it.hint.is_empty() { v.space(); v.text("hint", it.hint, v.style(ink(t.muted_foreground, l.sm()))) }
+                    }
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { button: .Left, .. } => .Take
+                            .Up { .. } => .Send(send(.Pick { ix: i }))
+                            .Move => if on { .Take } else { .Send(send(.Point { at: .Some(i) })) }
+                            .Leave => .Send(send(.Point { at: .None }))
+                            _ => .Take
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

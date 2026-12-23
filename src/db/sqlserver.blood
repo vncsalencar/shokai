@@ -1,0 +1,1048 @@
+/// Microsoft SQL Server and Azure SQL.
+///
+/// What the user runs goes as plain batches, split at `GO` lines; the driver's own statements go
+/// through `sp_executesql`, with parameters. The protocol is in `sqlserver_tds.blood`, and how
+/// values read as text in `sqlserver_values.blood`.
+namespace db
+
+pub struct SqlServer {
+    priv tds: Tds = Tds {}
+    priv name: str = ""
+    priv read_only: bool = false
+}
+
+// ---- Connection strings -------------------------------------------------------------------------
+
+/// `sqlserver://` and `mssql://` URLs (SQLAlchemy's `mssql+pyodbc://` too), JDBC's and Prisma's
+/// `sqlserver://host:1433;database=…;user=…`, ADO.NET and ODBC connection strings
+/// (`Server=tcp:host,1433;Database=…`), and a bare `host\instance`.
+pub fn parse_sqlserver(text: str) -> Option<ConnectParams> fails { base.Fault } {
+    if base.cut(text, "://") is .Some((name, rest)) {
+        let scheme = std.text.ascii_lower_str(name)
+        if !base.among(scheme, ["sqlserver", "mssql", "sqlsrv"]) && !scheme.starts_with("mssql+") { return .None }
+        return .Some(ms_parse_url(rest)?)
+    }
+    if ms_is_connection_string(text) {
+        let p = ConnectParams.new(.SqlServer)
+        ms_apply(mut p, ms_pairs(text)?)?
+        return .Some(p)
+    }
+    ms_bare_instance(text)
+}
+
+priv fn ms_parse_url(rest: str) -> ConnectParams fails { base.Fault } {
+    // JDBC and Prisma put properties after `;` rather than in a query.
+    if rest.contains(";") && !(base.cut(rest, ";") ?? ("", "")).0.contains("?") { return ms_parse_jdbc(rest)? }
+    let parts = split_url(rest)?
+    let p = ConnectParams.new(.SqlServer)
+    parts.apply(mut p)
+    // `host\instance` in the authority, with the backslash as it is or percent-encoded.
+    if base.cut(p.host, "\\") is .Some((host, instance)) {
+        p.host = ms_local(host)
+        p.set_option("instance", instance)
+        if parts.hosts.len() == 0 || parts.hosts[0].port is .None { p.port = .None }
+    }
+    parts.apply_tls(mut p)
+    ms_apply(mut p, parts.query)?
+    p
+}
+
+/// `host[\instance][:port];property=value;…`, after `sqlserver://`.
+priv fn ms_parse_jdbc(rest: str) -> ConnectParams fails { base.Fault } {
+    let p = ConnectParams.new(.SqlServer)
+    let (server, properties) = base.cut(rest, ";") ?? (rest.clone(), "")
+    if server.trim() != "" {
+        let address = server.clone()
+        let named = false
+        if base.cut(server, "\\") is .Some((host, after)) {
+            // The port may follow the instance: `host\inst:1433`.
+            let (instance, port) = base.cut(after, ":") ?? (after.clone(), "")
+            address = "$host:$port"
+            named = true
+            if instance != "" { p.set_option("instance", instance) }
+        }
+        let (host, port) = split_host_port(address.trim().trim_matches(":"))?
+        p.host = ms_local(host)
+        p.port = if port is .None && !named { .Some(1433) } else { port }
+    }
+    ms_apply(mut p, ms_pairs(properties)?)?
+    p
+}
+
+/// `.` and `(local)` are this machine.
+priv fn ms_local(host: str) -> str { if host == "" || host == "." || host == "(local)" { "localhost" } else { host.clone() } }
+
+/// Settings from a URL's query, JDBC's properties or a connection string.
+priv fn ms_apply(mut p: ConnectParams, pairs: Vec<Setting>) fails { base.Fault } {
+    // TLS is decided once every key has been read, since `TrustServerCertificate` changes what
+    // `Encrypt` means.
+    let encrypt = ""
+    let trust = false
+    for pair in pairs {
+        let value = pair.value.trim()
+        let key = ms_key(pair.key)
+        if key == "encrypt" { encrypt = std.text.ascii_lower_str(value) }
+        else if key == "trustservercertificate" || key == "trustservercert" { trust = base.among(std.text.ascii_lower_str(value), ["true", "yes", "1"]) }
+        else { ms_apply_key(mut p, key, value)? }
+    }
+    match encrypt {
+        // Unencrypted in the Microsoft drivers still means TLS for the login when the server has
+        // it; trying TLS without checks is the nearest mode.
+        "false" | "no" | "optional" | "0" => p.ssl = .Prefer
+        "true" | "yes" | "mandatory" | "1" => p.ssl = if trust { .Require } else { .VerifyFull }
+        // TDS 8 always checks the certificate.
+        "strict" => {
+            p.ssl = .VerifyFull
+            p.set_option("encrypt", "strict")
+        }
+        _ => {}
+    }
+}
+
+/// Names ignore case, spaces and underscores, so `User ID`, `UID`, `user` and `userName` all land
+/// on the user.
+priv fn ms_key(key: str) -> str {
+    let out = std.text.ascii_lower_str(key)
+    for skip in [" ", "\t", "\r", "\n", "_", "-"] { out = out.replace(skip, "") }
+    out
+}
+
+priv fn ms_port(text: str) -> u16 fails { base.Fault } {
+    let n = base.parse_u64(text.trim()) ?? 65_536
+    if n > 65_535 { fail base.Fault { msg: "not a port number: $text" } }
+    n.to_u16()
+}
+
+priv fn ms_apply_key(mut p: ConnectParams, key: str, value: str) fails { base.Fault } {
+    match key {
+        "server" | "datasource" | "address" | "addr" | "networkaddress" | "servername" => ms_apply_server(mut p, value)?
+        "port" | "portnumber" => p.port = .Some(ms_port(value)?)
+        "instance" | "instancename" => if value != "" { p.set_option("instance", value) }
+        "database" | "initialcatalog" | "databasename" | "db" => p.database = value.clone()
+        "userid" | "uid" | "user" | "username" => p.user = value.clone()
+        "password" | "pwd" => p.password = value.clone()
+        "sslmode" => if SslMode.from_name(value) is .Some(mode) { p.ssl = mode }
+        "connecttimeout" | "connectiontimeout" | "logintimeout" | "timeout" => {
+            p.set_option("connect_timeout", value.trim_bytes({ b => b == 's' }).trim())
+        }
+        "applicationintent" => if base.same_ignoring_case(value, "readonly") { p.read_only = true }
+        "applicationname" | "app" => p.set_option("application_name", value)
+        _ => {}
+    }
+}
+
+/// `tcp:host,1433`, `host\instance`, `host\instance,1433`, `host:1433`, `(local)` or `.`.
+priv fn ms_apply_server(mut p: ConnectParams, text: str) fails { base.Fault } {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.starts_with("np:") || lower.starts_with("lpc:") || lower.starts_with("(localdb)") {
+        fail base.Fault { msg: "only TCP connections are supported, not named pipes or shared memory: $text" }
+    }
+    let address = if lower.starts_with("tcp:") { base.tail(text, 4) } else { text.clone() }
+    let given: Option<u16> = .None
+    if base.rcut(address, ",") is .Some((before, port)) {
+        given = .Some(ms_port(port)?)
+        address = before.clone()
+    }
+    let instance = ""
+    if base.cut(address, "\\") is .Some((before, after)) {
+        instance = after.clone()
+        address = before.clone()
+    }
+    let (host, port) = split_host_port(address.trim())?
+    p.host = ms_local(host)
+    p.port = if given is .Some(_) { given } else { port }
+    if instance != "" {
+        // The instance's port comes from SQL Browser unless one is given.
+        p.set_option("instance", instance)
+    } else if p.port is .None {
+        p.port = .Some(1433)
+    }
+}
+
+/// Whether this reads as `Server=…;Database=…`, rather than a file path or another engine's
+/// key-value string. Only the keys are looked at, so a string with a mistake in it is still read
+/// here and the mistake reported.
+priv fn ms_is_connection_string(text: str) -> bool {
+    for part in text.split(";") {
+        let .Some((name, _)) = base.cut(part, "=") else { continue }
+        let key = std.text.ascii_lower_str(name).replace(" ", "")
+        if base.among(key, ["server", "datasource", "address", "addr", "networkaddress", "driver"]) { return true }
+    }
+    false
+}
+
+/// `key=value;key=value`, where a value can be quoted with `'` or `"`, or braced as ODBC and JDBC
+/// do (`Pwd={a;b}`); a doubled closing character stands for itself.
+priv fn ms_pairs(text: str) -> Vec<Setting> fails { base.Fault } {
+    let out: Vec<Setting> = []
+    let n = text.len()
+    let i: u64 = 0
+    loop {
+        while i < n && (std.text.is_ascii_space(text.byte(i)) || text.byte(i) == ';') { i += 1 }
+        if i >= n { return out }
+        let start = i
+        while i < n && text.byte(i) != '=' && text.byte(i) != ';' { i += 1 }
+        let key = base.part(text, start, i).trim()
+        if i >= n || text.byte(i) != '=' { fail base.Fault { msg: "expected key=value, found $key" } }
+        i += 1
+        while i < n && text.byte(i) == ' ' { i += 1 }
+        let first: u8 = if i < n { text.byte(i) } else { 0 }
+        let close: u8 = if first == '{' { '}' } else if first == '\'' || first == '"' { first } else { 0 }
+        let value: Vec<u8> = []
+        if close != 0 {
+            i += 1
+            loop {
+                if i >= n { fail base.Fault { msg: "unclosed quote in the value of $key" } }
+                let b: u8 = text.byte(i)
+                i += 1
+                if b == close {
+                    if i >= n || text.byte(i) != close { break }
+                    i += 1
+                }
+                value.push(b)
+            }
+            while i < n && text.byte(i) != ';' { i += 1 }
+        } else {
+            while i < n && text.byte(i) != ';' { value.push(text.byte(i)); i += 1 }
+        }
+        out.push(Setting { key, value: std.text.from_utf8_lossy(value).trim_end() })
+    }
+}
+
+/// `host\INSTANCE`, or `host\INSTANCE,1433`: what SSMS takes as a server name. Paths have dots,
+/// slashes or drive letters, which this doesn't allow.
+priv fn ms_bare_instance(text: str) -> Option<ConnectParams> {
+    let (host, rest) = base.cut(text, "\\")?
+    let instance = rest.clone()
+    let p = ConnectParams.new(.SqlServer)
+    p.port = .None
+    if base.cut(rest, ",") is .Some((before, port)) {
+        instance = before.clone()
+        p.port = .Some((try ms_port(port)).ok()?)
+    }
+    let odd_host = host.find_byte_from(0, { b => !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' && b != '(' && b != ')' })
+    let odd_name = instance.find_byte_from(0, { b => !std.text.is_ascii_alnum(b) && b != '_' && b != '$' && b != '#' })
+    if host == "" || instance == "" || odd_host is .Some(_) || odd_name is .Some(_) { return .None }
+    p.host = ms_local(host)
+    p.set_option("instance", instance)
+    .Some(p)
+}
+
+// ---- Connecting ---------------------------------------------------------------------------------
+
+/// Where to connect: the host, and the port or the named instance to ask SQL Browser about.
+priv struct MsAddress { host: str, port: u16, instance: str = "", browse: bool = false }
+
+priv fn ms_address(p: ConnectParams) -> MsAddress {
+    let (first, port) = p.first_host()
+    let (host, named) = base.cut(first, "\\") ?? (first.clone(), "")
+    let instance = if named != "" { named } else { (p.option("instance") ?? "").trim() }
+    // A named instance listens wherever SQL Browser says, unless a port other than the default
+    // one is given. Through a tunnel, which carries one port and no UDP, the given port is all
+    // there is.
+    let browse = instance != "" && p.tls_host == "" && (port ?? 1433) == 1433
+    MsAddress { host: ms_local(host), port: port ?? 1433, instance, browse }
+}
+
+/// Asks SQL Browser which port an instance listens on.
+priv fn ms_browse(a: MsAddress) -> u16 needs { base.C } fails { base.Fault } {
+    let what = "couldn't find instance ${a.instance} through SQL Browser (UDP 1434) on ${a.host}"
+    let ask: Vec<u8> = [4]
+    ask.push_str(a.instance)
+    let answer = Vec.zeroed_u8(4096)
+    let len = base.C.datagram(a.host, 1434, ask, 1000, mut answer.slice_mut(0, 4096))
+    if len < 0 { fail base.c_fault().context(what) }
+    match ms_browser_port(answer.view_range(0, len.to_u64())) {
+        .Some(port) => port
+        .None => fail base.Fault { msg: "$what: it doesn't say which TCP port the instance listens on" }
+    }
+}
+
+/// The port in SQL Browser's answer: three bytes, then `ServerName;HOST;…;tcp;1433;;`.
+priv fn ms_browser_port(answer: [u8]) -> Option<u16> {
+    if answer.len() < 3 { return .None }
+    let (_, after) = base.rcut(std.text.from_utf8_lossy(answer[3..]), "tcp;")?
+    let port = base.parse_u64(after.split(";")[0])?
+    if port > 0 && port < 65_536 { .Some(port.to_u16()) } else { .None }
+}
+
+/// How an attempt to connect encrypts.
+@derive(Copy, Eq)
+priv enum MsEncrypt {
+    Off
+    /// TLS if the server has it.
+    Try
+    Required
+    /// TDS 8: TLS before anything else.
+    Strict
+}
+
+/// One attempt: TCP, encryption as agreed with the server, and the login. The server may answer
+/// the login with another host to go to, in `route`.
+priv fn ms_attempt(p: ConnectParams, a: MsAddress, encrypt: MsEncrypt, deadline: u64) -> Tds needs { base.C } fails { base.Fault } {
+    let port = if a.browse { ms_browse(a)? } else { a.port }
+    let now = base.C.now_us()
+    let left = if deadline > now { ((deadline - now) / 1000 + 1).to_i32() } else { 1 }
+    let t = Tds { net: base.Net.open(a.host, port, "", left)?, deadline }
+    match (try ms_greet(mut t, p, a, encrypt)) {
+        .Ok(_) => t
+        .Err(e) => {
+            t.net.close()
+            fail e.clone()
+        }
+    }
+}
+
+priv fn ms_greet(mut t: Tds, p: ConnectParams, a: MsAddress, encrypt: MsEncrypt) needs { base.C } fails { base.Fault } {
+    if encrypt is .Strict { ms_tls(t, p, a, 2)? }
+    t.send(TDS_PRELOGIN, tds_prelogin(match encrypt { .Off => TDS_PLAIN, .Strict => TDS_STRICT, _ => TDS_ENCRYPT }))?
+    match (try t.whole()) {
+        .Ok(_) => {}
+        .Err(e) => fail e.context("the server closed the connection; is this SQL Server?")
+    }
+    let offered = tds_offered(t.buf)
+    let has_tls = offered != TDS_PLAIN
+    match encrypt {
+        // Either answer to a client without TLS means the server wants it.
+        .Off => if offered == TDS_ENCRYPT || offered == TDS_STRICT {
+            fail base.Fault { msg: "the server requires encryption; choose an SSL mode other than Off" }
+        }
+        .Try => if has_tls { ms_tls(t, p, a, 1)? }
+        .Required => {
+            if !has_tls { fail base.Fault { msg: "the server doesn't support encryption" } }
+            ms_tls(t, p, a, 1)?
+        }
+        .Strict => {}
+    }
+    let client = base.c_text { mut out => base.C.hostname(mut out) }
+    // The login names the server it is for, which Azure SQL's gateway uses to find the database.
+    let server = if p.tls_host != "" { p.tls_host.clone() } else { a.host.clone() }
+    t.run(TDS_LOGIN, tds_login(p, client, server), WHOLE, false) { move _ => true }?
+}
+
+/// Starts TLS inside the server's packets (1), or before them (2).
+priv fn ms_tls(t: Tds, p: ConnectParams, a: MsAddress, how: i32) needs { base.C } fails { base.Fault } {
+    t.hurry()?
+    // Through a tunnel, the certificate is checked against the server's own name.
+    let name = if p.tls_host != "" { p.tls_host.clone() } else { a.host.clone() }
+    let mode: i32 = match p.ssl { .VerifyFull => 3, .VerifyCa => 2, _ => 1 }
+    if base.C.net_tls(t.net.id, mode, how, name, p.tls.ca, p.tls.cert, p.tls.key) == 0 { fail base.c_fault() }
+}
+
+priv fn ms_connect(p: ConnectParams, deadline: u64) -> Tds needs { base.C } fails { base.Fault } {
+    let a = ms_address(p)
+    let strict = base.same_ignoring_case(p.option("encrypt") ?? "", "strict")
+    let encrypt: MsEncrypt = if strict { .Strict } else { match p.ssl { .Disable => .Off, .Prefer => .Try, _ => .Required } }
+    // Azure SQL may send the login on to another host; follow it a few times.
+    for _ in 0..3 {
+        let t = Tds {}
+        match (try ms_attempt(p, a, encrypt, deadline)) {
+            .Ok(found) => t = found
+            .Err(e) => {
+                // Prefer means a plain connection when TLS can't be had, such as when the server
+                // only offers ciphers nobody should use.
+                if !(encrypt is .Try) || !e.msg.starts_with("TLS with the server failed") { fail e.clone() }
+                match (try ms_attempt(p, a, .Off, deadline)) { .Ok(plain) => t = plain, .Err(_) => fail e.clone() }
+            }
+        }
+        let .Some(route) = t.route else { return t }
+        t.net.close()
+        let port: u16 = route.port ?? 1433
+        if p.tls_host != "" {
+            fail base.Fault { msg: "the server redirects to ${route.name}:$port, which an SSH tunnel can't follow" }
+        }
+        a = MsAddress { host: route.name.clone(), port }
+    }
+    fail base.Fault { msg: "the server redirected the connection too many times" }
+}
+
+pub fn SqlServer.open(p: ConnectParams) -> SqlServer needs { base.C } fails { base.Fault } {
+    let limit = p.connect_timeout_ms()
+    let deadline = base.C.now_us() + limit.to_u64() * 1000
+    let d = SqlServer { read_only: p.read_only }
+    match (try ms_connect(p, deadline)) {
+        .Ok(t) => d.tds = t
+        .Err(e) => {
+            let late = base.C.now_us() >= deadline
+            let why = if late { base.Fault { msg: "timed out after ${limit / 1000} seconds" } } else { e.clone() }
+            fail why.context("could not connect")
+        }
+    }
+    // A statement takes as long as it takes, and is cancelled by the user.
+    d.tds.deadline = 0
+    base.C.net_timeout(d.tds.net.id, 0)
+    let database = p.database.clone()
+    match (try d.ask("SELECT DB_NAME()", [])) {
+        .Ok(sets) => if ms_first(sets) is .Some(found) { database = found.clone() }
+        .Err(e) => { d.close(); fail e.clone() }
+    }
+    let a = ms_address(p)
+    let host = if p.tls_host != "" { p.tls_host.clone() } else { a.host.clone() }
+    if a.instance != "" { host = "$host\\${a.instance}" }
+    d.name = "$database @ $host"
+    d
+}
+
+pub fn SqlServer.close(mut d: SqlServer) needs { base.C } { d.tds.net.close() }
+pub fn SqlServer.describe(d: SqlServer) -> str { d.name.clone() }
+
+/// Interrupts the connection's own thread, which then asks the server to stop: nobody else may
+/// write to the socket.
+pub fn SqlServer.canceller(d: SqlServer) -> Canceller { Canceller { kind: .SqlServer, id: d.tds.net.id } }
+pub fn cancel_sqlserver(c: Canceller) needs { base.C } fails { base.Fault } { let _ = base.C.net_interrupt(c.id) }
+
+// ---- Running ------------------------------------------------------------------------------------
+
+/// Runs a statement of the driver's own, with parameters sent as text. The rows of each result
+/// set.
+priv fn SqlServer.ask(mut d: SqlServer, sql: str, params: Vec<Option<str>>) -> Vec<Vec<Row>> needs { base.C } fails { base.Fault } {
+    let sets: Vec<Vec<Row>> = []
+    let call = d.tds.call(sql, params)
+    d.tds.run(TDS_RPC, call, WHOLE, false) { move ev =>
+        match move ev {
+            .Columns(_) => sets.push([])
+            .Row(row) => {
+                let last = sets.len() - 1
+                sets[last].push(row)
+            }
+            .Affected(_) => {}
+        }
+        true
+    }?
+    sets
+}
+
+/// The rows of a question about one table or other object, named by `@P1`.
+priv fn SqlServer.about(mut d: SqlServer, sql: str, name: str) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    let sets = d.ask(sql, [.Some(name.clone())])?
+    if sets.len() > 0 { sets[0].clone() } else { [] }
+}
+
+/// The first column of the first row.
+priv fn ms_first(sets: Vec<Vec<Row>>) -> Option<str> {
+    if sets.len() == 0 || sets[0].len() == 0 { return .None }
+    sets[0][0].value(0)
+}
+
+/// Splits at `GO` lines and runs each batch in turn, as sqlcmd and SSMS do.
+pub fn SqlServer.stream(mut d: SqlServer, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    if d.read_only && sqlserver_writes(text) {
+        fail base.Fault { msg: "this connection is read-only, and this would write" }
+    }
+    for batch in ms_batches(text) { d.run_batch(batch, cell, emit)? }
+}
+
+/// The column the count after a changing statement comes back in.
+priv const MS_ROWCOUNT: str = "__shokai_rowcount"
+
+priv fn SqlServer.run_batch(mut d: SqlServer, batch: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    // Reads can be stopped once no more rows are wanted; a batch that writes is read to its end
+    // so every statement in it runs.
+    let can_stop = !sqlserver_writes(batch)
+    // The counts the protocol reports include those of triggers, so a statement that changes
+    // rows is followed by a query for its own.
+    let counted = base.among(ms_first_word(batch), ["INSERT", "UPDATE", "DELETE", "MERGE"])
+    let sql = if counted { "${batch.trim_end()}\nSELECT @@ROWCOUNT AS [$MS_ROWCOUNT]" } else { batch.clone() }
+    let counting = false
+    base.C.net_calm(d.tds.net.id)
+    d.tds.in_flight = true
+    let request = d.tds.batch(sql)
+    let ran = try d.tds.run(TDS_BATCH, request, cell, can_stop) { move ev =>
+        match move ev {
+            .Columns(names) => {
+                counting = counted && names.len() == 1 && names[0] == MS_ROWCOUNT
+                if counting { true } else { emit(.Columns(names)) }
+            }
+            .Row(row) => {
+                if counting { emit(.Affected(base.parse_u64(row.text(0)) ?? 0)) } else { emit(.Row(row)) }
+            }
+            .Affected(n) => emit(.Affected(n))
+        }
+    }
+    d.tds.in_flight = false
+    match ran { .Ok(_) => {}, .Err(e) => fail e.clone() }
+}
+
+// ---- What is there ------------------------------------------------------------------------------
+
+/// Tables, views, sequences, procedures, functions and triggers the user can see, `dbo` first.
+pub fn SqlServer.relations(mut d: SqlServer) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    let sets = d.ask("""
+        SELECT s.name, o.name, RTRIM(o.type)
+        FROM sys.objects o
+        JOIN sys.schemas s ON s.schema_id = o.schema_id
+        WHERE o.type IN ('U', 'V', 'SO', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT', 'TR')
+          AND o.is_ms_shipped = 0
+        ORDER BY CASE s.name WHEN 'dbo' THEN 0 ELSE 1 END, s.name, o.name
+        """, [])?
+    let out: Vec<Relation> = []
+    for rows in sets {
+        for r in rows {
+            out.push(Relation {
+                schema: .Some(r.text(0))
+                name: r.text(1)
+                kind: match r.text(2) {
+                    "V" => .View
+                    "SO" => .Sequence
+                    "P" | "PC" => .Procedure
+                    "TR" => .Trigger
+                    "U" => .Table
+                    _ => .Function
+                }
+            })
+        }
+    }
+    out
+}
+
+/// Databases that are online and that this login can open.
+pub fn SqlServer.databases(mut d: SqlServer) -> Vec<str> needs { base.C } fails { base.Fault } {
+    let sets = d.ask("""
+        SELECT name FROM sys.databases
+        WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND name NOT IN ('model', 'tempdb')
+        ORDER BY name
+        """, [])?
+    let out: Vec<str> = []
+    for rows in sets { for r in rows { out.push(r.text(0)) } }
+    out
+}
+
+/// A column's type as it's declared: `nvarchar(50)`, `decimal(10, 2)`.
+priv const MS_TYPE_NAME: str = """
+    CASE
+    WHEN t.is_user_defined = 1 THEN t.name
+    WHEN t.name IN ('varchar', 'char', 'varbinary', 'binary')
+        THEN t.name + '(' + CASE WHEN c.max_length = -1 THEN 'max'
+                                 ELSE CAST(c.max_length AS varchar(10)) END + ')'
+    WHEN t.name IN ('nvarchar', 'nchar')
+        THEN t.name + '(' + CASE WHEN c.max_length = -1 THEN 'max'
+                                 ELSE CAST(c.max_length / 2 AS varchar(10)) END + ')'
+    WHEN t.name IN ('decimal', 'numeric')
+        THEN t.name + '(' + CAST(c.precision AS varchar(10)) + ', ' + CAST(c.scale AS varchar(10)) + ')'
+    WHEN t.name IN ('datetime2', 'time', 'datetimeoffset')
+        THEN t.name + '(' + CAST(c.scale AS varchar(10)) + ')'
+    ELSE t.name END
+    """
+
+/// The tables that say how a column is filled, joined for both questions about columns.
+priv const MS_COLUMN_TABLES: str = """
+    FROM sys.columns c
+    JOIN sys.types t ON t.user_type_id = c.user_type_id
+    LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+    LEFT JOIN sys.identity_columns ic
+           ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+    LEFT JOIN sys.computed_columns cc
+           ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+    WHERE c.object_id = OBJECT_ID(@P1)
+    ORDER BY c.column_id
+    """
+
+pub fn SqlServer.structure(mut d: SqlServer, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    let table = qualified_name(.SqlServer, r)
+    let t = TableStructure {}
+    for row in d.about("""
+        SELECT c.name, $MS_TYPE_NAME, c.is_nullable,
+               COALESCE(dc.definition,
+                        'IDENTITY(' + CAST(ic.seed_value AS nvarchar(40)) + ', '
+                            + CAST(ic.increment_value AS nvarchar(40)) + ')',
+                        'AS ' + cc.definition),
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM sys.indexes i
+                   JOIN sys.index_columns k
+                     ON k.object_id = i.object_id AND k.index_id = i.index_id
+                   WHERE i.object_id = c.object_id AND i.is_primary_key = 1
+                     AND k.column_id = c.column_id) THEN 1 ELSE 0 END
+        $MS_COLUMN_TABLES
+        """, table)? {
+        t.columns.push(ColumnInfo {
+            name: row.text(0)
+            data_type: row.text(1)
+            nullable: row.text(2) == "1"
+            default: row.value(3)
+            primary_key: row.text(4) == "1"
+        })
+    }
+    for row in d.about("""
+        SELECT i.name, i.is_unique, i.is_primary_key, c.name, ic.is_descending_key,
+               CASE WHEN i.has_filter = 1 OR i.is_disabled = 1 THEN 1 ELSE 0 END
+        FROM sys.indexes i
+        JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+        JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE i.object_id = OBJECT_ID(@P1) AND i.type > 0 AND i.is_hypothetical = 0
+          AND (ic.is_included_column = 0 OR i.type IN (5, 6))
+        ORDER BY i.is_primary_key DESC, i.name, ic.key_ordinal, ic.index_column_id
+        """, table)? {
+        let column = "${row.text(3)}${if row.text(4) == "1" { " DESC" } else { "" }}"
+        let n = t.indexes.len()
+        if n > 0 && t.indexes[n - 1].name == row.text(0) { t.indexes[n - 1].columns.push(column); continue }
+        t.indexes.push(IndexInfo {
+            name: row.text(0)
+            columns: [column]
+            unique: row.text(1) == "1"
+            primary: row.text(2) == "1"
+            partial: row.text(5) == "1"
+        })
+    }
+    for f in d.foreign_keys(table)? { t.foreign_keys.push(f.key.clone()) }
+    t
+}
+
+/// A foreign key, and what a delete and an update of the row it refers to do.
+priv struct MsForeign { key: ForeignKey, on_delete: str, on_update: str }
+
+priv fn SqlServer.foreign_keys(mut d: SqlServer, table: str) -> Vec<MsForeign> needs { base.C } fails { base.Fault } {
+    let out: Vec<MsForeign> = []
+    for row in d.about("""
+        SELECT fk.name, COL_NAME(fkc.parent_object_id, fkc.parent_column_id),
+               OBJECT_SCHEMA_NAME(fk.referenced_object_id), OBJECT_NAME(fk.referenced_object_id),
+               COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id),
+               fk.delete_referential_action_desc, fk.update_referential_action_desc
+        FROM sys.foreign_keys fk
+        JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+        WHERE fk.parent_object_id = OBJECT_ID(@P1)
+        ORDER BY fk.name, fkc.constraint_column_id
+        """, table)? {
+        let n = out.len()
+        if n > 0 && out[n - 1].key.name == row.text(0) {
+            out[n - 1].key.columns.push(row.text(1))
+            out[n - 1].key.ref_columns.push(row.text(4))
+            continue
+        }
+        out.push(MsForeign {
+            key: ForeignKey {
+                name: row.text(0)
+                columns: [row.text(1)]
+                ref_schema: .Some(row.text(2))
+                ref_table: row.text(3)
+                ref_columns: [row.text(4)]
+            }
+            on_delete: row.text(5)
+            on_update: row.text(6)
+        })
+    }
+    out
+}
+
+pub fn SqlServer.definition(mut d: SqlServer, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let name = qualified_name(.SqlServer, r)
+    match r.kind {
+        .Table | .ForeignTable => d.create_table(r)?
+        .Sequence => {
+            let found = d.ask("""
+                SELECT 'CREATE SEQUENCE ' + @P1 + ' AS ' + TYPE_NAME(user_type_id)
+                       + ' START WITH ' + CAST(start_value AS nvarchar(40))
+                       + ' INCREMENT BY ' + CAST(increment AS nvarchar(40))
+                       + ' MINVALUE ' + CAST(minimum_value AS nvarchar(40))
+                       + ' MAXVALUE ' + CAST(maximum_value AS nvarchar(40))
+                       + CASE WHEN is_cycling = 1 THEN ' CYCLE' ELSE ' NO CYCLE' END + ';'
+                FROM sys.sequences WHERE object_id = OBJECT_ID(@P1)
+                """, [.Some(name.clone())])?
+            match ms_first(found) { .Some(sql) => sql, .None => fail base.Fault { msg: "no sequence named $name" } }
+        }
+        _ => {
+            let found = d.ask("SELECT OBJECT_DEFINITION(OBJECT_ID(@P1))", [.Some(name.clone())])?
+            match ms_first(found) {
+                .Some(sql) => sql
+                .None => fail base.Fault { msg: "$name's definition is encrypted, or this login can't see it" }
+            }
+        }
+    }
+}
+
+/// An index or key constraint of a table, for its `CREATE TABLE`.
+priv struct MsIndex {
+    name: str
+    /// `PRIMARY KEY` and `UNIQUE` are constraints inside the table; `INDEX` is a statement after it.
+    kind: str
+    unique: bool
+    /// `CLUSTERED`, `NONCLUSTERED`, `NONCLUSTERED COLUMNSTORE` and so on.
+    style: str
+    columns: Vec<str> = []
+    included: Vec<str> = []
+    filter: Option<str>
+}
+
+priv fn ms_quote(name: str) -> str { DriverKind.SqlServer.quote_ident(name) }
+
+/// A table's `CREATE TABLE`, from the catalog: columns, keys, foreign keys and checks, then its
+/// other indexes.
+priv fn SqlServer.create_table(mut d: SqlServer, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let name = qualified_name(.SqlServer, r)
+    let lines: Vec<str> = []
+    for row in d.about("""
+        SELECT c.name, $MS_TYPE_NAME, c.is_nullable, dc.definition,
+               CAST(ic.seed_value AS nvarchar(40)), CAST(ic.increment_value AS nvarchar(40)),
+               cc.definition, cc.is_persisted
+        $MS_COLUMN_TABLES
+        """, name)? {
+        let column = ms_quote(row.text(0))
+        if row.value(6) is .Some(expression) {
+            lines.push("    $column AS $expression${if row.text(7) == "1" { " PERSISTED" } else { "" }}")
+            continue
+        }
+        let line = "    $column ${row.text(1)}"
+        if row.value(4) is .Some(seed) && row.value(5) is .Some(step) { line.push(" IDENTITY($seed, $step)") }
+        line.push(if row.text(2) == "1" { " NULL" } else { " NOT NULL" })
+        if row.value(3) is .Some(default) { line.push(" DEFAULT $default") }
+        lines.push(line)
+    }
+    if lines.len() == 0 { fail base.Fault { msg: "no table named $name" } }
+
+    let statements: Vec<str> = []
+    for index in d.indexes(name)? {
+        let columns = std.text.join(index.columns, ", ")
+        if index.kind != "INDEX" {
+            lines.push("    CONSTRAINT ${ms_quote(index.name)} ${index.kind} ${index.style} ($columns)")
+            continue
+        }
+        let unique = if index.unique { "UNIQUE " } else { "" }
+        let statement = if index.style == "CLUSTERED COLUMNSTORE" {
+            "CREATE ${index.style} INDEX ${ms_quote(index.name)} ON $name"
+        } else {
+            "CREATE $unique${index.style} INDEX ${ms_quote(index.name)} ON $name ($columns)"
+        }
+        if index.included.len() > 0 { statement.push(" INCLUDE (${std.text.join(index.included, ", ")})") }
+        if index.filter is .Some(filter) { statement.push(" WHERE $filter") }
+        statements.push("$statement;")
+    }
+
+    for f in d.foreign_keys(name)? {
+        let columns: Vec<str> = [ms_quote(c) for c in f.key.columns]
+        let references: Vec<str> = [ms_quote(c) for c in f.key.ref_columns]
+        let line = "    CONSTRAINT ${ms_quote(f.key.name)} FOREIGN KEY (${std.text.join(columns, ", ")}) REFERENCES ${qualified_name(.SqlServer, f.key.target())} (${std.text.join(references, ", ")})"
+        if f.on_delete != "NO_ACTION" { line.push(" ON DELETE ${f.on_delete.replace("_", " ")}") }
+        if f.on_update != "NO_ACTION" { line.push(" ON UPDATE ${f.on_update.replace("_", " ")}") }
+        lines.push(line)
+    }
+    for row in d.about("""
+        SELECT name, definition FROM sys.check_constraints
+        WHERE parent_object_id = OBJECT_ID(@P1) ORDER BY name
+        """, name)? {
+        lines.push("    CONSTRAINT ${ms_quote(row.text(0))} CHECK ${row.text(1)}")
+    }
+    let sql = "CREATE TABLE $name (\n${std.text.join(lines, ",\n")}\n);"
+    for s in statements { sql.push("\n$s") }
+    sql
+}
+
+priv fn SqlServer.indexes(mut d: SqlServer, name: str) -> Vec<MsIndex> needs { base.C } fails { base.Fault } {
+    let out: Vec<MsIndex> = []
+    for row in d.about("""
+        SELECT i.name, i.is_primary_key, i.is_unique_constraint, i.is_unique, i.type_desc,
+               c.name, ic.is_descending_key, ic.is_included_column, i.filter_definition
+        FROM sys.indexes i
+        JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+        JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE i.object_id = OBJECT_ID(@P1) AND i.type > 0 AND i.is_hypothetical = 0
+        ORDER BY i.is_primary_key DESC, i.is_unique_constraint DESC, i.name,
+                 ic.key_ordinal, ic.index_column_id
+        """, name)? {
+        if out.len() == 0 || out[out.len() - 1].name != row.text(0) {
+            out.push(MsIndex {
+                name: row.text(0)
+                kind: if row.text(1) == "1" { "PRIMARY KEY" } else if row.text(2) == "1" { "UNIQUE" } else { "INDEX" }
+                unique: row.text(3) == "1"
+                style: row.text(4)
+                filter: row.value(8)
+            })
+        }
+        let last = out.len() - 1
+        let column = "${ms_quote(row.text(5))}${if row.text(6) == "1" { " DESC" } else { "" }}"
+        // A columnstore lists all its columns as included.
+        if row.text(7) == "1" && !out[last].style.contains("COLUMNSTORE") { out[last].included.push(column) } else { out[last].columns.push(column) }
+    }
+    out
+}
+
+/// T-SQL has no `LIMIT` and no row comparisons, so pages are `OFFSET … FETCH`, and a seek past a
+/// key spells the comparison out.
+pub fn SqlServer.fetch_page(mut d: SqlServer, r: Relation, page: PageRequest) -> QueryResult needs { base.C } fails { base.Fault } {
+    let started = base.C.now_us()
+    let collect = Collect.new(Limits { cell_bytes: page.cell_bytes })
+    d.stream(ms_page_sql(r, page), page.cell_bytes) { move ev => collect.take(move ev) }?
+    collect.result.elapsed_us = base.C.now_us() - started
+    collect.result
+}
+
+priv fn ms_page_sql(r: Relation, page: PageRequest) -> str {
+    let kind = DriverKind.SqlServer
+    let order: Vec<str> = []
+    let sorted = ""
+    let descending = false
+    if page.order_by is .Some((column, direction)) {
+        sorted = column.clone()
+        descending = direction is .Descending
+        order.push("${ms_quote(column)} ${if descending { "DESC" } else { "ASC" }}")
+    }
+    for column in page.key { if page.order_by is .None || column != sorted { order.push(ms_quote(column)) } }
+    // T-SQL has no boolean literals.
+    let conditions: Vec<str> = [if c == "FALSE" { "1 = 0" } else { c.clone() } for c in filter_conditions(kind, page.filters, page.condition)]
+    let offset = page.offset
+    if page.after is .Some(after) && page.can_seek() {
+        offset = 0
+        // `(a, b) > (x, y)` as `a > x OR (a = x AND b > y)`.
+        let compare = if descending { "<" } else { ">" }
+        let either: Vec<str> = []
+        for i in 0..page.key.len() {
+            if i >= after.len() { break }
+            let terms: Vec<str> = []
+            for j in 0..i { terms.push("${ms_quote(page.key[j])} = ${kind.quote_literal(after[j])}") }
+            terms.push("${ms_quote(page.key[i])} $compare ${kind.quote_literal(after[i])}")
+            either.push(if i == 0 { terms[0].clone() } else { "(${std.text.join(terms, " AND ")})" })
+        }
+        conditions.push("(${std.text.join(either, " OR ")})")
+    }
+    let sql = "SELECT * FROM ${qualified_name(kind, r)}"
+    if conditions.len() > 0 { sql.push(" WHERE ${std.text.join(conditions, " AND ")}") }
+    sql.push(" ORDER BY ${if order.len() == 0 { "(SELECT NULL)" } else { std.text.join(order, ", ") }}")
+    "$sql OFFSET $offset ROWS FETCH NEXT ${page.limit} ROWS ONLY"
+}
+
+// ---- Edits --------------------------------------------------------------------------------------
+
+/// Adds a value and returns its placeholder, such as `CAST(@P1 AS int)`. Every value is sent as
+/// text and converted to its column's type by the server, so any type can be edited.
+priv fn ms_bind(types: std.Map<str, str>, mut binds: Vec<Option<str>>, v: ColumnValue) -> str fails { base.Fault } {
+    let .Some(data_type) = types.get_view_str(v.name) else { fail base.Fault { msg: "no column named ${v.name}" } }
+    binds.push(v.value.clone())
+    // `datetime` reads `2024-01-02` by the session's date format; style 121 reads it as year,
+    // month, day whatever that is.
+    if data_type == "datetime" || data_type == "smalldatetime" { return "CONVERT($data_type, @P${binds.len()}, 121)" }
+    "CAST(@P${binds.len()} AS $data_type)"
+}
+
+/// `[a] = CAST(@P1 AS int) AND [b] IS NULL`.
+priv fn ms_find(types: std.Map<str, str>, mut binds: Vec<Option<str>>, key: Vec<ColumnValue>) -> str fails { base.Fault } {
+    if key.len() == 0 { fail base.Fault { msg: "rows can only be changed in tables with a key" } }
+    let parts: Vec<str> = []
+    for k in key {
+        parts.push(if k.value is .None { "${ms_quote(k.name)} IS NULL" } else { "${ms_quote(k.name)} = ${ms_bind(types, mut binds, k)?}" })
+    }
+    std.text.join(parts, " AND ")
+}
+
+/// The values whose text SQL Server turns back into the same value. A float's shown digits aren't
+/// its stored bits; the large, binary, XML and spatial types have no `=` or don't compare equal
+/// to their text.
+priv fn ms_comparable(types: std.Map<str, str>, key: Vec<ColumnValue>) -> Vec<ColumnValue> {
+    let out: Vec<ColumnValue> = []
+    for k in key {
+        let .Some(data_type) = types.get_view_str(k.name) else { continue }
+        let name = std.text.ascii_lower_str("$data_type".split("(")[0].trim())
+        if !base.among(name, [
+            "float", "real", "text", "ntext", "image", "xml", "geography", "geometry", "hierarchyid",
+            "sql_variant", "binary", "varbinary", "timestamp", "rowversion",
+        ]) { out.push(k.clone()) }
+    }
+    out
+}
+
+priv fn ms_types(t: TableStructure) -> std.Map<str, str> {
+    let types: std.Map<str, str> = std.Map.new()
+    for c in t.columns { types.insert(c.name.clone(), c.data_type.clone()) }
+    types
+}
+
+pub fn SqlServer.comparable(mut d: SqlServer, r: Relation, key: Vec<ColumnValue>) -> Vec<ColumnValue> needs { base.C } fails { base.Fault } {
+    ms_comparable(ms_types(d.structure(r)?), key)
+}
+
+/// A change's statement, ready to send: every one is made before the first is sent.
+priv struct MsStatement {
+    sql: str = ""
+    binds: Vec<Option<str>> = []
+    /// The rows are counted first: the change matches every column it can compare.
+    counts: bool = false
+    /// Whether that was every column of the table.
+    complete: bool = true
+}
+
+priv fn ms_statement(table: str, types: std.Map<str, str>, change: RowChange) -> MsStatement fails { base.Fault } {
+    let s = MsStatement {}
+    let found: Vec<ColumnValue> = []
+    let top = ""
+    let count = ""
+    match change {
+        .Update { key, how, .. } => { found = key.clone(); s.counts = how is .AllColumns }
+        .Delete { key, how } => { found = key.clone(); s.counts = how is .AllColumns }
+        .Insert(_) => {}
+    }
+    if s.counts {
+        // Those columns that can be compared, counted first, and one row of those that match,
+        // which must be identical.
+        found = ms_comparable(types, found)
+        count = "SELECT COUNT_BIG(*) FROM $table WHERE ${ms_find(types, mut s.binds, found)?};\n"
+        top = "TOP (1) "
+        s.complete = found.len() == types.len()
+    }
+    let sql = match change {
+        .Update { values, .. } => {
+            let set: Vec<str> = []
+            for v in values { set.push("${ms_quote(v.name)} = ${ms_bind(types, mut s.binds, v)?}") }
+            "UPDATE $top$table SET ${std.text.join(set, ", ")} WHERE ${ms_find(types, mut s.binds, found)?}"
+        }
+        .Insert(values) => {
+            if values.len() == 0 {
+                "INSERT INTO $table DEFAULT VALUES"
+            } else {
+                let names: Vec<str> = [ms_quote(v.name) for v in values]
+                let marks: Vec<str> = []
+                for v in values { marks.push(ms_bind(types, mut s.binds, v)?) }
+                "INSERT INTO $table (${std.text.join(names, ", ")}) VALUES (${std.text.join(marks, ", ")})"
+            }
+        }
+        .Delete { .. } => "DELETE ${top}FROM $table WHERE ${ms_find(types, mut s.binds, found)?}"
+    }
+    // The statement's own count: the protocol's would add any trigger's to it.
+    s.sql = "$count$sql;\nSELECT @@ROWCOUNT"
+    s
+}
+
+priv fn SqlServer.change(mut d: SqlServer, s: MsStatement, change: RowChange) -> u64 needs { base.C } fails { base.Fault } {
+    let sets = d.ask(s.sql, s.binds)?
+    if s.counts && !s.complete {
+        let matches = base.parse_u64(ms_first(sets) ?? "") ?? 0
+        if matches > 1 {
+            fail base.Fault { msg: "$matches rows have the same values in the columns that can be compared, so this one can't be told apart; choose key columns for the table" }
+        }
+    }
+    let count: u64 = 0
+    for rows in sets { if rows.len() > 0 { count = base.parse_u64(rows[0].text(0)) ?? 0 } }
+    check_one(change, count)?
+    count
+}
+
+pub fn SqlServer.apply_changes(mut d: SqlServer, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    if d.read_only { fail base.Fault { msg: "this connection is read-only" } }
+    let types = ms_types(d.structure(r)?)
+    let table = qualified_name(.SqlServer, r)
+    let statements: Vec<MsStatement> = []
+    for change in changes { statements.push(ms_statement(table, types, change)?) }
+    d.tds.transact(5)?
+    let changed: u64 = 0
+    for i in 0..statements.len() {
+        match (try d.change(statements[i], changes[i])) {
+            .Ok(n) => changed += n
+            .Err(e) => {
+                // An error may have ended the transaction already.
+                let _ = try d.tds.transact(8)
+                fail e.clone()
+            }
+        }
+    }
+    d.tds.transact(7)?
+    changed
+}
+
+// ---- Scripts ------------------------------------------------------------------------------------
+
+/// Where a script stands at a point: inside a quote (and which closes it), or inside block
+/// comments, which nest.
+priv struct MsScan { quote: u8 = 0, comment: u64 = 0 }
+
+/// Goes through a line, returning the part outside comments.
+priv fn MsScan.line(mut s: MsScan, line: str) -> str {
+    let kept: Vec<u8> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        i += 1
+        if s.quote != 0 {
+            kept.push(c)
+            if c == s.quote { s.quote = 0 }
+        } else if s.comment > 0 {
+            if c == '*' && next == '/' {
+                i += 1
+                s.comment -= 1
+                if s.comment == 0 { kept.push(' ') }
+            } else if c == '/' && next == '*' {
+                i += 1
+                s.comment += 1
+            }
+        } else if c == '-' && next == '-' {
+            break
+        } else if c == '/' && next == '*' {
+            i += 1
+            s.comment = 1
+        } else {
+            if c == '\'' || c == '"' { s.quote = c } else if c == '[' { s.quote = ']' }
+            kept.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(kept)
+}
+
+/// SQL without its comments, which would otherwise hide the first keyword or count as words.
+priv fn ms_strip(sql: str) -> str {
+    let scan = MsScan {}
+    let out: Vec<str> = []
+    for line in sql.split("\n") { out.push(scan.line(line)) }
+    std.text.join(out, "\n")
+}
+
+/// The first keyword of a batch, past comments, in capitals.
+priv fn ms_first_word(sql: str) -> str {
+    let text = ms_strip(sql).trim_start()
+    let end = text.skip_bytes(0, { b => is_word_byte(b) })
+    std.text.ascii_upper_str(base.part(text, 0, end))
+}
+
+/// `GO`, or `GO 5`, alone on a line: how many times to run the batch above.
+priv fn ms_go(line: str) -> Option<u64> {
+    let words = line.split("--")[0].split_whitespace()
+    if words.len() == 0 || words.len() > 2 || !base.same_ignoring_case(words[0], "go") { return .None }
+    if words.len() == 1 { return .Some(1) }
+    let n = base.parse_u64(words[1])?
+    .Some(if n > 10_000 { 10_000 } else { n })
+}
+
+/// A script's batches, split at `GO` lines outside quotes and comments, with a batch repeated as
+/// `GO n` asks.
+priv fn ms_batches(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current: Vec<str> = []
+    let scan = MsScan {}
+    // A last `GO` ends the script as any other does.
+    for line in "$sql\nGO".split("\n") {
+        // An unclosed quote or comment runs to the end, which the added line must not hide.
+        if scan.quote == 0 && scan.comment == 0 && ms_go(line) is .Some(times) {
+            let batch = std.text.join(current, "\n").trim_end()
+            current = []
+            if batch.trim() != "" { for _ in 0..times { out.push(batch.clone()) } }
+            continue
+        }
+        let _ = scan.line(line)
+        current.push(line.clone())
+    }
+    if current.len() > 1 {
+        let _ = current.try_pop()
+        out.push(std.text.join(current, "\n").trim_end())
+    }
+    out
+}
+
+/// Whether T-SQL holds a statement that isn't a plain read: the shared classifier, with
+/// `DECLARE`, `SET` and `PRINT` read as they are, plus the writing words only T-SQL has.
+pub fn sqlserver_writes(text: str) -> bool {
+    for batch in ms_batches(text) {
+        for statement in split_statements(ms_strip(batch)) {
+            let all = words(statement)
+            // They write, or may, wherever they appear: procedures can do anything, and
+            // `SELECT … INTO` makes a table.
+            for w in all {
+                if base.among(w, [
+                    "EXEC", "EXECUTE", "INTO", "DENY", "BULK", "BACKUP", "RESTORE", "DBCC", "KILL",
+                    "SHUTDOWN", "RECONFIGURE", "OPENROWSET",
+                ]) { return true }
+            }
+            let sets = all.len() > 0 && base.among(all[0], ["DECLARE", "SET", "PRINT"])
+            if sql_writes(if sets { "SELECT ${base.tail(statement, all[0].len())}" } else { statement }) { return true }
+        }
+    }
+    false
+}
+
+priv fn ms_url(text: str) -> ConnectParams fails { base.Fault } {
+    match parse_sqlserver(text)? { .Some(p) => p, .None => fail base.Fault { msg: "not SQL Server's: $text" } }
+}

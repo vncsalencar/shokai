@@ -1,0 +1,313 @@
+/// What the editor does with each thing that happens to it: who gets a key first, and what follows
+/// a change of the text.
+namespace pen
+
+pub fn Pen.on(mut p: Pen, move msg: Msg, link: Option<u64>, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    match move msg {
+        .Act { act } => p.acted(act, link, mut cx, mut cmds, mut out)
+        .Tick => p.tick(cx, mut cmds)
+        .BarOver => {
+            p.bar_ticking = p.scrolled
+            p.bar = p.scrolled
+            p.scrolled = false
+            if p.bar { cmds.after(std.time.millis(2000), .BarOver) }
+        }
+        .Take { ix } => { p.take(ix); cmds.focus(p.me) }
+        .OfferScroll { dy } => p.offer_scroll(dy, cx.look)
+        .Find { m } => p.find_on(move m, mut cmds)
+        .Entry { change } => { let _ = p.entry.apply_change(change) }
+        .EntryDone { yes } => {
+            let done = if yes { p.modal.confirm(p.entry.value) } else { p.modal.cancel() }
+            p.modal_done(done, mut out)
+            cmds.focus(p.me)
+        }
+        .MenuStep { down } => {
+            let can: Vec<u64> = [i for i in 0..4 if p.menu_items()[i].3]
+            if can.is_empty() { return out }
+            let at: Option<u64> = if p.menu_on is .Some(on) { can.find_index { i => i == on } } else { .None }
+            p.menu_on = .Some(match at { .Some(i) => can[(i + (if down { 1 } else { can.len() - 1 })) % can.len()], .None => if down { can[0] } else { can[can.len() - 1] } })
+        }
+        .MenuShut => { p.menu = .None; cmds.focus(p.me) }
+        .Menu { item } => {
+            p.menu = .None
+            cmds.focus(p.me)
+            let item = match item { .Chosen => { let .Some(i) = p.menu_on else { return out }; p.menu_items()[i].0 }, other => other }
+            let ch: u32 = match item { .Cut => 'x', .Copy => 'c', .Paste => 'v', _ => 'a' }
+            let want = p.e.press(.Char { ch }, ui.Mods { cmd: true }, p.seen)
+            p.wanted(move want, mut cx, mut cmds)
+        }
+        .Nothing => {}
+    }
+    if p.follow() { out.push(.Changed) }
+    out
+}
+
+/// What is asked for elsewhere: the clipboard's text, and the columns of tables.
+pub fn Pen.hear(mut p: Pen, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Vec<Event> {
+    match a {
+        .Pasted { ask, text } => if ask == p.pasting && ask != 0 {
+            p.pasting = 0
+            if !text.is_empty() && !p.e.read_only {
+                p.e.paste(std.text.replace(text, "\r\n", "\n"))
+                p.touch(cx, mut cmds)
+                if p.follow() { return [.Changed] }
+            }
+        }
+        .Reply(r) => if (p.asked.find_index { x => x.0 == r.ticket }) is .Some(i) {
+            let (_, on, table) = p.asked[i].clone()
+            let _ = try p.asked.remove(i)
+            // A failure counts as no columns, until the tables are read again.
+            let columns: Vec<str> = []
+            if r.outcome is .Structure(s) { columns = [c.name.clone() for c in s.columns] }
+            let .Some(l) = cx.link(on) else { return [] }
+            cx.links[l].words.learn(table, columns)
+            if p.offer is .Some(_) {
+                let list = cx.links[l].words.complete(p.e.text, p.e.caret)
+                p.offer = if list.items.is_empty() && p.asked.is_empty() { .None } else { .Some(list) }
+            }
+        }
+        _ => {}
+    }
+    []
+}
+
+/// Gives the editor the keyboard. `at` is the node it is shown as: `cx.here.child(key)`. The kit tells
+/// a node that it has the focus only with the next key or move, and the caret is wanted before.
+pub fn Pen.focus(mut p: Pen, at: ui.Id, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(at)
+    p.e.focused = true
+    p.touch(cx, mut cmds)
+}
+
+/// Puts away the list of words, as when the text is run.
+pub fn Pen.hush(mut p: Pen) { p.offer = .None }
+
+/// Keeps the caret lit after something was done, and starts its blinking.
+pub fn Pen.touch(mut p: Pen, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    p.lit = true
+    p.touched = true
+    if p.e.focused && cx.active && !p.ticking { p.ticking = true; cmds.after(std.time.millis(500), .Tick) }
+}
+
+fn Pen.tick(mut p: Pen, cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    // A block doesn't blink, and what nobody types in costs nothing.
+    if !p.e.focused || !cx.active || p.modal.readonly() { p.ticking = false; p.lit = true; return }
+    let wait: i64 = if p.touched { 300 } else { 500 }
+    if !p.touched { p.lit = !p.lit }
+    p.touched = false
+    cmds.after(std.time.millis(wait), .Tick)
+}
+
+fn Pen.acted(mut p: Pen, act: code.Act, link: Option<u64>, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>, mut out: Vec<Event>) {
+    p.seen = act.seen
+    p.me = act.me
+    // None of these is about the text or the caret.
+    match act.what {
+        .Over { .. } | .Grab { .. } | .Release | .Fold { .. } => { let _ = p.e.act(act); return }
+        .Scroll { .. } => {
+            let _ = p.e.act(act)
+            p.offer = .None
+            p.bar = true
+            p.scrolled = true
+            if !p.bar_ticking { p.bar_ticking = true; p.scrolled = false; cmds.after(std.time.millis(2000), .BarOver) }
+            return
+        }
+        .Zoom { dy, precise } => { p.zoom(dy, precise, mut cx); return }
+        .Focus => { let _ = p.e.act(act); p.touch(cx, mut cmds); out.push(.Focus { on: true }); return }
+        .Blur => { let _ = p.e.act(act); p.offer = .None; out.push(.Focus { on: false }); return }
+        _ => {}
+    }
+    // What gets keys has the focus, even when it wasn't told yet.
+    if act.what is .Key { .. } || act.what is .Text { .. } { p.e.focused = true }
+    p.touch(cx, mut cmds)
+    // The completion list has first say on a few keys.
+    if act.what is .Key { key } && p.offer is .Some(list) && !list.items.is_empty() && !act.mods.cmd && !act.mods.opt {
+        let n = list.items.len()
+        match key {
+            .Down | .Up => { p.offer_on = (p.offer_on + (if key is .Down { 1 } else { n - 1 })) % n; p.offer_show(cx.look); return }
+            // A word that is there in full already is not in the way of a new line.
+            .Enter => if list.items[p.offer_on].label != p.e.text[list.from..list.to] { p.take(p.offer_on); return }
+            .Escape => { p.offer = .None; if p.modal.keys is .Standard { return } }
+            _ => {}
+        }
+    }
+    p.offer = .None
+    if act.what is .Press { button: .Right, x, y, .. } {
+        let _ = p.e.act(act)
+        p.settle()
+        p.menu = .Some((x, y))
+        p.menu_on = .None
+        return
+    }
+    if modal_key(act) is .Some(key) && !(p.modal.keys is .Standard) {
+        let done = p.modal.press(key)
+        if done.handled {
+            p.modal_done(done, mut out)
+            if p.modal.prompt is .Some(_) { p.entry = ui.TextField {}; cmds.focus(p.me.child("body").child("room").child("prompt").child("entry")) }
+            return
+        }
+        // Outside Insert, only what has a name of its own changes the text.
+        if p.modal.readonly() && act.what is .Text { .. } { return }
+    }
+    if act.what is .Key { key: .Escape } && p.modal.keys is .Standard && p.e.more.is_empty() { out.push(.Escape); return }
+    p.e.literal = (act.what is .Text { .. } || act.what is .Key { key: .Enter }) && p.literal()
+    let want = p.e.act(act)
+    if act.what is .Text { text } && !p.e.read_only && !p.e.literal && p.e.more.is_empty() && logic.completion_trigger(text) {
+        let _ = p.settle()
+        p.complete(link, mut cx)
+    }
+    p.wanted(move want, mut cx, mut cmds)
+}
+
+/// Carries out what the editor can't.
+fn Pen.wanted(mut p: Pen, move want: code.Want, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    match move want {
+        .Nothing => {}
+        .Copy { text } => cx.wish(.Copy { text })
+        .Paste => { p.pasting = cx.number(); cx.wish(.Paste { ask: p.pasting }) }
+        .Find { replace } => p.find_open(replace, mut cmds)
+    }
+}
+
+/// Whether the caret is in a comment or a string.
+fn Pen.literal(p: Pen) -> bool {
+    let at = p.e.caret
+    let line = p.e.line_at(at)
+    let (from, to) = (p.e.line_from(line), p.e.line_to(line))
+    for k in p.colours.spans(p.e.text, from, to) {
+        if k.from >= at || k.to < at { continue }
+        if k.token is .Comment { if at < k.to || at == to { return true } }
+        else if k.token is .String {
+            if at < k.to { return true }
+            // Just after it, unless it goes on to the next line or isn't closed yet.
+            let first = std.text.byte(p.e.text, k.from)
+            if k.to - k.from == 1 || std.text.byte(p.e.text, k.to - 1) != first && first == '\'' { return true }
+        }
+    }
+    false
+}
+
+/// Applies what the modal keys did.
+fn Pen.modal_done(mut p: Pen, done: logic.Outcome, mut out: Vec<Event>) {
+    let _ = p.e.one_cursor()
+    for i in 0..done.edits.len() { let d = done.edits[i]; p.e.replace(d.from, d.to, d.text, i > 0) }
+    if done.undo is .Some(step) {
+        let _ = if step is .Undo { p.e.undo() } else { p.e.redo() }
+        let (from, _) = p.e.range()
+        p.modal.undone(p.e.text, from)
+    }
+    p.show_modal()
+    for what in done.actions { out.push(.Asked { what }) }
+}
+
+/// Selects what the modal keys have selected.
+fn Pen.show_modal(mut p: Pen) {
+    let _ = p.e.one_cursor()
+    let sel = p.modal.selection
+    let from_end = p.modal.caret == sel.from
+    // The text there is the same already, though the changes weren't followed yet.
+    if from_end { p.e.select(sel.to, sel.from) } else { p.e.select(sel.from, sel.to) }
+    p.modal_led = true
+}
+
+/// Tells what follows the text and the caret about them. Whether the text changed.
+fn Pen.follow(mut p: Pen) -> bool {
+    let changed = p.settle() || p.unsaid
+    p.unsaid = false
+    changed
+}
+
+fn Pen.settle(mut p: Pen) -> bool {
+    let changes = std.mem.replace(mut p.e.changes, [])
+    let led = p.modal_led
+    p.modal_led = false
+    if changes.len() == 1 {
+        let c = changes[0]
+        let _ = p.colours.edit(p.e.text, c.at, c.removed.len(), c.inserted.len())
+    } else if changes.len() > 1 {
+        // The highlighter reads the text as it is after each change, which is gone by now.
+        p.colours.reset(p.e.text)
+    }
+    if !led {
+        for c in changes { p.modal.edited(c.at, c.at + c.removed.len(), c.inserted) }
+        let (from, to) = p.e.range()
+        if p.modal.selection.from != from || p.modal.selection.to != to || p.modal.caret != p.e.caret { p.modal.selected(p.e.anchor, p.e.caret) }
+    }
+    if changes.is_empty() { return false }
+    p.unsaid = true
+    p.fold()
+    p.finding.search(p.e)
+    true
+}
+
+/// The wheel with Ctrl changes the size of every editor's text.
+fn Pen.zoom(mut p: Pen, dy: f32, precise: bool, mut cx: look.Ctx) {
+    let by: f32 = 0.0
+    if precise {
+        p.zoom_rest += dy
+        by = 0.0 - std.f32.trunc(p.zoom_rest / 24.0)
+        p.zoom_rest += by * 24.0
+    } else if dy != 0.0 { by = 0.0 - std.f32.max(1.0, std.f32.round(std.f32.abs(dy) / 36.0)) * (if dy > 0.0 { 1.0 } else { -1.0 }) }
+    let was = cx.settings.appearance.editor_font_size
+    let size = std.f32.max(8.0, std.f32.min(was + by, 32.0))
+    if size == was { return }
+    cx.settings.appearance.editor_font_size = size
+    cx.look.code_size = size * cx.settings.appearance.ui_scale
+    cx.wish(.SaveSettings)
+}
+
+// ---- completion
+
+fn Pen.complete(mut p: Pen, link: Option<u64>, mut cx: look.Ctx) {
+    let .Some(i) = link else { return }
+    if i >= cx.links.len() { return }
+    let list = cx.links[i].words.complete(p.e.text, p.e.caret)
+    for r in list.missing {
+        let ticket = cx.desk.ask_shared(cx.links[i].conn, cx.links[i].credentials, .Structure(r.clone()))
+        p.asked.push((ticket, cx.links[i].source.id.clone(), r.clone()))
+    }
+    // Columns on their way may fill a list that is empty now.
+    if list.items.is_empty() && p.asked.is_empty() { return }
+    p.offer = .Some(list)
+    p.offer_on = 0
+    p.offer_top = 0
+}
+
+/// Puts a suggestion in the text.
+fn Pen.take(mut p: Pen, ix: u64) {
+    if std.mem.replace(mut p.offer, .None) is .Some(list) && ix < list.items.len() { p.e.replace(list.from, list.to, list.items[ix].label) }
+}
+
+fn offers_in_sight(l: look.Look) -> u64 { ((OFFER_TALL - 8.0) / offer_line(l)).to_u64() }
+
+/// Scrolls the list to the chosen item.
+fn Pen.offer_show(mut p: Pen, l: look.Look) {
+    let n = offers_in_sight(l)
+    if p.offer_on < p.offer_top { p.offer_top = p.offer_on }
+    if p.offer_on >= p.offer_top + n { p.offer_top = p.offer_on + 1 - n }
+}
+
+fn Pen.offer_scroll(mut p: Pen, dy: f32, l: look.Look) {
+    let .Some(list) = p.offer else { return }
+    let n = offers_in_sight(l)
+    let most = if list.items.len() > n { list.items.len() - n } else { 0 }
+    p.offer_top = if dy > 0.0 { std.num.min(most, p.offer_top + 3) } else if p.offer_top > 3 { p.offer_top - 3 } else { 0 }
+}
+
+/// The press as the modal keys know it.
+fn modal_key(act: code.Act) -> Option<logic.Key> {
+    let m = act.mods
+    if act.what is .Text { text } { return .Some(logic.Key.typing(text)) }
+    let .Key { key } = act.what else { return .None }
+    let name: str = match key {
+        .Escape => "escape", .Enter => "enter", .Tab => "tab", .Space => "space"
+        .Backspace => "backspace", .Delete => "delete", .Home => "home", .End => "end"
+        .PageUp => "pageup", .PageDown => "pagedown"
+        .Left => "left", .Right => "right", .Up => "up", .Down => "down"
+        .Char { ch } => { let c: str = ""; c.push_char(std.text.Char(ch)); c }
+        _ => return .None
+    }
+    // Ctrl is `cmd` to the kit wherever it isn't a Mac.
+    .Some(logic.Key { name, ctrl: m.cmd, shift: m.shift, alt: m.opt, cmd: m.ctrl })
+}

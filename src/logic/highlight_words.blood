@@ -1,0 +1,182 @@
+/// The words each language colours, for `highlight.blood`. The SQL groups follow the
+/// tree-sitter-sequel query the Rust app highlighted with, so a theme's colours land on the same
+/// words; the words of single engines are added to them.
+namespace logic
+
+/// Always keywords.
+priv const HL_KEYWORDS: str = """
+    primary delete create show unload merge overwrite matched values outer inner full order
+    partition group with without limit offset references foreign constraint force use for column
+    cross natural alter drop add end is window no rename to authorization all any some returning
+    begin commit rollback transaction similar over modify after before exclude zerofill compute
+    uncached stored virtual partitioned analyze explain verbose rewrite optimize vacuum called
+    conflict declare filter function oids precision regclass regnamespace regproc regtype
+    restricted return returns setof tblproperties trigger unsafe encrypted increment logged owned
+    reset restart tablespace definer invoker inout variadic ordinality isolation serializable
+    repeatable committed uncommitted deferrable immediate deferred constraints characteristics off
+    follows precedes instead of initially referencing procedure copy force_not_null force_null
+    force_quote freeze stdin compression duplicate materialized recursive temp temporary unlogged
+    external parquet csv rcfile textfile orc avro jsonfile sequencefile volatile end declare grant
+    revoke to savepoint release fetch next prior cursor close open loop while elseif elsif begin
+    return exception raise perform call merge listen notify unlisten reindex cluster refresh
+    discard prepare deallocate do intersect union except qualify tablesample ilike rlike regexp
+    isnull notnull over window within
+    """
+
+/// Keywords that a table's name comes after, with more names after commas.
+priv const HL_FROM: str = """
+    from join
+    """
+
+/// Keywords that one table's name comes after.
+priv const HL_TABLE: str = """
+    into table update view truncate
+    """
+
+/// Keywords allowed between those and the name.
+priv const HL_KEEP: str = """
+    exists only lateral
+    """
+
+/// Keywords that a value comes after, where a word such as `name` is a column.
+priv const HL_OPERAND: str = """
+    select by where and or not on case when then else having distinct set in between like using
+    escape
+    """
+
+/// Keywords when nothing opens after them, functions when a bracket does: `LEFT JOIN`, `LEFT(a, 2)`.
+priv const HL_SEMI: str = """
+    left right replace if insert index key
+    """
+
+/// Keywords that are just as often the name of a column.
+priv const HL_WEAK: str = """
+    name value data type version role user comment location format fields row rows range groups
+    start action owner level zone names input language password session storage header program
+    quote main plain extended old new each current change sequence statement connection database
+    schema tables columns lines cache cached sort none read write valid admin security support
+    separator attribute match out oid snapshot extension ties others cycle encoding delimiter
+    stable until execute engine parallel option local stats statistics ignore metadata wait work
+    force share locked skip nowait
+    """
+
+/// Types, and the words themes colour as types.
+priv const HL_TYPES: str = """
+    int boolean binary varbinary image bit inet character smallserial serial bigserial smallint
+    mediumint bigint tinyint decimal float numeric real money smallmoney char nchar varchar
+    nvarchar varying text string uuid json jsonb xml bytea enum date datetime time datetime2
+    datetimeoffset smalldatetime timestamp timestamptz geometry geography box2d box3d interval
+    double integer int2 int4 int8 float4 float8 bool bpchar cidr macaddr tsvector tsquery point
+    polygon line circle box path int4range int8range numrange tsrange tstzrange daterange hstore
+    citext timetz ltree vector
+    """
+
+/// Attributes, such as a column's sort order.
+priv const HL_ATTRIBUTES: str = """
+    asc desc terminated escaped unsigned delimited replication auto_increment collate concurrently
+    always generated preceding following current_timestamp immutable atomic leakproof strict
+    default nulls first last
+    """
+
+/// Index methods, coloured as functions.
+priv const HL_METHODS: str = """
+    gist btree hash spgist gin brin array object_id
+    """
+
+/// MySQL's own words: keywords, then those that may name a column, then types.
+priv const HL_MYSQL: str = """
+    show describe explain straight_join unlock infile outfile fulltext spatial charset div mod xor
+    sounds binlog delayed | lock handler load kill flush dual | tinytext mediumtext longtext
+    tinyblob blob mediumblob longblob year signed dec fixed linestring multipoint geometrycollection
+    """
+
+/// SQLite's own, in the same three groups.
+priv const HL_SQLITE: str = """
+    pragma attach detach autoincrement glob rowid | abort fail plan query indexed | blob
+    """
+
+/// SQL Server's own, in the same three groups.
+priv const HL_SQLSERVER: str = """
+    top go exec apply pivot unpivot nolock holdlock updlock readpast waitfor clustered nonclustered
+    openjson rowguidcol | proc output identity print throw try catch goto include percent tran deny
+    bulk sparse | ntext rowversion uniqueidentifier sql_variant hierarchyid sysname
+    """
+
+/// Postgres's own, in the same three groups.
+priv const HL_POSTGRES: str = """
+    wrapper inherits deferrable enforced | policy publication subscription server domain operator
+    aggregate rule include overriding system | jsonpath xid tid pg_lsn varbit
+    """
+
+/// DuckDB's own, in the same three groups.
+priv const HL_DUCKDB: str = """
+    pragma attach detach pivot unpivot summarize describe positional asof semi anti glob checkpoint
+    | install load export import macro struct sample exclude | hugeint uhugeint utinyint usmallint
+    uinteger ubigint blob list map varint timestamp_s timestamp_ms timestamp_ns
+    """
+
+/// ClickHouse's own, in the same three groups.
+priv const HL_CLICKHOUSE: str = """
+    prewhere final settings asof semi anti global codec attach detach describe populate modify
+    materialize deduplicate interpolate ephemeral | sample ttl projection kill system mutation
+    dictionary rollup cube totals fill step alias | int16 int32 int64 int128 int256 uint8 uint16
+    uint32 uint64 uint128 uint256 float32 float64 decimal32 decimal64 decimal128 decimal256
+    fixedstring date32 datetime64 lowcardinality nullable tuple map nested nothing ipv4 ipv6 enum8
+    enum16 aggregatefunction simpleaggregatefunction variant dynamic
+    """
+
+/// Redis's commands.
+priv const HL_REDIS: str = """
+    append auth bgrewriteaof bgsave bitcount bitfield bitfield_ro bitop bitpos blmove blmpop blpop
+    brpop brpoplpush bzmpop bzpopmax bzpopmin copy dbsize decr decrby del discard dump echo eval
+    evalsha eval_ro evalsha_ro exec exists expire expireat expiretime failover fcall fcall_ro
+    flushall flushdb geoadd geodist geohash geopos georadius georadiusbymember geosearch
+    geosearchstore get getbit getdel getex getrange getset hdel hello hexists hexpire hget hgetall
+    hincrby hincrbyfloat hkeys hlen hmget hmset hpersist hpexpire hpttl hrandfield hscan hset
+    hsetnx hstrlen httl hvals incr incrby incrbyfloat info keys lastsave lcs lindex linsert llen
+    lmove lmpop lolwut lpop lpos lpush lpushx lrange lrem lset ltrim mget migrate monitor move mset
+    msetnx multi persist pexpire pexpireat pexpiretime pfadd pfcount pfmerge ping psetex psubscribe
+    psync pttl publish punsubscribe quit randomkey readonly readwrite rename renamenx replicaof
+    reset restore role rpop rpoplpush rpush rpushx sadd save scan scard sdiff sdiffstore select set
+    setbit setex setnx setrange shutdown sinter sintercard sinterstore sismember slaveof smembers
+    smismember smove sort sort_ro spop spublish srandmember srem sscan ssubscribe strlen subscribe
+    substr sunion sunionstore sunsubscribe swapdb sync time touch ttl type unlink unsubscribe
+    unwatch wait waitaof watch xack xadd xautoclaim xclaim xdel xlen xpending xrange xread
+    xreadgroup xrevrange xtrim zadd zcard zcount zdiff zdiffstore zincrby zinter zintercard
+    zinterstore zlexcount zmpop zmscore zpopmax zpopmin zrandmember zrange zrangebylex
+    zrangebyscore zrangestore zrank zrem zremrangebylex zremrangebyrank zremrangebyscore zrevrange
+    zrevrangebylex zrevrangebyscore zrevrank zscan zscore zunion zunionstore
+    """
+
+/// Redis's commands whose second word belongs to them, such as `CONFIG GET`.
+priv const HL_REDIS_GROUPS: str = """
+    acl client cluster command config debug function latency memory module object pubsub script
+    slowlog xgroup xinfo
+    """
+
+/// The options of Redis's commands.
+priv const HL_REDIS_OPTIONS: str = """
+    ex px exat pxat nx xx gt lt ch keepttl match count type limit withscores withscore withvalues
+    byscore bylex byradius bybox rev streams block group noack maxlen minid nomkstream store
+    storedist asc desc alpha by get before after left right weights aggregate sum min max async
+    sync replace absttl idletime freq withcoord withdist withhash fromlonlat frommember km mi ft
+    """
+
+/// JavaScript's keywords, as mongosh takes them.
+priv const HL_MONGO: str = """
+    new var let const function return if else for while do in of typeof instanceof delete void
+    break continue switch case default try catch finally throw async await
+    """
+
+/// The shell's helpers for BSON values.
+priv const HL_MONGO_HELPERS: str = """
+    objectid isodate date numberlong long numberint int32 numberdecimal decimal128 double uuid
+    bindata hexdata timestamp minkey maxkey regexp code dbref symbol
+    """
+
+
+/// Words themes colour as types that are never a column's name.
+priv const HL_FIRM_TYPES: str = """
+    null restrict unbounded unique cascade high_priority low_priority nothing check cascaded nowait
+    incremental bin_pack noscan maxvalue minvalue
+    """

@@ -1,0 +1,213 @@
+/// What the app knows about each engine, in one place. The rest of the app asks a `DriverKind`
+/// for its `DriverInfo` rather than matching on engines.
+namespace db
+
+@derive(Copy, Eq, Hash)
+pub enum DriverKind {
+    Postgres
+    Mysql
+    Sqlite
+    /// Redis, and the servers that speak its protocol: Valkey, KeyDB, Dragonfly.
+    Redis
+    Clickhouse
+    Duckdb
+    Mongodb
+    /// Microsoft SQL Server and Azure SQL.
+    SqlServer
+}
+
+/// The colour an engine's badge takes, from the theme's palette.
+@derive(Copy, Eq)
+pub enum Accent { Blue, Yellow, Cyan, Red, Green, Orange, Purple, Magenta }
+
+/// What a connection to an engine can be given, which decides the fields the form shows.
+@derive(Copy, Eq)
+pub struct Supports {
+    /// TLS, with certificate files.
+    pub tls: bool
+    /// A Unix socket in place of host and port.
+    pub socket: bool
+    /// An SSH tunnel to the server.
+    pub ssh: bool
+    /// The server can offer TLS on its usual port, so `Prefer` means something. Redis can't: TLS
+    /// is a port of its own.
+    pub tls_negotiation: bool
+}
+
+pub fn Supports.server() -> Supports { Supports { tls: true, socket: true, ssh: true, tls_negotiation: true } }
+pub fn Supports.file() -> Supports { Supports { tls: false, socket: false, ssh: false, tls_negotiation: false } }
+
+pub struct DriverInfo {
+    /// How saved connections name the engine. Never changes once released.
+    pub id: str
+    pub label: str
+    /// Two letters for the badge.
+    pub short: str
+    pub accent: Accent
+    pub default_port: Option<u16> = .None
+    pub default_ssl: SslMode
+    /// The database is a file rather than a server.
+    pub file: bool = false
+    /// The editor takes SQL, rather than the engine's own commands.
+    pub sql: bool = true
+    pub supports: Supports
+    /// What an empty editor suggests typing.
+    pub example_query: str = "SELECT * FROM …"
+    /// What the database field means, as its placeholder.
+    pub database_hint: str = ""
+    /// A URL to show as an example in the form.
+    pub url_example: str
+    /// Options the driver reads, with what each does, for the form's options field.
+    pub options_help: str = ""
+    /// The column the engine keeps for every row of a table, such as Postgres's `ctid`, which
+    /// edits can find a row by when the table has no key.
+    pub row_id: Option<str> = .None
+    /// Whether a table without a key or row id can be edited by matching every column, changing
+    /// one row of those identical ones.
+    pub edit_by_all_columns: bool = false
+}
+
+/// In the order the driver list shows them. URLs are offered to each in this order too, so a
+/// catch-all reader (file paths) goes last.
+pub const DRIVERS: [DriverKind; 8] = [
+    DriverKind.Postgres, DriverKind.Mysql, DriverKind.SqlServer, DriverKind.Redis,
+    DriverKind.Mongodb, DriverKind.Clickhouse, DriverKind.Duckdb, DriverKind.Sqlite,
+]
+
+pub fn DriverKind.from_id(id: str) -> Option<DriverKind> {
+    for kind in DRIVERS { if kind.info().id == id { return .Some(kind) } }
+    .None
+}
+
+pub fn DriverKind.label(k: DriverKind) -> str { k.info().label }
+pub fn DriverKind.is_sql(k: DriverKind) -> bool { k.info().sql }
+pub fn DriverKind.is_file(k: DriverKind) -> bool { k.info().file }
+
+/// `"name"`, doubling quotes inside: the SQL standard's identifier quoting.
+pub fn quote_double(ident: str) -> str { "\"${ident.replace("\"", "\"\"")}\"" }
+
+/// `'text'`, doubling quotes inside: the SQL standard's string literal.
+pub fn quote_single(value: str) -> str { "'${value.replace("'", "''")}'" }
+
+/// `CAST(column AS TEXT)`, which Postgres and SQLite understand.
+pub fn text_cast(column: str) -> str { "CAST($column AS TEXT)" }
+
+/// `LOWER(text) LIKE LOWER(pattern) ESCAPE '\'`, which every SQL engine understands.
+pub fn lower_like(text: str, pattern: str) -> str { "LOWER($text) LIKE LOWER($pattern) ESCAPE '\\'" }
+
+/// The relation's name, quoted for use in SQL.
+pub fn qualified_name(kind: DriverKind, r: Relation) -> str {
+    match r.schema {
+        .Some(schema) => "${kind.quote_ident(schema)}.${kind.quote_ident(r.name)}"
+        .None => kind.quote_ident(r.name)
+    }
+}
+
+/// What a page selects: every column, then the row id when asked for.
+pub fn select_list(kind: DriverKind, page: PageRequest) -> str {
+    match page.row_id {
+        .Some(id) => "*, $id AS ${kind.quote_ident(ROW_ID_COLUMN)}"
+        .None => "*"
+    }
+}
+
+/// `column = 'value'`, or `IS NULL`, for each, joined with `AND`: a row by its key's text.
+pub fn key_condition(kind: DriverKind, key: Vec<ColumnValue>) -> str {
+    let parts: Vec<str> = [
+        match k.value {
+            .Some(v) => "${kind.quote_ident(k.name)} = ${kind.quote_literal(v)}"
+            .None => "${kind.quote_ident(k.name)} IS NULL"
+        } for k in key
+    ]
+    std.text.join(parts, " AND ")
+}
+
+priv fn filter_condition(kind: DriverKind, f: Filter) -> str {
+    let column = kind.quote_ident(f.column)
+    let value = kind.quote_literal(f.value)
+    let text = kind.text_expr(column)
+    let escaped = f.value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    match f.op {
+        .Eq => "$column = $value"
+        .Ne => "($column <> $value OR $column IS NULL)"
+        .Lt => "$column < $value"
+        .Le => "$column <= $value"
+        .Gt => "$column > $value"
+        .Ge => "$column >= $value"
+        .Contains => kind.ilike(text, kind.quote_literal("%$escaped%"))
+        .NotContains => "(NOT ${kind.ilike(text, kind.quote_literal("%$escaped%"))} OR $column IS NULL)"
+        .StartsWith => kind.ilike(text, kind.quote_literal("$escaped%"))
+        .EndsWith => kind.ilike(text, kind.quote_literal("%$escaped"))
+        .In => {
+            let values: Vec<str> = [kind.quote_literal(v.trim()) for v in f.value.split(",") if v.trim() != ""]
+            if values.len() == 0 { "FALSE" } else { "$column IN (${std.text.join(values, ", ")})" }
+        }
+        .IsNull => "$column IS NULL"
+        .IsNotNull => "$column IS NOT NULL"
+    }
+}
+
+/// SQL conditions for a page's filters and condition, each ready to join with `AND`.
+pub fn filter_conditions(kind: DriverKind, filters: Vec<Filter>, condition: Option<str>) -> Vec<str> {
+    let out: Vec<str> = [filter_condition(kind, f) for f in filters]
+    if condition is .Some(text) && text.trim() != "" { out.push("(${text.trim()})") }
+    out
+}
+
+/// Whether a value meets a filter, for engines that filter rows themselves. Numbers compare as
+/// numbers when both sides are; text ignores case.
+pub fn filter_matches(f: Filter, value: Option<str>) -> bool needs { base.C } {
+    let .Some(v) = value else { return f.op is .IsNull | .Ne | .NotContains }
+    let order: Ordering = match (base.parse_f64(v.trim()), base.parse_f64(f.value.trim())) {
+        (.Some(a), .Some(b)) => a.cmp(b)
+        _ => std.text.cmp(v, f.value)
+    }
+    let lower = std.text.lower(v)
+    let needle = std.text.lower(f.value)
+    match f.op {
+        .Eq => order is .Equal
+        .Ne => !(order is .Equal)
+        .Lt => order is .Less
+        .Le => !(order is .Greater)
+        .Gt => order is .Greater
+        .Ge => !(order is .Less)
+        .Contains => lower.contains(needle)
+        .NotContains => !lower.contains(needle)
+        .StartsWith => lower.starts_with(needle)
+        .EndsWith => lower.ends_with(needle)
+        .In => {
+            for one in f.value.split(",") { if one.trim() == v { return true } }
+            false
+        }
+        .IsNull => false
+        .IsNotNull => true
+    }
+}
+
+/// The statement for one page of a relation, for engines that page with `LIMIT` and `OFFSET`.
+pub fn page_sql(kind: DriverKind, r: Relation, page: PageRequest) -> str {
+    let order: Vec<str> = []
+    let sorted = ""
+    let descending = false
+    if page.order_by is .Some((column, direction)) {
+        descending = direction is .Descending
+        sorted = column.clone()
+        order.push("${kind.quote_ident(column)} ${if descending { "DESC" } else { "ASC" }}")
+    }
+    for k in page.key { if k != sorted { order.push(kind.quote_ident(k)) } }
+    let conditions = filter_conditions(kind, page.filters, page.condition)
+    let seeks = page.can_seek() && page.after is .Some(_)
+    if seeks && page.after is .Some(after) {
+        // A row comparison, `(a, b) > (…, …)`, which the SQL engines answer from the primary
+        // key's index.
+        let columns: Vec<str> = [kind.quote_ident(k) for k in page.key]
+        let values: Vec<str> = [kind.quote_literal(v) for v in after]
+        conditions.push("(${std.text.join(columns, ", ")}) ${if descending { "<" } else { ">" }} (${std.text.join(values, ", ")})")
+    }
+    let sql = "SELECT ${select_list(kind, page)} FROM ${qualified_name(kind, r)}"
+    if conditions.len() > 0 { sql.push(" WHERE ${std.text.join(conditions, " AND ")}") }
+    if order.len() > 0 { sql.push(" ORDER BY ${std.text.join(order, ", ")}") }
+    sql.push(" LIMIT ${page.limit}")
+    if !seeks { sql.push(" OFFSET ${page.offset}") }
+    sql
+}

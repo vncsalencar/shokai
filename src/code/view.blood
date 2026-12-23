@@ -1,0 +1,171 @@
+/// Where an `Editor` is on the screen: the grid its text sits on, how far it is scrolled, and what
+/// is under the pointer. The font must be fixed-width. `paint.blood` draws it, `act.blood` turns
+/// what the user does over it into changes.
+namespace code
+
+/// Colours and font. `size` is the font's in points and `line` a row's height.
+@derive(Copy)
+pub struct Look {
+    pub face: u8 = ui.FACE_MONO
+    pub size: f32 = 13.0
+    pub line: f32 = 20.0
+    pub text: ui.Color
+    pub faint: ui.Color
+    pub caret: ui.Color
+    pub selection: ui.Color
+    pub current_line: ui.Color
+    pub back: ui.Color
+    /// The lines that show how far in the text is; none when clear.
+    pub guide: ui.Color = ui.Color.clear()
+    pub thumb: ui.Color = ui.Color.clear()
+    pub thumb_over: ui.Color = ui.Color.clear()
+    pub numbers: bool = true
+}
+
+/// A coloured stretch of text.
+@derive(Copy)
+pub struct Ink { pub from: u64, pub to: u64, pub color: ui.Color, pub bold: bool = false }
+
+@derive(Copy, Eq)
+pub enum Under { Fill, Line, Box }
+
+/// Something said about a stretch of text: a found word, an error, a matched bracket.
+@derive(Copy)
+pub struct Mark { pub from: u64, pub to: u64, pub color: ui.Color, pub under: Under = .Line }
+
+@derive(Copy, Eq)
+pub enum Shape { Bar, Block, Hidden }
+
+/// What changes from one draw to the next beside the text. `inks` and `marks` are in order.
+pub struct Extras {
+    pub inks: Vec<Ink> = []
+    pub marks: Vec<Mark> = []
+    pub shape: Shape = .Bar
+    /// Where the block is, when that isn't the caret: a modal editor's cursor is on a character of
+    /// its selection and the caret after it.
+    pub block_at: Option<u64> = .None
+    /// The face of bold inks.
+    pub bold: u8 = ui.FACE_MONO
+    pub placeholder: str = ""
+    /// Lines that can fold, with the last line each would hide.
+    pub foldable: Vec<Fold> = []
+    /// Whether the scrollbar shows, beside while the pointer is on it.
+    pub bar: bool = false
+}
+
+/// Where the text was last drawn, and its grid. `x` and `y` are in the window.
+@derive(Copy, Eq)
+pub struct Seen {
+    pub x: f32, pub y: f32, pub w: f32, pub h: f32
+    pub cell: f32
+    pub line: f32
+    /// The width of the numbers beside the text.
+    pub left: f32
+    /// The columns that fit, less one for the caret.
+    pub cols: u64
+    pub snug: bool = false
+}
+
+pub const NOWHERE: Seen = Seen { x: 0.0, y: 0.0, w: 0.0, h: 0.0, cell: 8.0, line: 20.0, left: 0.0, cols: 1u64 }
+
+/// Beside the text when it has no numbers, and between them and their left edge when it has.
+const EDGE: f32 = 6.0
+/// For the arrows of what folds.
+const FOLDS: f32 = 18.0
+/// Free at the right of the text.
+const MARGIN: f32 = 10.0
+/// The scrollbar's: the area that answers the pointer, and the shortest thumb.
+const BAR: f32 = 16.0
+const THUMB: f32 = 48.0
+
+/// Measures the text of the editor `key` about to be painted in this scope.
+pub fn seen<Msg>(mut v: ui.View<Msg>, key: str, e: Editor, look: Look) -> Seen {
+    let window = v.vp()
+    let r = v.placed(key) ?? ui.Rect.new(0.0, 0.0, window.w, window.h)
+    let wide = v.measure_text("0000000000000000000000000000000000000000000000000000000000000000", ui.Font.sized(look.size, look.face)) / 64.0
+    let cell = if wide > 1.0 { wide } else { 1.0 }
+    let left = if look.numbers {
+        let digits = "${e.line_count()}".len()
+        EDGE + cell * (if digits < 3u64 { 3u64 } else { digits }).to_f32() + FOLDS + EDGE
+    } else { EDGE }
+    let fit = (r.w - left - MARGIN) / cell
+    Seen { x: r.x, y: r.y, w: r.w, h: r.h, cell, line: look.line, left, cols: if fit < 1.0 { 1u64 } else { fit.to_u64() }, snug: e.snug }
+}
+
+/// Whether the rows are the ones this view needs; the update sees to that with every act.
+fn Editor.fits(e: Editor, s: Seen) -> bool { e.wrapped == (if e.wrap { s.cols } else { 0u64 }) }
+
+/// How far down the text can go: past its end, so that the last lines needn't be at the edge.
+fn Editor.furthest(e: Editor, s: Seen) -> f32 {
+    let free = if s.snug { 0.0 } else { std.f32.max(s.h / 2.0, s.line * 3.0) }
+    std.f32.max(0.0, e.row_count().to_f32() * s.line + free - s.h)
+}
+
+/// How far the text is scrolled in this view, with the caret in sight while the editor follows it.
+pub fn Editor.scrolled(e: Editor, s: Seen) -> (f32, f32) {
+    let x = e.scroll_x
+    let y = e.scroll_y
+    if e.follow {
+        let ix = e.row_at(e.caret)
+        let top = ix.to_f32() * s.line
+        // Some lines around it show too, as far as there is room for them.
+        let near = if s.snug { 0.0 } else if s.h > s.line * 8.0 { s.line * 3.0 } else if s.h > s.line * 3.0 { s.line } else { 0.0 }
+        if y > top - near { y = top - near }
+        if y < top + s.line + near - s.h { y = top + s.line + near - s.h }
+        let at = e.column(e.row(ix).from, e.caret).to_f32() * s.cell
+        let room = s.w - s.left - s.cell
+        if x > at { x = at - s.cell * 4.0 }
+        if x < at - room { x = at - room + s.cell * 4.0 }
+    }
+    let most = e.furthest(s)
+    if y > most { y = most }
+    if y < 0.0 { y = 0.0 }
+    if e.wrap || x < 0.0 { x = 0.0 }
+    (x, y)
+}
+
+/// The bytes in sight, for a highlighter.
+pub fn Editor.sight(e: Editor, s: Seen) -> (u64, u64) {
+    let (_, y) = e.scrolled(s)
+    let first = (y / s.line).to_u64()
+    let last = ((y + s.h) / s.line).to_u64()
+    let n = e.row_count() - 1u64
+    (e.row(if first > n { n } else { first }).from, e.row(if last > n { n } else { last }).to)
+}
+
+/// The height all of the text takes, for a view that grows with it.
+pub fn Editor.tall(e: Editor, line: f32) -> f32 { e.row_count().to_f32() * line }
+
+/// The caret in the editor's own points; `seen.x` and `seen.y` make it the window's. A completion
+/// list goes under it.
+pub fn Editor.caret_box(e: Editor, s: Seen, at: u64) -> ui.Rect {
+    let (x, y) = e.scrolled(s)
+    let ix = e.row_at(at)
+    let col = e.column(e.row(ix).from, at)
+    ui.Rect.new(s.left + col.to_f32() * s.cell - x, ix.to_f32() * s.line - y, 2.0, s.line)
+}
+
+/// The byte nearest a point of the editor.
+pub fn Editor.hit(e: Editor, s: Seen, px: f32, py: f32) -> u64 {
+    let (row, cell) = e.spot(s, px, py)
+    if row >= e.row_count() { return e.text.len() }
+    let r = e.row(row)
+    e.byte_at(r.from, r.to, cell)
+}
+
+/// The row and the cell a point is nearest to, which there may be no text at.
+fn Editor.spot(e: Editor, s: Seen, px: f32, py: f32) -> (u64, u64) {
+    let (x, y) = e.scrolled(s)
+    let down = (py + y) / s.line
+    let over = (px + x - s.left) / s.cell + 0.5
+    (if down < 0.0 { 0u64 } else { down.to_u64() }, if over < 0.0 { 0u64 } else { over.to_u64() })
+}
+
+/// The scrollbar's thumb: how far down it is and how long. None when all of the text shows.
+fn Editor.thumb(e: Editor, s: Seen) -> Option<(f32, f32)> {
+    let most = e.furthest(s)
+    if most <= 0.0 || s.h <= THUMB { return .None }
+    let long = std.f32.max(THUMB, s.h * s.h / (s.h + most))
+    let (_, y) = e.scrolled(s)
+    .Some((y / most * (s.h - long), long))
+}

@@ -1,0 +1,427 @@
+/// Rows out to files and the clipboard, and CSV files into tables. Values are text, as everywhere
+/// in the app; JSON keeps them as strings, with NULL as `null`, since a client that shows values
+/// can't know which text was a number.
+namespace store
+
+@derive(Copy, Eq)
+pub enum Format { Csv, Tsv, Json, JsonLines, Insert, Markdown }
+
+pub const FORMATS: [Format; 6] = [
+    Format.Csv, Format.Tsv, Format.Json, Format.JsonLines, Format.Insert, Format.Markdown,
+]
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Csv => "CSV"
+        .Tsv => "TSV"
+        .Json => "JSON"
+        .JsonLines => "JSON Lines"
+        .Insert => "SQL INSERT statements"
+        .Markdown => "Markdown table"
+    }
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Csv => "csv"
+        .Tsv => "tsv"
+        .Json => "json"
+        .JsonLines => "jsonl"
+        .Insert => "sql"
+        .Markdown => "md"
+    }
+}
+
+/// Where `INSERT` statements insert into.
+@derive(Eq)
+pub struct InsertTarget { pub kind: db.DriverKind, pub relation: db.Relation }
+
+/// Where written rows go. `File` is an id from `base.C.file_create`.
+@derive(Copy)
+pub enum Sink { Memory, Stdout, File(u64) }
+
+/// What is held before it is handed to the sink.
+priv const BUFFER: u64 = 65_536
+
+/// Writes rows in a format as they come, so a whole table never sits in memory.
+pub struct RowWriter {
+    priv format: Format
+    priv sink: Sink
+    priv out: str = ""
+    /// For JSON, `"column":` for each key, and which column its value comes from: a name that
+    /// appears twice is one key, with the last column's value. For `INSERT`, everything before
+    /// the values.
+    priv keys: Vec<str> = []
+    priv from: Vec<u64> = []
+    priv insert: str = ""
+    priv kind: db.DriverKind = .Sqlite
+    priv width: u64 = 0
+    priv rows: u64 = 0
+}
+
+/// A JSON string, as serde writes it: only quotes, backslashes and control characters escaped.
+pub fn push_json(mut out: str, text: str) {
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 0x20 && b != '"' && b != '\\' { continue }
+        if start < i { out.push(text[start..i]) }
+        start = i + 1
+        match b {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            0x08 => out.push("\\b")
+            0x0c => out.push("\\f")
+            _ => { out.push("\\u"); std.text.push_hex_u64(mut out, b.to_u64(), 4) }
+        }
+    }
+    if start == 0 { out.push(text) } else if start < text.len() { out.push(text[start..]) }
+    out.push("\"")
+}
+
+pub fn json_text(text: str) -> str { let out = ""; push_json(mut out, text); out }
+
+/// Quoted where needed, as RFC 4180 has it; NULL is an empty field.
+priv fn push_csv(mut out: str, v: str) {
+    let plain = !(v.starts_with(" ") || v.ends_with(" "))
+    for i in 0..v.len() {
+        let b: u8 = v.byte(i)
+        if b == ',' || b == '"' || b == '\n' || b == '\r' { plain = false; break }
+    }
+    if plain { out.push(v); return }
+    out.push("\"")
+    out.push(v.replace("\"", "\"\""))
+    out.push("\"")
+}
+
+/// Tabs and line breaks escaped, as spreadsheets paste them.
+priv fn push_tsv(mut out: str, v: str) {
+    out.push(v.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r"))
+}
+
+priv fn push_markdown(mut out: str, v: str) {
+    out.push(v.replace("|", "\\|").replace("\n", " ").replace("\r", " "))
+}
+
+/// Starts writing: a header, for the formats that have one.
+pub fn RowWriter.new(format: Format, columns: Vec<str>, target: Option<InsertTarget>, sink: Sink) -> RowWriter needs { base.C } fails { base.Fault } {
+    let w = RowWriter { format, sink, width: columns.len() }
+    match format {
+        .Csv | .Tsv | .Markdown => {
+            let header: Vec<Option<str>> = [.Some(c.clone()) for c in columns]
+            w.line(db.Row.from(header))
+            if format is .Markdown {
+                let rules: Vec<str> = [" --- " for _ in columns]
+                w.out.push("|${std.text.join(rules, "|")}|\n")
+            }
+        }
+        .Json | .JsonLines => {
+            if format is .Json { w.out.push("[") }
+            for i in 0..columns.len() {
+                let key = json_text(columns[i])
+                key.push(":")
+                match (w.keys.find_index { k => k == key }) {
+                    .Some(at) => w.from[at] = i
+                    .None => { w.keys.push(key); w.from.push(i) }
+                }
+            }
+        }
+        .Insert => if target is .Some(t) {
+            w.kind = t.kind
+            let names: Vec<str> = [t.kind.quote_ident(c) for c in columns]
+            w.insert = "INSERT INTO ${db.qualified_name(t.kind, t.relation)} (${std.text.join(names, ", ")}) VALUES ("
+        }
+    }
+    w.flush_full()?
+    w
+}
+
+/// A row of the formats that are lines of cells.
+priv fn RowWriter.line(mut w: RowWriter, row: db.Row) {
+    if w.format is .Markdown { w.out.push("| ") }
+    for i in 0..w.width {
+        if i > 0 { w.out.push(match w.format { .Csv => ",", .Tsv => "\t", _ => " | " }) }
+        match row.get(i) {
+            .Some(v) => match w.format {
+                .Csv => push_csv(mut w.out, v)
+                .Tsv => push_tsv(mut w.out, v)
+                _ => push_markdown(mut w.out, v)
+            }
+            .None => if !(w.format is .Csv) { w.out.push("NULL") }
+        }
+    }
+    if w.format is .Markdown { w.out.push(" |") }
+    w.out.push("\n")
+}
+
+/// Writes one row; values past the columns given to `new` are left out.
+pub fn RowWriter.row(mut w: RowWriter, row: db.Row) needs { base.C } fails { base.Fault } {
+    match w.format {
+        .Csv | .Tsv | .Markdown => w.line(row)
+        .Json | .JsonLines => {
+            if w.format is .Json { w.out.push(if w.rows == 0 { "\n  {" } else { ",\n  {" }) } else { w.out.push("{") }
+            for i in 0..w.keys.len() {
+                if i > 0 { w.out.push(",") }
+                w.out.push(w.keys[i])
+                match row.get(w.from[i]) { .Some(v) => push_json(mut w.out, v), .None => w.out.push("null") }
+            }
+            w.out.push(if w.format is .Json { "}" } else { "}\n" })
+        }
+        .Insert => {
+            if w.insert == "" { fail base.Fault { msg: "INSERT statements need a table to insert into" } }
+            w.out.push(w.insert)
+            for i in 0..w.width {
+                if i > 0 { w.out.push(", ") }
+                match row.get(i) { .Some(v) => w.out.push(w.kind.quote_literal(v)), .None => w.out.push("NULL") }
+            }
+            w.out.push(");\n")
+        }
+    }
+    w.rows += 1
+    w.flush_full()?
+}
+
+priv fn RowWriter.flush_full(mut w: RowWriter) needs { base.C } fails { base.Fault } {
+    if w.out.len() >= BUFFER { w.flush()? }
+}
+
+priv fn RowWriter.flush(mut w: RowWriter) needs { base.C } fails { base.Fault } {
+    let ok = match w.sink {
+        .Memory => return
+        .Stdout => base.C.stdout_write(w.out)
+        .File(id) => base.C.file_write(id, w.out)
+    }
+    if ok == 0 { fail base.c_fault() }
+    w.out.clear()
+}
+
+/// Ends the output, closing its file, and returns how many rows were written.
+pub fn RowWriter.finish(mut w: RowWriter) -> u64 needs { base.C } fails { base.Fault } {
+    if w.format is .Json { w.out.push(if w.rows == 0 { "]\n" } else { "\n]\n" }) }
+    w.flush()?
+    if w.sink is .File(id) && base.C.file_close(id) == 0 { fail base.c_fault() }
+    w.rows
+}
+
+/// Rows as text in a format, for the clipboard.
+pub fn to_text(format: Format, columns: Vec<str>, rows: Vec<Vec<Option<str>>>, target: Option<InsertTarget>) -> str needs { base.C } fails { base.Fault } {
+    let w = RowWriter.new(format, columns, target, .Memory)?
+    for row in rows { w.row(db.Row.from(row))? }
+    let _ = w.finish()?
+    w.out.trim_end()
+}
+
+/// A writer for a new file.
+pub fn file_writer(format: Format, columns: Vec<str>, target: Option<InsertTarget>, path: str) -> RowWriter needs { base.C } fails { base.Fault } {
+    let id = base.C.file_create(path)
+    if id == 0 { fail base.c_fault().context("couldn't create $path") }
+    RowWriter.new(format, columns, target, .File(id))?
+}
+
+/// A file name to suggest: the table's or query's name, and the extension.
+pub fn suggested_name(stem: str, format: Format) -> str {
+    let name = ""
+    for c in stem.chars() {
+        if std.text.is_alphanumeric(c) || c == '-' || c == '_' || c == '.' { name.push_char(c) } else { name.push("_") }
+    }
+    "$name.${format.extension()}"
+}
+
+/// The folder an export is suggested in: the user's downloads, or home.
+pub fn export_dir() -> str needs { base.C, base.Sys } {
+    let .Some(home) = base.env(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) else { return "." }
+    if !(std.os.target() is .Linux) { return "$home/Downloads" }
+    // The XDG user directories, which a desktop names in the user's language.
+    let config = base.env("XDG_CONFIG_HOME") ?? "$home/.config"
+    let named: Option<str> = .None
+    for line in (base.read_text("$config/user-dirs.dirs") ?? "").lines() {
+        let .Some(value) = base.after(line.trim(), "XDG_DOWNLOAD_DIR=\"") else { continue }
+        let dir = (base.rcut(value, "\"") ?? (value, "")).0
+        if base.after(dir, "$$HOME/") is .Some(rest) {
+            // Pointing one at the home folder turns it off.
+            named = if rest == "" { .None } else { .Some("$home/$rest") }
+        } else if dir.starts_with("/") {
+            named = .Some(dir)
+        }
+    }
+    named ?? home
+}
+
+// ---- CSV files into tables ----------------------------------------------------------------------
+
+/// Reads RFC 4180 text one record at a time. Blank lines are skipped, and a quote inside a field
+/// that didn't start with one is a character like any other.
+priv struct CsvReader {
+    at: u64 = 0
+    line: u64 = 1
+}
+
+priv fn CsvReader.next(mut r: CsvReader, text: str) -> Option<Vec<str>> {
+    let n = text.len()
+    while r.at < n && (text.byte(r.at) == '\n' || text.byte(r.at) == '\r') {
+        if text.byte(r.at) == '\n' { r.line += 1 }
+        r.at += 1
+    }
+    if r.at >= n { return .None }
+    let fields: Vec<str> = []
+    loop {
+        let field = ""
+        if r.at < n && text.byte(r.at) == '"' {
+            r.at += 1
+            while r.at < n {
+                let start = r.at
+                while r.at < n && text.byte(r.at) != '"' {
+                    if text.byte(r.at) == '\n' { r.line += 1 }
+                    r.at += 1
+                }
+                field.push(text[start..r.at])
+                r.at += 1
+                // A doubled quote is a quote; a single one ended the quoting.
+                if r.at < n && text.byte(r.at) == '"' { field.push("\""); r.at += 1 } else { break }
+            }
+        }
+        let start = if r.at < n { r.at } else { n }
+        r.at = start
+        while r.at < n && text.byte(r.at) != ',' && text.byte(r.at) != '\n' && text.byte(r.at) != '\r' { r.at += 1 }
+        if start < r.at { field.push(text[start..r.at]) }
+        fields.push(field)
+        if r.at < n && text.byte(r.at) == ',' { r.at += 1; continue }
+        if r.at < n {
+            if text.byte(r.at) == '\r' && r.at + 1 < n && text.byte(r.at + 1) == '\n' { r.at += 1 }
+            r.at += 1
+            r.line += 1
+        }
+        return .Some(fields)
+    }
+}
+
+/// A CSV file read for a table: its rows as inserts of the columns the header names. An empty
+/// field is NULL.
+@derive(Eq)
+pub struct CsvImport {
+    pub columns: Vec<str> = []
+    pub rows: Vec<Vec<Option<str>>> = []
+}
+
+/// A system error as Rust words it: `No such file or directory (os error 2)`.
+pub fn os_words(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => 2
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .Invalid => 22
+        .BrokenPipe => 32
+        .NotEmpty => 39
+        .Other { code } => code
+        _ => 0
+    }
+    if code == 0 { e.kind.message() } else { "${e.kind.message()} (os error $code)" }
+}
+
+/// Reads a CSV file whose header names some of `table_columns`, matched without regard to case.
+/// A header the table doesn't have is an error, rather than data quietly left out.
+pub fn CsvImport.read(path: str, table_columns: Vec<str>) -> CsvImport needs { base.Sys } fails { base.Fault } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail base.Fault { msg: os_words(std.sys.IoError { kind, path: at }) }.context("couldn't open $path")
+        std.Malformed { .. } => fail base.Fault { msg: "couldn't read $path: it isn't UTF-8 text" }
+    }
+    CsvImport.parse(text, table_columns)?
+}
+
+pub fn CsvImport.parse(text: str, table_columns: Vec<str>) -> CsvImport fails { base.Fault } {
+    let r = CsvReader {}
+    if text.starts_with("\u{feff}") { r.at = 3 }
+    let header = r.next(text) ?? []
+    let out = CsvImport {}
+    let unknown: Vec<str> = []
+    for h in header {
+        let name = h.trim()
+        while base.after(name, "\u{feff}") is .Some(rest) { name = rest.clone() }
+        match (table_columns.find_index { c => base.same_ignoring_case(c, name) }) {
+            .Some(i) => out.columns.push(table_columns[i].clone())
+            .None => unknown.push(name)
+        }
+    }
+    if unknown.len() > 0 {
+        fail base.Fault { msg: "the table has no column${if unknown.len() == 1 { "" } else { "s" }} ${std.text.join(unknown, ", ")}" }
+    }
+    loop {
+        let line = r.line
+        let at = r.at
+        let .Some(record) = r.next(text) else { return out }
+        let number = out.rows.len() + 1
+        if record.len() != header.len() {
+            fail base.Fault { msg: "row ${number + 1} can't be read: CSV error: record $number (line: $line, byte: $at): found record with ${record.len()} fields, but the previous record has ${header.len()} fields" }
+        }
+        out.rows.push([if f == "" { .None } else { .Some(f.clone()) } for f in record])
+    }
+}
+
+/// The rows from `at` as inserts, `size` of them at most; none past the end. Called with `at`
+/// going up by `size`, it goes through the file in batches.
+pub fn CsvImport.batch(c: CsvImport, at: u64, size: u64) -> Vec<db.RowChange> {
+    let out: Vec<db.RowChange> = []
+    let i = at
+    while i < c.rows.len() && i < at + size {
+        let values: Vec<db.ColumnValue> = []
+        for k in 0..c.columns.len() { values.push(db.ColumnValue { name: c.columns[k].clone(), value: c.rows[i][k].clone() }) }
+        out.push(.Insert(values))
+        i += 1
+    }
+    out
+}
+
+// ---- A whole table ------------------------------------------------------------------------------
+
+/// Rows fetched per page when exporting a whole table.
+priv const EXPORT_PAGE: u64 = 2000
+
+/// Writes every row of a relation that meets the page's filters, in its order, to a file, a page
+/// at a time, and returns how many. Blocks for as long as that takes.
+pub fn export_relation(mut c: db.Conn, r: db.Relation, page: db.PageRequest, format: Format, path: str) -> u64 needs { base.C } fails { base.Fault } {
+    // Whole values: a file has no cell to cut them for.
+    let ask = db.PageRequest { offset: 0, after: .None, limit: EXPORT_PAGE, cell_bytes: db.WHOLE, ..page.clone() }
+    let first = c.fetch_page(r, ask)?
+    // Pages that follow the engine's row id carry it last; the file doesn't.
+    let width = first.columns.len()
+    let shown = if ask.row_id is .Some(_) && width > 0 && first.columns[width - 1] == db.ROW_ID_COLUMN { width - 1 } else { width }
+    let w = file_writer(format, [first.columns[i].clone() for i in 0..shown], .Some(InsertTarget { kind: c.kind, relation: r.clone() }), path)?
+    match (try export_pages(mut c, r, move ask, shown, move first, mut w)) {
+        .Ok(_) => w.finish()?
+        .Err(e) => {
+            if w.sink is .File(id) { let _ = base.C.file_close(id) }
+            fail e.clone()
+        }
+    }
+}
+
+priv fn export_pages(mut c: db.Conn, r: db.Relation, move ask: db.PageRequest, shown: u64, move got: db.QueryResult, mut w: RowWriter) needs { base.C } fails { base.Fault } {
+    loop {
+        for row in got.rows { w.row(row)? }
+        let fetched = got.rows.len()
+        if fetched < ask.limit { return }
+        ask.offset += fetched
+        if ask.can_seek() {
+            let last = got.rows[fetched - 1].clone()
+            ask.after = if shown < got.columns.len() {
+                match last.value(shown) { .Some(id) => .Some([id]), .None => .None }
+            } else {
+                seek_values(ask.key, got.columns, last)
+            }
+        }
+        got = c.fetch_page(r, ask)?
+    }
+}
+
+/// The key of a row, or nothing when a part of it is missing or NULL.
+priv fn seek_values(key: Vec<str>, columns: Vec<str>, row: db.Row) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for k in key { out.push(row.value(columns.find_index { c => c == k }?)?) }
+    .Some(out)
+}

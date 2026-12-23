@@ -1,0 +1,286 @@
+/// Draws the docks: each group's strip of tabs, what its tab holds, the lines between groups, and
+/// a tab being dragged.
+namespace app
+
+/// Where a group's tabs stand in its strip.
+struct Strip {
+    pub group: u64
+    pub at: ui.Rect
+    pub tabs: Vec<u64> = []
+    /// Which of them shows.
+    pub on: u64 = 0
+    /// Each tab's left side, before scrolling, and its width.
+    pub spots: Vec<(f32, f32)> = []
+    /// How wide the part with the tabs is; the rest has the buttons.
+    pub room: f32 = 0.0
+    pub scroll: f32 = 0.0
+}
+
+/// The empty place after the tabs, to drop one on.
+const FILLER: f32 = 64.0
+
+fn Space.tab_title(s: Space, id: u64) -> str {
+    if id == SIDE { return "Tables" }
+    if s.tab_at(id) is .Some(i) { s.tabs[i].title() } else { "" }
+}
+fn Space.tab_face(s: Space, id: u64) -> u8 {
+    if s.tab_at(id) is .Some(i) && s.tabs[i].is_preview() { look.FACE_UI_ITALIC } else { look.FACE_UI }
+}
+
+fn Space.tab_wide(s: Space, mut v: ui.View<Msg>, id: u64, cx: look.Ctx) -> f32 {
+    let l = cx.look
+    let w = 24.0 + v.measure_text(s.tab_title(id), ui.Font.sized(l.sm(), s.tab_face(id)))
+    if id != SIDE {
+        w += l.sm() + l.rem * 0.375
+        if cx.links.len() > 1 { w += l.rem * 0.825 }
+        if s.dock.is_loose(id) { w += 24.0 }
+    }
+    if s.tab_at(id) is .Some(i) && s.tabs[i].unsaved() is .Some(_) { w += l.rem * 0.875 }
+    std.f32.floor(w + 1.5)
+}
+
+fn Space.strip(s: Space, mut v: ui.View<Msg>, p: Pane, cx: look.Ctx) -> Strip {
+    let (tabs, on) = s.dock.tabs_of(p.group)
+    let out = Strip { group: p.group, at: ui.Rect { h: STRIP, ..p.at }, on }
+    let button = cx.look.rem * 1.25
+    out.room = std.f32.max(0.0, p.at.w - 17.0 - button - (if s.dock.zoomed == p.group { button + 4.0 } else { 0.0 }))
+    let x: f32 = 0.0
+    for t in tabs { let w = s.tab_wide(mut v, t, cx); out.spots.push((x, w)); x += w }
+    let most = std.f32.max(0.0, x + (if tabs.len() > 1 { FILLER } else { 0.0 }) - out.room)
+    let held: Option<f32> = .None
+    for (g, y) in s.strips { if g == p.group { held = .Some(y) } }
+    if held is .Some(at) { out.scroll = at } else if on < out.spots.len() {
+        // No further than the tab on show asks for.
+        let (from, w) = out.spots[on]
+        out.scroll = std.f32.max(0.0, from + w - out.room)
+    }
+    out.scroll = std.f32.max(0.0, std.f32.min(out.scroll, most))
+    out.tabs = tabs
+    out
+}
+
+/// What a tab let go at a point of the window would do.
+fn drop_at(strips: Vec<Strip>, panes: Vec<Pane>, x: f32, y: f32) -> Drop {
+    for i in 0..strips.len() {
+        let st = strips[i]
+        if !holds(st.at, x, y) { continue }
+        let px = x - st.at.x
+        if px >= st.room { return .Nowhere }
+        for k in 0..st.tabs.len() {
+            let (from, w) = st.spots[k]
+            if px + st.scroll >= from && px + st.scroll < from + w { return .Before { tab: st.tabs[k] } }
+        }
+        return .End { group: st.group }
+    }
+    for p in panes {
+        let body = under_strip(p.at)
+        if holds(body, x, y) { return aim(body, p.group, x, y) }
+    }
+    .Nowhere
+}
+fn holds(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+fn under_strip(at: ui.Rect) -> ui.Rect { ui.Rect { x: at.x, y: at.y + STRIP, w: at.w, h: std.f32.max(0.0, at.h - STRIP) } }
+
+/// Puts something at a place of the stack it is in. Padding is the only way to.
+@inline
+fn put(mut v: ui.View<Msg>, key: str, at: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+    let (x, y) = (std.f32.max(0.0, at.x), std.f32.max(0.0, at.y))
+    let style = v.style(ui.Style { pad: ui.Insets { left: x, top: y }, clip_children: true })
+    v.stack(key, ui.Box { w: .Fixed(x + at.w), h: .Fixed(y + at.h), style }) { mut v => body(mut v) }
+}
+
+pub fn docks_draw(mut v: ui.View<Msg>, s: Space, cx: look.Ctx) {
+    let area = s.area
+    let (panes, grips) = s.dock.places(area)
+    let strips: Vec<Strip> = []
+    for p in panes { strips.push(s.strip(mut v, p, cx)) }
+    v.stack("body", ui.Box.fill()) { mut v =>
+        for p in panes {
+            let (tabs, on) = s.dock.tabs_of(p.group)
+            if tabs.is_empty() { continue }
+            let id = tabs[on]
+            let at = under_strip(p.at)
+            put(mut v, "tab-$id", ui.Rect { x: at.x - area.x, y: at.y - area.y, ..at }) { mut v =>
+                if id == SIDE { sidebar_draw(mut v, s.side, at, cx) } else if s.tab_at(id) is .Some(i) { tab_draw(mut v, s.tabs[i], cx) }
+            }
+        }
+        for i in 0..strips.len() {
+            let at = strips[i].at
+            put(mut v, "strip-${strips[i].group}", ui.Rect { x: at.x - area.x, y: at.y - area.y, ..at }) { mut v => s.strip_draw(mut v, i, strips, panes, cx) }
+        }
+        for g in grips { grip_draw(mut v, g, area, s.pull is .Some(_), cx) }
+    }
+}
+
+fn Space.strip_draw(s: Space, mut v: ui.View<Msg>, ix: u64, strips: Vec<Strip>, panes: Vec<Pane>, cx: look.Ctx) {
+    let t = cx.look.t
+    let st = strips[ix]
+    let group = st.group
+    let over: Drop = if s.drag is .Some(d) && d.live { d.over } else { .Nowhere }
+    let bar = v.style(ui.Style { bg: .Some(look.tint(t.tab_bar)) })
+    v.row("bar", ui.Box { h: .Fill, style: bar }) { mut v =>
+        let used: f32 = 0.0
+        for k in 0..st.tabs.len() {
+            let (from, w) = st.spots[k]
+            // What is scrolled out at the left is cut from the first one that shows.
+            let cut = std.f32.max(0.0, st.scroll - from)
+            let shows = std.f32.min(w - cut, st.room - used)
+            if shows <= 0.0 { continue }
+            used += shows
+            let aimed = over is .Before { tab } && tab == st.tabs[k]
+            s.one_tab(mut v, st, k, cut, shows, w, aimed, strips, panes, cx)
+        }
+        let rest = std.f32.max(0.0, st.room - used)
+        if rest > 0.0 {
+            let aimed = over is .End { group: g } && g == group
+            let fill = v.style(ui.Style { bg: if aimed { .Some(cx.look.veil(t.drop_target)) } else { .None } })
+            v.stack("filler", ui.Box { w: .Fixed(rest), h: .Fill, style: fill }) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, STRIP - 1.0, rest, 1.0), fill: look.tint(t.border) }) }
+            let at = st.scroll
+            v.on_input { move e => if e.kind is .Wheel { dx, dy, .. } { .Send(.Space { m: .Strip { group, x: at + dx + dy } }) } else { .Pass } }
+        }
+        let tail = st.at.w - st.room
+        v.row("tail", ui.Box { w: .Fixed(tail), h: .Fill, gap: 4.0, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, STRIP - 1.0, tail, 1.0), fill: look.tint(t.border) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, STRIP), fill: look.tint(t.border) })
+            if s.dock.zoomed == group { cx.look.button(mut v, "restore", look.Button { icon: "minimize-2", kind: .Ghost, tiny: true, on: true, tip: "Zoom Out" }, .Space { m: .Zoom { group } }) }
+            cx.look.button(mut v, "more", look.Button { icon: "ellipsis", kind: .Ghost, tiny: true, on: s.over is .Menu { of, .. } && of is .Group { group: g, .. } && g == group }, .Space { m: .GroupMenu { group, x: st.at.x + st.at.w - 8.0, y: st.at.y + STRIP - 4.0 } })
+        }
+    }
+}
+
+/// A tab `shows` wide of its `w`, with `cut` of it gone at the left.
+fn Space.one_tab(s: Space, mut v: ui.View<Msg>, st: Strip, k: u64, cut: f32, shows: f32, w: f32, aimed: bool, strips: Vec<Strip>, panes: Vec<Pane>, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let id = st.tabs[k]
+    let on = k == st.on
+    let title = s.tab_title(id)
+    let face = s.tab_face(id)
+    let tab = s.tab_at(id)
+    let fg = if on { t.tab_active_foreground } else { t.tab_foreground }
+    let line = look.tint(t.border)
+    let mid = (STRIP - 1.0) / 2.0
+    let style = v.style(ui.Style { bg: if on { .Some(look.tint(t.tab_active)) } else { .None }, clip_children: true })
+    let loose = s.dock.is_loose(id)
+    v.stack("tab-$id", ui.Box { w: .Fixed(shows), h: .Fill, style }) { mut v =>
+        v.describe(ui.EXPANDED, title)
+        // The line under the strip runs on under every tab but the one that shows.
+        if !on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, STRIP - 1.0, shows, 1.0), fill: line }) }
+        if on && k > 0 && cut == 0.0 && !aimed { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, STRIP), fill: line }) }
+        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - cut - 1.0, 0.0, 1.0, STRIP), fill: line }) }
+        if aimed { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, STRIP), fill: look.tint(t.drag_border) }) }
+        let x = 12.0 - cut
+        let icon_x = x
+        if tab is .Some(_) { x += l.sm() + l.rem * 0.375 }
+        if tab is .Some(i) && cx.links.len() > 1 {
+            if cx.link(s.tabs[i].on()) is .Some(n) {
+                let d = l.rem * 0.45
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, mid - d / 2.0, d, d), fill: look.tint(l.dot(cx.links[n].source)), radius: d / 2.0 })
+            }
+            x += l.rem * 0.825
+        }
+        let font = ui.Font.sized(l.sm(), face)
+        let wide = v.measure_text(title, font)
+        let _ = v.paint_text(title, ui.PaintText { at: ui.Rect.new(x, mid - l.sm(), wide + 2.0, l.sm() * 2.0), color: look.tint(fg), font })
+        x += wide
+        if tab is .Some(i) && s.tabs[i].unsaved() is .Some(_) {
+            let d = l.rem * 0.5
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + l.rem * 0.375, mid - d / 2.0, d, d), fill: look.tint(t.warning), radius: d / 2.0 })
+        }
+        if tab is .Some(i) && icon_x >= 0.0 {
+            let c = t.muted_foreground
+            if s.tabs[i].busy() {
+                // `beat` turns twice a second while anything is busy.
+                let up = v.spring("pulse", if s.beat { 1.0 } else { 0.35 }, ui.motion.Token { enter: PULSE, exit: PULSE })
+                c = t.primary.opacity(up)
+            }
+            put(mut v, "icon", ui.Rect.new(icon_x, mid - l.sm() / 2.0, l.sm(), l.sm())) { mut v => l.icon(mut v, "mark", s.tabs[i].icon(), l.sm(), c) }
+        }
+        let cross = w - cut - 28.0
+        if tab is .Some(_) && loose && cross >= 0.0 && cross + 20.0 <= shows + 8.0 {
+            put(mut v, "cross", ui.Rect.new(cross, mid - 10.0, 20.0, 20.0)) { mut v =>
+                let around = v.style(ui.Style { radius: t.radius, hover_bg: .Some(look.tint(t.secondary_hover)), pressed_bg: .Some(look.tint(t.secondary_active)) })
+                v.row("close", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: around }) { mut v =>
+                    v.on_click(.Space { m: .Close { id } })
+                    v.describe(ui.EXPANDED, "Close $title")
+                    l.icon(mut v, "x", "x", 12.0, fg)
+                }
+            }
+        }
+    }
+    let held = s.drag is .Some(d) && d.tab == id
+    let (group, at) = (st.group, st.scroll)
+    v.on_input { move e =>
+        let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.Space { m: .Press { tab: id, x, y, gx: e.x + cut, gy: e.y } })
+            .Move => if held { .Send(.Space { m: .Drag { x, y, over: drop_at(strips, panes, x, y) } }) } else { .Pass }
+            .Up { .. } => if held { .Send(.Space { m: .LetGo }) } else { .Pass }
+            .Cancel => if held { .Send(.Space { m: .CallOff }) } else { .Pass }
+            .Wheel { dx, dy, .. } => .Send(.Space { m: .Strip { group, x: at + dx + dy } })
+            _ => .Pass
+        }
+    }
+}
+const PULSE: ui.motion.Spring = ui.motion.Spring { duration: 0.6, bounce: 0.0 }
+
+/// The line between two groups, with a wider band around it to take it by.
+fn grip_draw(mut v: ui.View<Msg>, g: Grip, area: ui.Rect, pulling: bool, cx: look.Ctx) {
+    let t = cx.look.t
+    let key = "grip-${g.split}-${g.ix}"
+    let (x, y) = (g.at.x - area.x, g.at.y - area.y)
+    let reach: f32 = if g.split == 0 { 5.0 } else { 9.0 }
+    let band = if g.down { ui.Rect.new(x, y - 4.0, g.at.w, reach) } else { ui.Rect.new(x - 4.0, y, reach, g.at.h) }
+    put(mut v, key, band) { mut v =>
+        let node = v.scope_id().child("band")
+        let near = v.is_hovered(node)
+        let (long, seen): (f32, f32) = if near && pulling { (44.0, 0.9) } else if near { (20.0, 0.35) } else { (0.0, 0.0) }
+        let long = v.spring("long", long, ui.motion.INSTANT)
+        let seen = v.spring("seen", seen, ui.motion.INSTANT)
+        v.stack("band", ui.Box.fill()) { mut v =>
+            let line = if g.down { ui.Rect.new(0.0, 4.0, band.w, 1.0) } else { ui.Rect.new(4.0, 0.0, 1.0, band.h) }
+            let _ = v.paint_rect(ui.PaintRect { at: line, fill: look.tint(t.border) })
+            if seen > 0.01 && long > 1.0 {
+                let pill = if g.down { ui.Rect.new((band.w - long) / 2.0, 3.0, long, 3.0) } else { ui.Rect.new(3.0, (band.h - long) / 2.0, 3.0, long) }
+                let _ = v.paint_rect(ui.PaintRect { at: pill, fill: look.tint(t.muted_foreground.opacity(seen)), radius: 1.5 })
+            }
+        }
+        v.cursor(if g.down { .ResizeNS } else { .ResizeEW })
+        v.on_drag { e => .Some(.Space { m: .Pull { grip: g, by: if g.down { e.dy } else { e.dx }, kind: e.kind } }) }
+    }
+}
+
+/// The tab under the pointer, and where it would go.
+pub fn drag_draw(mut v: ui.View<Msg>, s: Space, cx: look.Ctx) {
+    let .Some(d) = s.drag else { return }
+    if !d.live { return }
+    let l = cx.look
+    let t = l.t
+    v.key(.Escape, ui.Mods {}, .Space { m: .CallOff })
+    let aim: Option<(u64, Option<Edge>)> = match d.over { .Into { group } => .Some((group, .None)), .Beside { group, edge } => .Some((group, .Some(edge))), _ => .None }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("drag", ui.Box { h: .Fill, style: over }) { mut v =>
+        if aim is .Some((group, edge)) {
+            let (panes, _) = s.dock.places(s.area)
+            for p in panes {
+                if p.group != group { continue }
+                let to = landing(under_strip(p.at), edge)
+                let at = ui.Rect {
+                    x: v.spring("x", to.x, ui.motion.SWIFT), y: v.spring("y", to.y, ui.motion.SWIFT)
+                    w: v.spring("w", to.w, ui.motion.SWIFT), h: v.spring("h", to.h, ui.motion.SWIFT)
+                }
+                let fill = v.style(ui.Style { bg: .Some(l.veil(t.drop_target)) })
+                put(mut v, "landing", at) { mut v => v.rect("fill", ui.Box { h: .Fill, style: fill }) }
+            }
+        }
+        let card = v.style(ui.Style { bg: .Some(look.tint(t.tab_active)), border: .Some(look.tint(t.border)), border_w: 1.0, radius: t.radius, opacity: 0.75, clip_children: true, pad: ui.Insets.xy(12.0, 0.0) })
+        put(mut v, "card", ui.Rect.new(d.x - d.gx, d.y - d.gy, l.rem * 6.0, l.rem * 2.1875)) { mut v =>
+            v.row("tab", ui.Box { h: .Fill, gap: l.rem * 0.375, align: .Center, style: card }) { mut v =>
+                if s.tab_at(d.tab) is .Some(i) { l.icon(mut v, "icon", s.tabs[i].icon(), l.sm(), t.muted_foreground) }
+                // Cut off, not shortened.
+                let text = v.style(look.ink(t.tab_foreground, l.rem, s.tab_face(d.tab)))
+                v.row("words", ui.Box { w: .Fixed(400.0), align: .Center }) { mut v => v.text("title", s.tab_title(d.tab), text) }
+            }
+        }
+    }
+}

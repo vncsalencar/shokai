@@ -1,0 +1,4 @@
+/// Shōkai, and the parts of Blood it carries a patched copy of.
+Workspace {
+    members: ["src", "vendor/**"]
+}

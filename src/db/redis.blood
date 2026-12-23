@@ -1,0 +1,875 @@
+/// Redis, and what speaks its protocol: Valkey, KeyDB, Dragonfly. A key-value store fits the
+/// client's tables like this:
+///
+/// - Each logical database (`db0`, `db1`, …) is a table, with a row per key: its name, type, time
+///   to live and value. Keys are read with `SCAN`, never `KEYS`, so a large database isn't blocked
+///   while a page loads.
+/// - A value shows as text for a string and as JSON for the other types. A long collection shows
+///   its first items, marked as cut like a long text value, and the grid fetches the rest when it
+///   is copied or edited.
+/// - Editing a cell writes the value back in its own type: JSON for a hash, list, set or sorted
+///   set, keeping the key's time to live.
+/// - The query editor takes commands one per line, quoted as in `redis-cli`.
+namespace db
+
+/// Items of a collection shown in its cell before it counts as cut.
+priv const RD_ITEMS: u64 = 100
+/// Entries of a stream shown in its cell.
+priv const RD_ENTRIES: u64 = 10
+/// The most keys read to sort a database by name; past this the sort covers only the keys read.
+priv const RD_SORTED: u64 = 100_000
+/// How many keys one `SCAN` call is asked for.
+priv const RD_SCAN: u64 = 1000
+
+/// Commands that never finish with a reply, which a grid can't show.
+priv const RD_STREAMING: [str; 7] = ["SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "MONITOR", "SYNC", "PSYNC", "REPLCONF"]
+/// Commands whose scripts can write, which the server doesn't count as writing.
+priv const RD_SCRIPTS: [str; 3] = ["EVAL", "EVALSHA", "FCALL"]
+
+priv const RD_COLUMNS: [str; 4] = ["key", "type", "ttl", "value"]
+
+pub struct Redis {
+    priv net: base.Net = base.Net.none()
+    priv params: ConnectParams = ConnectParams { kind: .Redis, ssl: .Disable }
+    priv name: str = ""
+    /// The database the editor's commands run on: the one connected to, or the last `SELECT` typed.
+    priv db: i64 = 0
+    /// The database the connection has selected, which reading another database's keys changes.
+    priv selected: i64 = 0
+    /// The connection's id, for unblocking a command from another connection. 0 when unknown.
+    priv client: u64 = 0
+    priv scan: RdScan = RdScan {}
+    /// Refuse commands that write.
+    priv read_only: bool = false
+    /// What writes among a command and its subcommands, as the server said: `set`,
+    /// `xgroup|create`.
+    priv known: std.Map<str, Vec<str>> = std.Map.new()
+}
+
+/// Where the last page of keys ended, so the next page goes on from there.
+priv struct RdScan {
+    active: bool = false
+    db: i64 = 0
+    order: Option<SortDirection> = .None
+    /// The `MATCH` pattern and `TYPE` the scan asks the server for.
+    pattern: str = ""
+    kind: Option<str> = .None
+    /// Keys found, in order, of which the first `taken` were shown. For a sorted read, all of them.
+    found: Vec<Vec<u8>> = []
+    taken: u64 = 0
+    /// The `SCAN` cursor, or `None` once the scan is through.
+    cursor: Option<str> = .None
+    /// How many keys pages have shown, and the last of them.
+    served: u64 = 0
+    last: Option<str> = .None
+}
+
+priv fn RdScan.is_done(s: RdScan) -> bool { s.taken == s.found.len() && s.cursor is .None }
+
+// ---- Connection strings -------------------------------------------------------------------------
+
+/// `redis://`, `rediss://` (TLS), `valkey://`, `valkeys://`, and sockets as `redis+unix:///path`
+/// or `unix:///path`, with the database in the path or in `?db=`.
+pub fn parse_redis(text: str) -> Option<ConnectParams> fails { base.Fault } {
+    for scheme in ["redis://", "valkey://", "rediss://", "valkeys://"] {
+        let .Some(rest) = base.after(text, scheme) else { continue }
+        let parts = split_url(rest)?
+        let p = ConnectParams.new(.Redis)
+        let tls = base.among(scheme, ["rediss://", "valkeys://"])
+        parts.apply(mut p)
+        // `#insecure` skips checking the certificate, as in other clients.
+        p.ssl = if !tls { .Disable } else if parts.fragment == "insecure" { .Require } else { .VerifyFull }
+        rd_query(mut p, parts)
+        return .Some(p)
+    }
+    for scheme in ["redis+unix://", "valkey+unix://", "unix://"] {
+        let .Some(rest) = base.after(text, scheme) else { continue }
+        let (path, query) = base.cut(rest, "?") ?? (rest.clone(), "")
+        let p = ConnectParams.new(.Redis)
+        p.socket = percent_decode(path)
+        let parts = split_url("x?$query")?
+        parts.apply_timeout(mut p)
+        rd_query(mut p, parts)
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn rd_query(mut p: ConnectParams, parts: UrlParts) {
+    if parts.param(["db", "database"]) is .Some(database) { p.database = database.clone() }
+    if parts.param(["user", "username"]) is .Some(user) { p.user = user.clone() }
+    if parts.param(["password", "pass"]) is .Some(password) { p.password = password.clone() }
+    let before = p.ssl
+    parts.apply_tls(mut p)
+    // A plain `redis://` URL with certificate files means TLS.
+    if before is .Disable && p.ssl is .Disable && !p.tls.is_empty() { p.ssl = .VerifyFull }
+}
+
+/// The database field: empty for 0, or a number, with or without `db`.
+priv fn rd_database(text: str) -> i64 fails { base.Fault } {
+    let name = text.trim()
+    if name == "" { return 0 }
+    match base.parse_i64(base.after(name, "db") ?? name) {
+        .Some(n) => n
+        .None => fail base.Fault { msg: "a Redis database is a number, such as 0, not $name" }
+    }
+}
+
+/// The database number a relation stands for: `db3` is 3.
+priv fn rd_relation(r: Relation) -> i64 fails { base.Fault } {
+    let number = base.parse_i64(base.after(r.name, "db") ?? "")
+    match number { .Some(n) => n, .None => fail base.Fault { msg: "${r.name} isn't a Redis database" } }
+}
+
+// ---- Connecting ---------------------------------------------------------------------------------
+
+/// An error as `redis-cli` shows it, and a cancelled command as just that.
+priv fn rd_fault(text: str) -> base.Fault { base.Fault { msg: if text.starts_with("UNBLOCKED") { "Cancelled" } else { text.clone() } } }
+
+/// A connection that has logged in and selected its database.
+priv fn rd_connect(p: ConnectParams) -> base.Net needs { base.C } fails { base.Fault } {
+    let database = rd_database(p.database)?
+    // RESP3 replies say what is a map, which shows better. A server older than Redis 6 refuses it
+    // and only speaks RESP2; a server that can't be reached is not worth a second try.
+    let n = rd_reach(p)?
+    match (try rd_greet(mut n, p, database)) {
+        .Ok(.None) => return n
+        .Ok(.Some(refused)) => {
+            n.close()
+            // The older greeting would only put off saying that a password is missing.
+            if refused.starts_with("NOAUTH") { fail rd_fault(refused) }
+            let old = rd_reach(p)?
+            match (try rd_greet_old(mut old, p, database)) {
+                .Ok(_) => return old
+                .Err(_) => { old.close(); fail rd_fault(refused) }
+            }
+        }
+        .Err(e) => { n.close(); fail e.clone() }
+    }
+}
+
+priv fn rd_reach(p: ConnectParams) -> base.Net needs { base.C } fails { base.Fault } {
+    let (host, port) = p.first_host()
+    let n = base.Net.open(host, port ?? 6379, p.socket, p.connect_timeout_ms())?
+    // Redis has no way to offer TLS on a plain port, and a TLS handshake sent to one waits out the
+    // timeout unanswered. So "prefer" connects plainly; TLS is Require or Verify.
+    if p.socket != "" || p.ssl is .Disable | .Prefer { return n }
+    match (try start_tls(n, ConnectParams { host, ..p.clone() })) {
+        .Ok(_) => n
+        .Err(e) => { n.close(); fail e.clone() }
+    }
+}
+
+/// Sends commands and reads as many replies, whatever they say.
+priv fn rd_exchange(mut n: base.Net, pipe: RdPipe) -> Vec<RdValue> needs { base.C } fails { base.Fault } {
+    let replies: Vec<RdValue> = []
+    if pipe.count == 0 { return replies }
+    n.send(pipe.bytes)?
+    for _ in 0..pipe.count { replies.push(rd_read(mut n, 0)?) }
+    replies
+}
+
+/// Who is asking, for the server's list of clients. Old servers don't know the command.
+priv fn rd_introduce(mut pipe: RdPipe) {
+    pipe.cmd(["CLIENT", "SETINFO", "LIB-NAME", "shokai"])
+    pipe.cmd(["CLIENT", "SETINFO", "LIB-VER", "0.1.0"])
+}
+
+/// Asks for RESP3 and logs in with it. Returns the server's words when it refuses.
+priv fn rd_greet(mut n: base.Net, p: ConnectParams, database: i64) -> Option<str> needs { base.C } fails { base.Fault } {
+    let pipe = RdPipe {}
+    if p.password != "" {
+        pipe.cmd(["HELLO", "3", "AUTH", if p.user == "" { "default" } else { p.user.clone() }, p.password.clone()])
+    } else {
+        pipe.cmd(["HELLO", "3"])
+    }
+    if database != 0 { pipe.cmd(["SELECT", "$database"]) }
+    let checked = pipe.count
+    rd_introduce(mut pipe)
+    let replies = rd_exchange(mut n, pipe)?
+    for i in 0..checked { if replies[i].error() is .Some(e) { return .Some(e) } }
+    .None
+}
+
+priv fn rd_greet_old(mut n: base.Net, p: ConnectParams, database: i64) needs { base.C } fails { base.Fault } {
+    if p.password != "" {
+        let login = RdPipe {}
+        if p.user == "" { login.cmd(["AUTH", p.password.clone()]) } else { login.cmd(["AUTH", p.user.clone(), p.password.clone()]) }
+        let said = rd_exchange(mut n, login)?[0].error()
+        if p.user != "" && (said ?? "").contains("wrong number of arguments") {
+            // Before Redis 6 there were no users.
+            let plain = RdPipe {}
+            plain.cmd(["AUTH", p.password.clone()])
+            said = rd_exchange(mut n, plain)?[0].error()
+        }
+        if said is .Some(e) { fail rd_fault(e) }
+    }
+    let pipe = RdPipe {}
+    if database != 0 { pipe.cmd(["SELECT", "$database"]) }
+    let checked = pipe.count
+    rd_introduce(mut pipe)
+    let replies = rd_exchange(mut n, pipe)?
+    if checked > 0 && replies[0].error() is .Some(e) { fail rd_fault(e) }
+}
+
+pub fn Redis.open(p: ConnectParams) -> Redis needs { base.C } fails { base.Fault } {
+    let d = Redis { params: p.clone(), db: rd_database(p.database)?, read_only: p.read_only }
+    d.selected = d.db
+    match (try rd_connect(p)) { .Ok(n) => d.net = n, .Err(e) => fail e.context("could not connect") }
+    // Neither has to be allowed: a user may be kept from both.
+    if (try d.ask(["CLIENT", "ID"])).ok() is .Some(.Int(id)) && id > 0 { d.client = id.to_u64() }
+    let info = match (try d.ask(["INFO", "server"])) { .Ok(v) => v.text() ?? "", .Err(_) => "" }
+    // A command takes as long as it takes: `BLPOP` may wait for ever.
+    base.C.net_timeout(d.net.id, 0)
+    let (first, _) = p.first_host()
+    let host = if p.tls_host != "" { p.tls_host.clone() } else if p.socket != "" { "socket" } else { first }
+    d.name = "${rd_server_name(info)} · db${d.db} @ $host"
+    d
+}
+
+/// `Redis 7.2.4` or `Valkey 8.0.1`, from `INFO server`.
+priv fn rd_server_name(info: str) -> str {
+    let redis = "Redis"
+    for line in info.split("\n") {
+        let .Some((field, value)) = base.cut(line.trim(), ":") else { continue }
+        match field {
+            "valkey_version" => return "Valkey ${value.trim()}"
+            "dragonfly_version" => return "Dragonfly ${value.trim().trim_matches("v")}"
+            "redis_version" => redis = "Redis ${value.trim()}"
+            _ => {}
+        }
+    }
+    redis
+}
+
+pub fn Redis.close(mut d: Redis) needs { base.C } { d.net.close() }
+pub fn Redis.describe(d: Redis) -> str { d.name.clone() }
+
+/// Unblocks a command such as `BLPOP` through a second connection.
+pub fn Redis.canceller(d: Redis) -> Canceller { Canceller { kind: .Redis, session: d.client, params: .Some(d.params.clone()) } }
+
+pub fn cancel_redis(c: Canceller) needs { base.C } fails { base.Fault } {
+    let what = "couldn't cancel the command"
+    let .Some(p) = c.params else { return }
+    if c.session == 0 { fail base.Fault { msg: "$what: the server doesn't say which connection is which" } }
+    let n = base.Net.none()
+    match (try rd_connect(p)) { .Ok(found) => n = found, .Err(e) => fail e.context(what) }
+    defer n.close()
+    let pipe = RdPipe {}
+    pipe.cmd(["CLIENT", "UNBLOCK", "${c.session}", "ERROR"])
+    let reply = rd_exchange(mut n, pipe)?
+    if reply[0].error() is .Some(e) { fail rd_fault(e).context(what) }
+    if reply[0] is .Int(count) && count == 0 { fail base.Fault { msg: "only a blocking command, such as BLPOP, can be cancelled" } }
+}
+
+// ---- Commands -----------------------------------------------------------------------------------
+
+/// The replies to several commands, errors among them.
+priv fn Redis.send(mut d: Redis, pipe: RdPipe) -> Vec<RdValue> needs { base.C } fails { base.Fault } { rd_exchange(mut d.net, pipe)? }
+
+/// The reply to one command, or its error.
+priv fn Redis.ask(mut d: Redis, words: [str]) -> RdValue needs { base.C } fails { base.Fault } {
+    let pipe = RdPipe {}
+    pipe.cmd(words)
+    d.one(pipe)?
+}
+
+priv fn Redis.one(mut d: Redis, pipe: RdPipe) -> RdValue needs { base.C } fails { base.Fault } {
+    let reply = d.send(pipe)?[0].clone()
+    if reply.error() is .Some(e) { fail rd_fault(e) }
+    reply
+}
+
+priv fn Redis.select(mut d: Redis, database: i64) needs { base.C } fails { base.Fault } {
+    if d.selected == database { return }
+    match (try d.ask(["SELECT", "$database"])) {
+        .Ok(_) => d.selected = database
+        .Err(e) => fail e.context("couldn't select database $database")
+    }
+}
+
+/// Whether a command writes, from the server's own `COMMAND INFO`, remembered per command.
+priv fn Redis.command_writes(mut d: Redis, args: Vec<Vec<u8>>) -> bool needs { base.C } fails { base.Fault } {
+    let name = std.text.ascii_lower_str(rd_display(args[0]))
+    if base.among(std.text.ascii_upper_str(name), RD_SCRIPTS) { return true }
+    if d.known.get_view_str(name) is .None {
+        let found: Vec<str> = []
+        // [[name, arity, [flags…], …, [subcommands…]]]; an unknown command is nil.
+        for command in d.ask(["COMMAND", "INFO", name.clone()])?.items() ?? [] { rd_writing(command, mut found) }
+        d.known.insert(name.clone(), found)
+    }
+    let sub = if args.len() > 1 { std.text.ascii_lower_str(rd_display(args[1])) } else { "" }
+    match d.known.get_view_str(name) {
+        .Some(found) => found.contains(name) || found.contains("$name|$sub")
+        .None => false
+    }
+}
+
+/// The names of what writes in a command's description: itself, or subcommands such as
+/// `xgroup|create`.
+priv fn rd_writing(command: RdValue, mut found: Vec<str>) {
+    let parts = command.items() ?? []
+    if parts.len() < 3 { return }
+    for flag in parts[2].items() ?? [] {
+        if flag.text() == .Some("write") { found.push(std.text.ascii_lower_str(parts[0].text() ?? "")) }
+    }
+    if parts.len() > 9 { for sub in parts[9].items() ?? [] { rd_writing(sub, mut found) } }
+}
+
+/// The editor's text as commands: one per line, past notes.
+priv fn rd_commands(text: str) -> Vec<Vec<Vec<u8>>> fails { base.Fault } {
+    let out: Vec<Vec<Vec<u8>>> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line != "" && !line.starts_with("#") && !line.starts_with("//") { out.push(rd_split(line)?) }
+    }
+    out
+}
+
+/// Whether any of the commands writes. One that can't be told counts as writing.
+pub fn Redis.writes(mut d: Redis, text: str) -> bool needs { base.C } {
+    let commands = (try rd_commands(text)).ok() ?? []
+    if commands.len() == 0 && text.trim() != "" { return (try rd_commands(text)) is .Err(_) }
+    for args in commands { if (try d.command_writes(args)).ok() ?? true { return true } }
+    false
+}
+
+pub fn Redis.stream(mut d: Redis, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    for args in rd_commands(text)? {
+        let name = std.text.ascii_upper_str(rd_display(args[0]))
+        if base.among(name, RD_STREAMING) {
+            fail base.Fault { msg: "$name streams replies without end, which can't be shown here" }
+        }
+        if d.read_only && d.command_writes(args)? {
+            fail base.Fault { msg: "$name writes, and this connection is read-only" }
+        }
+        let database = d.db
+        d.select(database)?
+        let pipe = RdPipe {}
+        pipe.begin(args.len())
+        for a in args { pipe.arg(a) }
+        let reply = d.one(pipe)?
+        if name == "SELECT" && args.len() > 1 {
+            d.db = base.parse_i64(rd_display(args[1])) ?? d.db
+            d.selected = d.db
+        }
+        // What a page read on from may be gone, or be another database's.
+        if base.among(name, ["FLUSHDB", "FLUSHALL", "SWAPDB"]) { d.scan = RdScan {} }
+        rd_rows(reply, cell, emit)
+    }
+}
+
+/// Shows a command's reply as rows: a single value as one row, a map as field and value, and an
+/// array as a row per item.
+priv fn rd_rows(reply: RdValue, cell: u64, emit: (move Event) -> bool) {
+    let b = RowBuilder.new(cell)
+    match reply {
+        .Map(pairs) => {
+            let _ = emit(.Columns(["field", "value"]))
+            for p in pairs {
+                b.push_opt(p.key.text())
+                b.push_opt(p.value.text())
+                if !emit(.Row(b.finish())) { return }
+            }
+        }
+        .List(items) | .Set(items) => {
+            let width = rd_width(items)
+            let columns: Vec<str> = ["#"]
+            if width == 0 { columns.push("value") } else { for n in 0..width { columns.push("${n + 1}") } }
+            let _ = emit(.Columns(columns))
+            for i in 0..items.len() {
+                b.push("${i + 1}")
+                if width == 0 { b.push_opt(items[i].text()) } else { for part in items[i].items() ?? [] { b.push_opt(part.text()) } }
+                if !emit(.Row(b.finish())) { return }
+            }
+        }
+        _ => {
+            let _ = emit(.Columns(["result"]))
+            b.push_opt(reply.text())
+            let _ = emit(.Row(b.finish()))
+        }
+    }
+}
+
+/// How many parts each item has, when all have as many: pairs and tuples, such as
+/// `ZRANGE … WITHSCORES` over RESP3, get a column for each part. 0 when they don't.
+priv fn rd_width(items: Vec<RdValue>) -> u64 {
+    let width: u64 = 0
+    for i in 0..items.len() {
+        let len: u64 = match items[i] { .List(parts) => parts.len(), _ => 0 }
+        if i == 0 { width = len }
+        if len != width || len < 2 || len > 8 { return 0 }
+    }
+    width
+}
+
+// ---- What is there ------------------------------------------------------------------------------
+
+/// Every database with keys, and the one connected to.
+pub fn Redis.relations(mut d: Redis) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    let found: Vec<i64> = [d.db]
+    for line in (d.ask(["INFO", "keyspace"])?.text() ?? "").split("\n") {
+        let .Some((name, _)) = base.cut(line, ":") else { continue }
+        if base.parse_i64(base.after(name, "db") ?? "") is .Some(n) && !found.contains(n) { found.push(n) }
+    }
+    found.sort()
+    [Relation { schema: .None, name: "db$n", kind: .Table } for n in found]
+}
+
+priv fn rd_column(name: str, data_type: str, nullable: bool, primary_key: bool) -> ColumnInfo {
+    ColumnInfo { name: name.clone(), data_type: data_type.clone(), nullable, default: .None, primary_key }
+}
+
+pub fn Redis.structure(mut d: Redis, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    TableStructure {
+        columns: [
+            rd_column("key", "string", false, true),
+            rd_column("type", "string, hash, list, set, zset, stream", false, false),
+            rd_column("ttl", "seconds; NULL never expires", true, false),
+            rd_column("value", "text, or JSON for collections", false, false),
+        ]
+        indexes: [IndexInfo { name: "key", columns: ["key"], unique: true, primary: true, partial: false }]
+    }
+}
+
+// ---- Pages of keys ------------------------------------------------------------------------------
+
+/// What a page's filters ask the server for: a `MATCH` pattern from the key's, and a `TYPE` from an
+/// exact type. Every filter is checked on the rows as well, so this only narrows what is read.
+priv fn rd_filters(page: PageRequest) -> (str, Option<str>) {
+    let pattern = "*"
+    let kind: Option<str> = .None
+    for f in page.filters {
+        if f.column == "key" {
+            match f.op {
+                .Eq => pattern = rd_glob(f.value, false)
+                .StartsWith => pattern = "${rd_glob(f.value, true)}*"
+                .EndsWith => pattern = "*${rd_glob(f.value, true)}"
+                .Contains => pattern = "*${rd_glob(f.value, true)}*"
+                _ => {}
+            }
+        } else if f.column == "type" && f.op is .Eq {
+            kind = .Some(f.value.trim())
+        }
+    }
+    // A condition is a glob pattern for the key, as `SCAN MATCH` takes.
+    let condition = (page.condition ?? "").trim()
+    if condition != "" { pattern = condition }
+    (pattern, kind)
+}
+
+/// Text as a pattern that matches it. The server tells capitals from small letters, which filters
+/// other than `=` don't, so for those a letter becomes both: `[aA]`.
+priv fn rd_glob(text: str, any_case: bool) -> str {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if any_case && std.text.is_ascii_alpha(b) {
+            out.push_str("[")
+            out.push(std.text.ascii_lower(b))
+            out.push(std.text.ascii_upper(b))
+            out.push_str("]")
+        } else {
+            if b == '*' || b == '?' || b == '[' || b == ']' || b == '\\' { out.push('\\') }
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The next `count` keys after where the last page ended, starting over when the page asked for
+/// isn't the next one.
+priv fn Redis.next_keys(mut d: Redis, database: i64, page: PageRequest) -> Vec<Vec<u8>> needs { base.C } fails { base.Fault } {
+    let order: Option<SortDirection> = .None
+    if page.order_by is .Some((column, direction)) && column == "key" { order = .Some(direction) }
+    let (pattern, kind) = rd_filters(page)
+    let follows = match page.after {
+        .Some(after) => after.len() > 0 && d.scan.last == .Some(after[0].clone())
+        .None => d.scan.served == page.offset
+    }
+    if !d.scan.active || d.scan.db != database || d.scan.order != order || d.scan.pattern != pattern || d.scan.kind != kind || !follows {
+        d.scan = RdScan { active: true, db: database, order, pattern, kind, cursor: .Some("0") }
+        if order is .Some(direction) {
+            while d.scan.found.len() < RD_SORTED && d.scan.cursor is .Some(_) { d.scan_step()? }
+            d.scan.found.sort()
+            if direction is .Descending { d.scan.found.reverse() }
+            d.scan.cursor = .None
+        }
+        // A page that doesn't follow the last one, such as after a reload, skips the keys before it.
+        if page.offset > 0 { let _ = d.take_keys(page.offset)? }
+    }
+    d.take_keys(page.limit)?
+}
+
+priv fn Redis.take_keys(mut d: Redis, count: u64) -> Vec<Vec<u8>> needs { base.C } fails { base.Fault } {
+    let keys: Vec<Vec<u8>> = []
+    while keys.len() < count {
+        if d.scan.taken < d.scan.found.len() {
+            keys.push(d.scan.found[d.scan.taken].clone())
+            d.scan.taken += 1
+        } else if d.scan.cursor is .Some(_) {
+            d.scan.found.clear()
+            d.scan.taken = 0
+            d.scan_step()?
+        } else {
+            break
+        }
+    }
+    d.scan.served += keys.len()
+    if keys.len() > 0 { d.scan.last = .Some(rd_display(keys[keys.len() - 1])) }
+    keys
+}
+
+/// One `SCAN` call, which moves the cursor on, or clears it at the end. A scan that fails is over.
+priv fn Redis.scan_step(mut d: Redis) needs { base.C } fails { base.Fault } {
+    let words: Vec<str> = ["SCAN", (d.scan.cursor ?? "0").clone(), "MATCH", d.scan.pattern.clone(), "COUNT", "$RD_SCAN"]
+    if d.scan.kind is .Some(kind) { words.push("TYPE"); words.push(kind.clone()) }
+    match (try d.ask(words)) {
+        .Ok(reply) => {
+            let parts = reply.items() ?? []
+            if parts.len() != 2 { fail base.Fault { msg: "the server answered SCAN with something else" } }
+            let next = parts[0].text() ?? "0"
+            d.scan.cursor = if next == "0" { .None } else { .Some(next) }
+            for key in parts[1].items() ?? [] { if key is .Bulk(bytes) { d.scan.found.push(bytes.clone()) } }
+        }
+        .Err(e) => {
+            d.scan = RdScan {}
+            fail e.clone()
+        }
+    }
+}
+
+priv struct RdKey { name: Vec<u8>, kind: str, ttl: i64 }
+
+/// Adds a row per key: name, type, seconds to live and value. Returns how many rows it gave, which
+/// leaves out keys deleted since the scan found them and those the filters do.
+priv fn Redis.describe_keys(mut d: Redis, names: Vec<Vec<u8>>, page: PageRequest, mut collect: Collect) -> u64 needs { base.C } fails { base.Fault } {
+    let pipe = RdPipe {}
+    for name in names { pipe.about("TYPE", name, []); pipe.about("PTTL", name, []) }
+    let replies = d.send(pipe)?
+    let keys: Vec<RdKey> = []
+    let reads = RdPipe {}
+    for i in 0..names.len() {
+        let kind = replies[i * 2].text() ?? ""
+        let ttl: i64 = if replies[i * 2 + 1] is .Int(ms) { ms } else { 0 - 1 }
+        if kind == "none" || ttl == 0 - 2 { continue }
+        rd_preview_commands(mut reads, names[i], kind, page.cell_bytes)
+        keys.push(RdKey { name: names[i].clone(), kind, ttl })
+    }
+    let previews = d.send(reads)?
+    let b = RowBuilder.new(page.cell_bytes)
+    let at: u64 = 0
+    let rows: u64 = 0
+    for key in keys {
+        let count = rd_preview_count(key.kind)
+        let shown = rd_preview(key.kind, previews.slice(at, at + count))
+        at += count
+        b.push(rd_display(key.name))
+        b.push(key.kind)
+        if key.ttl >= 0 { b.push("${(key.ttl + 999) / 1000}") } else { b.push_null() }
+        if shown.cut { b.push_partial(shown.text) } else { b.push(shown.text) }
+        let row = b.finish()
+        let wanted = true
+        for f in page.filters {
+            for col in 0..4 { 
+                // The whole name, as its cell may be cut.
+                let cell: Option<str> = if col == 0 { .Some(rd_display(key.name)) } else { row.value(col) }
+                if RD_COLUMNS[col] == f.column && !filter_matches(f, cell) { wanted = false }
+             }
+        }
+        if !wanted { continue }
+        rows += 1
+        if !collect.take(.Row(row)) { break }
+    }
+    rows
+}
+
+pub fn Redis.fetch_page(mut d: Redis, r: Relation, page: PageRequest) -> QueryResult needs { base.C } fails { base.Fault } {
+    let started = base.C.now_us()
+    let database = rd_relation(r)?
+    d.select(database)?
+    let collect = Collect.new(Limits { cell_bytes: page.cell_bytes })
+    let _ = collect.take(.Columns(["key", "type", "ttl", "value"]))
+    // A page shorter than asked for is how the grid knows it has every key, so keys deleted since
+    // the scan found them are made up for.
+    let names = d.next_keys(database, page)?
+    let shown: u64 = 0
+    loop {
+        shown += d.describe_keys(names, page, mut collect)?
+        if shown >= page.limit || names.len() == 0 || d.scan.is_done() { break }
+        names = d.take_keys(page.limit - shown)?
+    }
+    let result = collect.result
+    result.elapsed_us = base.C.now_us() - started
+    // Another column's order is the page's own: the server has no index to sort keys by type or
+    // value.
+    if page.order_by is .Some((column, direction)) && column != "key" {
+        for col in 1..4 {
+            if RD_COLUMNS[col] != column { continue }
+            if direction is .Ascending {
+                result.rows.sort_by { x, y => rd_order(x.value(col), y.value(col)) }
+            } else {
+                result.rows.sort_by { x, y => rd_order(y.value(col), x.value(col)) }
+            }
+        }
+    }
+    result
+}
+
+/// NULL comes before everything.
+priv fn rd_order(a: Option<str>, b: Option<str>) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => std.text.cmp(x, y)
+        (.None, .None) => .Equal
+        (.None, _) => .Less
+        (_, .None) => .Greater
+    }
+}
+
+// ---- Values -------------------------------------------------------------------------------------
+
+/// Adds the commands that read a value's size and first items, which `rd_preview` reads back.
+priv fn rd_preview_commands(mut pipe: RdPipe, key: Vec<u8>, kind: str, cell: u64) {
+    let last = "${RD_ITEMS - 1}"
+    match kind {
+        "string" => {
+            pipe.about("STRLEN", key, [])
+            // One byte past what a cell keeps, so a longer value shows as cut.
+            pipe.about("GETRANGE", key, ["0", "$cell"])
+        }
+        "hash" => { pipe.about("HLEN", key, []); pipe.about("HSCAN", key, ["0", "COUNT", "$RD_ITEMS"]) }
+        "list" => { pipe.about("LLEN", key, []); pipe.about("LRANGE", key, ["0", last]) }
+        "set" => { pipe.about("SCARD", key, []); pipe.about("SSCAN", key, ["0", "COUNT", "$RD_ITEMS"]) }
+        "zset" => { pipe.about("ZCARD", key, []); pipe.about("ZRANGE", key, ["0", last, "WITHSCORES"]) }
+        "stream" => { pipe.about("XLEN", key, []); pipe.about("XRANGE", key, ["-", "+", "COUNT", "$RD_ENTRIES"]) }
+        "ReJSON-RL" => pipe.about("JSON.GET", key, [])
+        _ => {}
+    }
+}
+
+priv fn rd_preview_count(kind: str) -> u64 {
+    match kind {
+        "string" | "hash" | "list" | "set" | "zset" | "stream" => 2
+        "ReJSON-RL" => 1
+        _ => 0
+    }
+}
+
+/// A value as its cell shows it, and whether that is only its beginning.
+priv struct RdPreview { text: str, cut: bool = false }
+
+priv fn rd_preview(kind: str, replies: Vec<RdValue>) -> RdPreview {
+    if replies.len() == 0 { return RdPreview { text: "($kind)" } }
+    if replies.len() == 1 { return RdPreview { text: replies[0].text() ?? "" } }
+    let total: u64 = if replies[0] is .Int(n) && n > 0 { n.to_u64() } else { 0 }
+    let value = replies[1].clone()
+    if kind == "string" {
+        let here: u64 = match value { .Bulk(bytes) => bytes.len(), _ => total }
+        return RdPreview { text: value.text() ?? "", cut: here < total }
+    }
+    if kind == "hash" || kind == "set" {
+        // `HSCAN` and `SSCAN` reply with a cursor and the items.
+        let parts = value.items() ?? []
+        if parts.len() != 2 { return RdPreview { text: value.text() ?? "" } }
+        value = parts[1].clone()
+    }
+    let shown: u64 = match value {
+        .List(items) | .Set(items) => if kind == "hash" || kind == "zset" && rd_is_flat(items) { items.len() / 2 } else { items.len() }
+        .Map(pairs) => pairs.len()
+        // An error, such as a type that changed meanwhile.
+        _ => total
+    }
+    RdPreview { text: rd_render(kind, value), cut: shown < total }
+}
+
+/// Whether a sorted set came as member, score, member, …, as over RESP2, rather than in pairs.
+priv fn rd_is_flat(items: Vec<RdValue>) -> bool {
+    for i in items { if i is .List(_) { return false } }
+    true
+}
+
+/// A value as its cell shows it: text for a string, JSON for the rest.
+priv fn rd_render(kind: str, value: RdValue) -> str {
+    let .List(items) = value else { return if kind == "string" || kind == "ReJSON-RL" { value.text() ?? "" } else { value.json() } }
+    let parts: Vec<str> = []
+    if kind == "hash" {
+        for i in 0..items.len() / 2 { parts.push("${rd_quote(items[i * 2].text() ?? "")}:${items[i * 2 + 1].json()}") }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    if kind == "zset" && rd_is_flat(items) {
+        for i in 0..items.len() / 2 {
+            let score = (try std.num.parse_f64(items[i * 2 + 1].text() ?? "")).ok()
+            parts.push("[${items[i * 2].json()},${match score { .Some(v) => rd_json_float(v), .None => "null" }}]")
+        }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if kind == "stream" {
+        for entry in items {
+            let pair = entry.items() ?? []
+            parts.push(if pair.len() == 2 { "{\"id\":${pair[0].json()},\"fields\":${rd_render("hash", pair[1])}}" } else { entry.json() })
+        }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if kind == "string" || kind == "ReJSON-RL" { value.text() ?? "" } else { value.json() }
+}
+
+pub fn Redis.fetch_value(mut d: Redis, r: Relation, key: Vec<ColumnValue>, column: str) -> Option<str> needs { base.C } fails { base.Fault } {
+    d.select(rd_relation(r)?)?
+    let .Some(name) = rd_value_of(key, "key") else { fail base.Fault { msg: "no key to find the value by" } }
+    if column == "key" { return .Some(name) }
+    if column != "value" { fail base.Fault { msg: "only values are cut short" } }
+    let kind = d.kind_of(name)?
+    let value: RdValue = match kind {
+        "none" => fail base.Fault { msg: "the key is gone; reload and try again" }
+        "string" => d.ask(["GET", name.clone()])?
+        "hash" => d.ask(["HGETALL", name.clone()])?
+        "list" => d.ask(["LRANGE", name.clone(), "0", "-1"])?
+        "set" => d.ask(["SMEMBERS", name.clone()])?
+        "zset" => d.ask(["ZRANGE", name.clone(), "0", "-1", "WITHSCORES"])?
+        "stream" => d.ask(["XRANGE", name.clone(), "-", "+"])?
+        "ReJSON-RL" => d.ask(["JSON.GET", name.clone()])?
+        _ => return .Some("($kind)")
+    }
+    .Some(rd_render(kind, value))
+}
+
+priv fn Redis.kind_of(mut d: Redis, key: str) -> str needs { base.C } fails { base.Fault } { d.ask(["TYPE", key.clone()])?.text() ?? "none" }
+
+/// What is given for a column, if it is and isn't NULL.
+priv fn rd_value_of(values: Vec<ColumnValue>, column: str) -> Option<str> {
+    for v in values { if v.name == column { return v.value.clone() } }
+    .None
+}
+
+priv fn rd_names(values: Vec<ColumnValue>, column: str) -> bool {
+    for v in values { if v.name == column { return true } }
+    false
+}
+
+// ---- Edits --------------------------------------------------------------------------------------
+
+/// Adds `EXPIRE` for a number of seconds, or `PERSIST` for NULL.
+priv fn rd_expire(mut pipe: RdPipe, key: str, ttl: Option<str>) fails { base.Fault } {
+    let text = (ttl ?? "").trim()
+    if text == "" { pipe.cmd(["PERSIST", key.clone()]); return }
+    let seconds = base.parse_i64(text) ?? 0
+    if seconds <= 0 { fail base.Fault { msg: "a ttl is a number of seconds, not $text" } }
+    pipe.cmd(["EXPIRE", key.clone(), "$seconds"])
+}
+
+/// An item of a JSON array or object as Redis keeps it: text as it is, the rest as JSON.
+priv fn rd_item(v: std.json.Value) -> str { match v { .Str { value } => value.clone(), _ => v.encode() } }
+
+priv fn rd_score(v: std.json.Value) -> str fails { base.Fault } {
+    let text = rd_item(v)
+    if v.is_number() || v.is_str() && (try std.num.parse_f64(text)) is .Ok(_) { return text }
+    fail base.Fault { msg: "a sorted set's scores are numbers" }
+}
+
+/// The arguments of `ZADD` after the key: scores and members, from `[["a", 1], …]` or `{"a": 1}`.
+priv fn rd_members(doc: std.json.Value) -> Vec<str> fails { base.Fault } {
+    let wrong = base.Fault { msg: "a sorted set is written as [[\"member\", score], …]" }
+    let out: Vec<str> = []
+    match doc {
+        .Object { keys, values } => for i in 0..keys.len() { out.push(rd_score(values[i])?); out.push(keys[i].clone()) }
+        .List { items } => {
+            for i in 0..items.len() {
+                let .List { items: pair } = items[i] else { fail wrong }
+                if pair.len() != 2 { fail wrong }
+                out.push(rd_score(pair[1])?)
+                out.push(rd_item(pair[0]))
+            }
+        }
+        _ => fail wrong
+    }
+    out
+}
+
+/// Adds the commands that write `value` to `key` as a `kind`, replacing whatever it held.
+priv fn rd_write(mut pipe: RdPipe, key: str, kind: str, value: str) fails { base.Fault } {
+    if kind == "string" { pipe.cmd(["SET", key.clone(), value.clone()]); return }
+    if !base.among(kind, ["hash", "list", "set", "zset", "ReJSON-RL"]) {
+        fail base.Fault { msg: "values of type $kind can't be edited here; use a command" }
+    }
+    let doc = std.json.Value.Null
+    match (try std.json.decode_value_bytes(value, std.json.MAX_DEPTH)) {
+        .Ok(found) => doc = found
+        .Err(_) => fail base.Fault { msg: "a $kind value is written as JSON" }
+    }
+    if kind == "ReJSON-RL" { pipe.cmd(["JSON.SET", key.clone(), "$$", value.clone()]); return }
+    let words: Vec<str> = []
+    if kind == "zset" {
+        words = rd_members(doc)?
+    } else if kind == "hash" {
+        let .Object { keys, values } = doc else { fail base.Fault { msg: "a hash is written as a JSON object, {\"field\": \"value\"}" } }
+        for i in 0..keys.len() { words.push(keys[i].clone()); words.push(rd_item(values[i])) }
+    } else {
+        let .List { items } = doc else { fail base.Fault { msg: "a $kind is written as a JSON array, [\"a\", \"b\"]" } }
+        for i in 0..items.len() { words.push(rd_item(items[i])) }
+    }
+    pipe.cmd(["DEL", key.clone()])
+    // A collection without items is no key at all.
+    if words.len() == 0 { return }
+    pipe.about(match kind { "hash" => "HSET", "list" => "RPUSH", "set" => "SADD", _ => "ZADD" }, key, words)
+}
+
+/// Adds one change's commands, after checking that it can be made.
+priv fn Redis.change(mut d: Redis, mut pipe: RdPipe, change: RowChange) needs { base.C } fails { base.Fault } {
+    match change {
+        .Update { key: found, values, .. } => {
+            let .Some(key) = rd_value_of(found, "key") else { fail base.Fault { msg: "no key to find the row by" } }
+            let kind = d.kind_of(key)?
+            if kind == "none" { fail base.Fault { msg: "the key $key is gone; reload and try again" } }
+            if rd_names(values, "type") && rd_value_of(values, "type") != .Some(kind.clone()) {
+                fail base.Fault { msg: "a key's type can't be changed; write a new key instead" }
+            }
+            if rd_names(values, "value") {
+                let .Some(value) = rd_value_of(values, "value") else { fail base.Fault { msg: "a Redis value can't be NULL; delete the key instead" } }
+                // Writing a key forgets its time to live, so it is put back.
+                let ttl = d.ask(["PTTL", key.clone()])?
+                rd_write(mut pipe, key, kind, value)?
+                if ttl is .Int(ms) && ms > 0 { pipe.cmd(["PEXPIRE", key.clone(), "$ms"]) }
+            }
+            if rd_names(values, "ttl") { rd_expire(mut pipe, key, rd_value_of(values, "ttl"))? }
+            if rd_names(values, "key") {
+                let name = rd_value_of(values, "key") ?? ""
+                if name == "" { fail base.Fault { msg: "a key needs a name" } }
+                if name != key {
+                    d.must_be_new(name)?
+                    pipe.cmd(["RENAME", key.clone(), name.clone()])
+                }
+            }
+        }
+        .Insert(values) => {
+            let key = rd_value_of(values, "key") ?? ""
+            if key == "" { fail base.Fault { msg: "a new key needs a name" } }
+            d.must_be_new(key)?
+            let kind = rd_value_of(values, "type") ?? ""
+            rd_write(mut pipe, key, if kind == "" { "string" } else { kind }, rd_value_of(values, "value") ?? "")?
+            if rd_names(values, "ttl") { rd_expire(mut pipe, key, rd_value_of(values, "ttl"))? }
+        }
+        .Delete { key: found, .. } => {
+            let .Some(key) = rd_value_of(found, "key") else { fail base.Fault { msg: "no key to find the row by" } }
+            pipe.cmd(["UNLINK", key.clone()])
+        }
+    }
+}
+
+priv fn Redis.must_be_new(mut d: Redis, key: str) needs { base.C } fails { base.Fault } {
+    if d.ask(["EXISTS", key.clone()])? is .Int(count) && count > 0 { fail base.Fault { msg: "a key named $key already exists" } }
+}
+
+pub fn Redis.apply_changes(mut d: Redis, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    if d.read_only { fail base.Fault { msg: "this connection is read-only" } }
+    d.select(rd_relation(r)?)?
+    d.scan = RdScan {}
+    // Every check and read happens first; the writes then go in one MULTI, so a change applies
+    // whole or not at all.
+    let pipe = RdPipe {}
+    pipe.cmd(["MULTI"])
+    for change in changes { d.change(mut pipe, change)? }
+    if pipe.count == 1 { return 0 }
+    pipe.cmd(["EXEC"])
+    for reply in d.send(pipe)? { if reply.error() is .Some(e) { fail rd_fault(e) } }
+    changes.len()
+}

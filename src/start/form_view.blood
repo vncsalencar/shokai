@@ -1,0 +1,237 @@
+/// Drawing the form for a connection.
+namespace start
+
+priv const PORT_WIDTH: f32 = 110.0
+
+fn ssl_label(m: db.SslMode) -> str {
+    match m { .Disable => "Off", .Prefer => "Prefer", .Require => "Require", .VerifyCa => "Verify CA", .VerifyFull => "Verify" }
+}
+
+/// What a mode does, spelled out: two of the five accept any certificate, and the default is one.
+fn ssl_note(kind: db.DriverKind, m: db.SslMode) -> str {
+    match m {
+        .Disable => "No encryption."
+        .Prefer => if kind.info().supports.tls_negotiation { "Encrypted when the server supports it. The certificate is not verified." } else {
+            "No encryption: this server can't offer TLS on a plain port. Use Require or Verify for a TLS port."
+        }
+        .Require => "Always encrypted. The certificate is not verified."
+        .VerifyCa => "Always encrypted, and the certificate is checked against the CA (under Advanced) or public roots, but not the host name."
+        .VerifyFull => "Always encrypted, and the certificate and host name are checked against the CA (under Advanced) or public roots."
+    }
+}
+
+fn safety_note(safety: store.Safety, tag: store.Tag) -> str {
+    match safety {
+        .ByTag => "Production connections ask before writing; others don't. This one: ${std.text.lower(safety.resolve(tag).label())}."
+        .Off => "Statements and edits run without asking."
+        .Confirm => "Asks before running statements that write, and before committing edits."
+        .ReadOnly => "Refuses writes, and asks the server to refuse them too where it can."
+    }
+}
+
+/// The frame both forms share: fields that scroll, and below them what must stay in reach.
+fn framed(mut v: ui.View<Msg>, l: look.Look, key: str, body: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box.fill()) { mut v =>
+        l.scroll_area(mut v, "fields", ui.Box.fill(), { key, to => .Scroll { key, to } }) { mut v =>
+            v.col("middle", ui.Box { align: .Center, pad: ui.Insets { left: 32.0, top: 24.0, right: 32.0, bottom: 16.0 } }) { mut v =>
+                v.col("column", ui.Box { max_w: 560.0, gap: 16.0 }) { mut v => body(mut v) }
+            }
+        }
+        line(mut v, "over-foot", l.t.border, .Fill, .Fixed(1.0))
+        v.col("foot", ui.Box { align: .Center, pad: ui.Insets.xy(32.0, 12.0) }) { mut v =>
+            v.col("column", ui.Box { max_w: 560.0, gap: 12.0 }) { mut v => foot(mut v) }
+        }
+    }
+}
+
+fn State.form(s: State, mut v: ui.View<Msg>, l: look.Look, cx: look.Ctx) {
+    framed(mut v, l, "form", { mut v => s.form_fields(mut v, l, cx) }, { mut v => s.form_foot(mut v, l) })
+}
+
+/// One of the form's text fields. Enter connects in those that take a URL.
+fn State.text(s: State, mut v: ui.View<Msg>, l: look.Look, key: str, at: u64, hint: str, small: bool = false) {
+    let enter: Option<Msg> = if takes_url(at) { .Some(.Connect) } else { .None }
+    l.input(mut v, key, s.fields[at], look.Field { hint: hint.clone(), small }, { move change => .Typed { at, change: move change } }, move enter)
+}
+
+/// A small field for a file's path, with a button that picks one.
+fn State.file(s: State, mut v: ui.View<Msg>, l: look.Look, at: u64, hint: str) {
+    v.row("line", ui.Box { gap: 8.0 }) { mut v =>
+        s.text(mut v, l, "field", at, hint, true)
+        l.button(mut v, "browse", look.Button { icon: "folder-open", small: true, tip: "Choose a file" }, .Browse { at })
+    }
+}
+
+fn State.form_fields(s: State, mut v: ui.View<Msg>, l: look.Look, cx: look.Ctx) {
+    let t = l.t
+    let info = s.kind.info()
+    let saved = s.saved()
+    v.row("title", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.text("name", match saved { .Some(c) => c.name.clone(), .None => "New connection" }, v.style(look.ink(t.foreground, l.rem * 1.25, look.FACE_BOLD)))
+        if l.tag(s.tag) is .Some(c) {
+            let pill = v.style(ui.Style { bg: .Some(look.tint(t.background.under(c.opacity(0.15)))), corners: .Capsule, pad: ui.Insets.xy(8.0, 2.0) })
+            v.row("tag", ui.Box { w: .Hug, style: pill }) { mut v => v.text("text", s.tag.label(), v.style(look.ink(c, l.xs(), look.FACE_MEDIUM))) }
+        }
+    }
+    l.labelled(mut v, "url", "Connection URL", .Fill) { mut v =>
+        l.input(mut v, "field", s.fields[URL], look.Field { hint: "Paste a URL, e.g. ${info.url_example}", small: true, clear: true }, { move change => .Typed { at: URL, change: move change } }, .Some(.Fill))
+        l.note(mut v, "note", "Paste or type one and the form fills itself. ${cx.keys("V")} anywhere on this screen pastes too.")
+    }
+    l.labelled(mut v, "name", "Name", .Fill) { mut v => s.text(mut v, l, "field", NAME, "Name") }
+    l.labelled(mut v, "tag", "Tag", .Fill) { mut v => s.tags(mut v, l) }
+    l.labelled(mut v, "driver", "Driver", .Fill) { mut v => l.select(mut v, "choice", s.kind.label(), "Database", true, { move what => .Driver { what: move what } }) }
+    if info.file {
+        l.labelled(mut v, "path", "Database file", .Fill) { mut v =>
+            v.row("line", ui.Box { gap: 8.0 }) { mut v =>
+                s.text(mut v, l, "field", PATH, "/path/to/database.sqlite")
+                l.button(mut v, "browse", look.Button { icon: "folder-open", label: "Browse…" }, .Browse { at: PATH })
+            }
+        }
+    } else { v.col("server", ui.Box { gap: 12.0 }) { mut v => s.server_fields(mut v, l, info) } }
+    l.labelled(mut v, "safety", "Safety", .Fill) { mut v =>
+        let on = store.SAFETIES.find_index({ x => x == s.safety }) ?? 0
+        let names: Vec<str> = [x.label() for x in store.SAFETIES]
+        l.segments(mut v, "choice", names, on, { ix => .Safety { ix } })
+        l.note(mut v, "note", safety_note(s.safety, s.tag))
+    }
+    v.col("advanced", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: v.style(ui.Style { radius: t.radius, focus_for: v.scope_id().child("head"), focus_ink: .Some(look.tint(t.ring)) }) }) { mut v =>
+            v.on_click(.Advanced)
+            v.describe(ui.EXPANDED, "Advanced")
+            l.icon(mut v, "caret", if s.advanced { "chevron-down" } else { "chevron-right" }, l.rem * 0.875, t.muted_foreground)
+            v.text("text", "Advanced", v.style(look.ink(t.muted_foreground, l.sm(), look.FACE_MEDIUM)))
+        }
+        if s.advanced { v.col("more", ui.Box { gap: 12.0, pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => s.advanced_fields(mut v, l, info) } }
+    }
+}
+
+fn State.tags(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    v.row("pills", ui.Box { gap: 6.0 }) { mut v =>
+        for tag in store.TAGS {
+            let on = tag == s.tag
+            let c = l.tag(tag)
+            let style = v.style(ui.Style {
+                border: .Some(look.tint(if on { c ?? t.ring } else { t.border })), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(8.0, 0.0), focus_for: v.scope_id().child(tag.id()), focus_ink: .Some(look.tint(t.ring))
+                bg: if on { .Some(look.tint(t.background.under((c ?? t.muted).opacity(0.15)))) } else { .None }, hover_bg: if on { .None } else { .Some(look.tint(t.muted)) }
+            })
+            v.row(tag.id(), ui.Box { w: .Hug, h: .Fixed(l.xs() * l.line + 2.0), gap: 6.0, align: .Center, style }) { mut v =>
+                v.on_click(.Tag { tag })
+                v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, tag.label())
+                if c is .Some(c) { dot(mut v, "dot", c, 8.0) }
+                v.text("text", tag.label(), v.style(look.ink(if on { t.foreground } else { t.muted_foreground }, l.xs())))
+            }
+        }
+    }
+}
+
+fn State.server_fields(s: State, mut v: ui.View<Msg>, l: look.Look, info: db.DriverInfo) {
+    v.row("where", ui.Box { gap: 12.0 }) { mut v =>
+        l.labelled(mut v, "host", "Host", .Fill) { mut v => s.text(mut v, l, "field", HOST, "localhost") }
+        l.labelled(mut v, "port", "Port", .Fixed(PORT_WIDTH)) { mut v => s.text(mut v, l, "field", PORT, port_text(info.default_port)) }
+    }
+    v.row("who", ui.Box { gap: 12.0 }) { mut v =>
+        l.labelled(mut v, "user", "User", .Fill) { mut v => s.text(mut v, l, "field", USER, "User") }
+        l.labelled(mut v, "password", "Password", .Fill) { mut v =>
+            let hint = if s.saved() is .Some(c) && c.save_password { "Saved in the system keychain" } else { "Password" }
+            l.secret(mut v, "field", s.fields[PASSWORD], hint, s.password_shown, .Reveal { ssh: false }, { move change => .Typed { at: PASSWORD, change: move change } }, .Some(.Connect))
+        }
+    }
+    l.labelled(mut v, "database", "Database", .Fill) { mut v => s.text(mut v, l, "field", DATABASE, info.database_hint) }
+    if info.supports.tls {
+        l.labelled(mut v, "ssl", "SSL", .Fill) { mut v =>
+            let on = db.SSL_MODES.find_index({ m => m == s.ssl }) ?? 0
+            let names: Vec<str> = [ssl_label(m) for m in db.SSL_MODES]
+            l.segments(mut v, "choice", names, on, { ix => .Ssl { ix } })
+            l.note(mut v, "note", ssl_note(s.kind, s.ssl))
+        }
+    }
+    if info.supports.ssh {
+        l.checkbox(mut v, "ssh", "Connect through an SSH tunnel", s.ssh, .Ssh)
+        if s.ssh { v.col("tunnel", ui.Box { gap: 12.0, pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => s.tunnel_fields(mut v, l) } }
+    }
+    l.checkbox(mut v, "keep", "Save passwords in the system keychain", s.keep, .Keep)
+}
+
+fn State.tunnel_fields(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    v.row("where", ui.Box { gap: 12.0 }) { mut v =>
+        l.labelled(mut v, "host", "SSH host", .Fill) { mut v => s.text(mut v, l, "field", SSH_HOST, "bastion.example.com, or a ~/.ssh/config alias") }
+        l.labelled(mut v, "port", "Port", .Fixed(PORT_WIDTH)) { mut v => s.text(mut v, l, "field", SSH_PORT, "22") }
+    }
+    v.row("who", ui.Box { gap: 12.0 }) { mut v =>
+        l.labelled(mut v, "user", "SSH user", .Fill) { mut v => s.text(mut v, l, "field", SSH_USER, "User (from ~/.ssh/config when empty)") }
+        l.labelled(mut v, "secret", "Password or passphrase", .Fill) { mut v =>
+            l.secret(mut v, "field", s.fields[SSH_SECRET], "Password or key passphrase", s.secret_shown, .Reveal { ssh: true }, { move change => .Typed { at: SSH_SECRET, change: move change } }, .Some(.Connect))
+        }
+    }
+    l.labelled(mut v, "key", "Private key", .Fill) { mut v => s.file(mut v, l, SSH_KEY, "Private key (the agent and default keys when empty)") }
+    l.note(mut v, "note", "Runs your system's ssh, so ~/.ssh/config, the agent, known hosts and jump hosts apply. The host and port above are as the SSH server sees them.")
+}
+
+fn State.advanced_fields(s: State, mut v: ui.View<Msg>, l: look.Look, info: db.DriverInfo) {
+    if info.supports.socket {
+        l.labelled(mut v, "socket", "Socket", .Fill) { mut v =>
+            s.file(mut v, l, SOCKET, "/var/run/postgresql, or /tmp/mysql.sock")
+            l.note(mut v, "note", "A Unix socket to connect through instead of host and port.")
+        }
+    }
+    if info.supports.tls {
+        l.labelled(mut v, "ca", "CA certificate", .Fill) { mut v => s.file(mut v, l, CA, "CA certificate (PEM), instead of the public roots") }
+        v.row("pair", ui.Box { gap: 12.0 }) { mut v =>
+            l.labelled(mut v, "cert", "Client certificate", .Fill) { mut v => s.file(mut v, l, CERT, "Client certificate (PEM)") }
+            l.labelled(mut v, "key", "Client key", .Fill) { mut v => s.file(mut v, l, KEY, "Client key (PEM)") }
+        }
+    }
+    l.labelled(mut v, "options", "Options", .Fill) { mut v =>
+        s.options_box(mut v, l, info.options_help)
+        l.note(mut v, "note", "One key=value per line. connect_timeout (seconds) and init (statements run on connecting) work for every driver.")
+    }
+}
+
+/// The options, on as many lines as they take, from two to eight.
+fn State.options_box(s: State, mut v: ui.View<Msg>, l: look.Look, help: str) {
+    let t = l.t
+    let tall = l.sm() * 1.43
+    let rows = std.num.max(2u64, std.num.min(8u64, s.options.line_count()))
+    let id = v.scope_id().child("field").child("text")
+    let style = v.style(ui.Style {
+        bg: .Some(look.tint(t.background)), border: .Some(look.tint(t.input)), border_w: 1.0, radius: t.radius, pad: ui.Insets.xy(0.0, 3.0), focus_for: id, focus_ink: .Some(look.tint(t.ring)), clip_children: true
+    })
+    let ink = code.Look { size: l.sm(), line: tall, numbers: false, back: ui.Color.clear(), current_line: ui.Color.clear(), ..l.code() }
+    v.stack("field", ui.Box { h: .Fixed(tall * rows.to_f32() + 6.0), style }) { mut v =>
+        let seen = code.seen(mut v, "text", s.options, ink)
+        if s.options.text == "" {
+            v.col("help", ui.Box { pad: ui.Insets { left: seen.left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let words = help.replace(" · ", "\n")
+                let n: u64 = 0
+                for text in words.lines() {
+                    if n < rows { v.text_box("line-$n", text, .Fill, .Fixed(tall), v.style(look.ink(t.muted_foreground, l.sm()))) }
+                    n += 1
+                }
+            }
+        }
+        code.paint(mut v, "text", ui.Box.fill(), s.options, ink, seen, code.Extras {})
+        code.listen(mut v, "text", s.options, seen, [], code.Keys { escape: false }, { move act => .Options { act: move act } })
+    }
+}
+
+fn State.form_foot(s: State, mut v: ui.View<Msg>, l: look.Look) {
+    let t = l.t
+    if s.error is .Some(why) { l.notice(mut v, "error", "circle-alert", t.danger, why) }
+    match s.tested {
+        .Not => {}
+        .Passed { text } => l.notice(mut v, "passed", "circle-check", t.success, text)
+        .Failed { why } => l.notice(mut v, "failed", "circle-x", t.danger, why)
+    }
+    if s.notice is .Some(text) { l.notice(mut v, "notice", "triangle-alert", t.warning, text) }
+    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if s.saved() is .Some(_) {
+            l.button(mut v, "delete", look.Button { icon: "trash", kind: .Ghost, small: true, tip: "Delete" }, .Delete)
+            l.button(mut v, "duplicate", look.Button { icon: "copy", kind: .Ghost, small: true, tip: "Duplicate" }, .Duplicate)
+        }
+        v.space()
+        l.button(mut v, "test", look.Button { label: "Test", busy: s.testing is .Some(_) }, .Test)
+        l.button(mut v, "save", look.Button { label: "Save" }, .Save)
+        l.button(mut v, "connect", look.Button { label: "Connect", kind: .Primary, busy: s.opening is .Some(_) }, .Connect)
+    }
+}

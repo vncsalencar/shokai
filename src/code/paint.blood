@@ -1,0 +1,221 @@
+/// Draws an `Editor`.
+namespace code
+
+struct Pen { cell: f32, line: f32, x: f32, look: Look, bold: u8, block: Option<u64> }
+
+/// Text of one colour, cut where a character isn't one cell wide so that each stays on the grid.
+fn stretch<Msg>(mut v: ui.View<Msg>, e: Editor, p: Pen, y: f32, from: u64, to: u64, col: u64, color: ui.Color, bold: bool) -> u64 {
+    let font = ui.Font.sized(p.look.size, if bold { p.bold } else { p.look.face })
+    let i = from
+    let at = col
+    while i < to {
+        let start = i
+        let first = at
+        let ink = color
+        if p.block == .Some(i) {
+            ink = p.look.back
+            i = e.next(i)
+            at += e.column(start, i)
+        } else {
+            while i < to && p.block != .Some(i) {
+                let b = std.text.byte(e.text, i)
+                if b < 32u8 || b >= 127u8 { break }
+                i += 1u64
+                at += 1u64
+            }
+            if i == start {
+                let d = std.text.decode_char(e.text, i)
+                at += cells(d.c, at)
+                i = e.next(i)
+                if d.c < 32 { continue }
+            }
+        }
+        // Wider than it needs, or a rounding would cut the end off with an ellipsis.
+        let w = (at - first).to_f32() * p.cell + 40.0
+        let _ = v.paint_text(e.text[start..i], ui.PaintText { at: ui.Rect.new(p.x + first.to_f32() * p.cell, y, w, p.line), color: ink, font })
+    }
+    at
+}
+
+fn tint<Msg>(mut v: ui.View<Msg>, at: ui.Rect, fill: ui.Color, radius: f32 = 0.0) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill, radius })
+}
+
+/// Paints the editor in a box named `key`. Pass what `seen` measured in this scope. `listen` makes
+/// it, or what holds it, answer.
+pub fn paint<Msg>(mut v: ui.View<Msg>, key: str, box: ui.Box, e: Editor, look: Look, s: Seen, more: Extras) {
+    if !e.fits(s) {
+        // The view changed size and nothing has happened in it since.
+        let now = Editor { text: e.text.clone(), anchor: e.anchor, caret: e.caret, more: [c for c in e.more], wrap: e.wrap, scroll_x: e.scroll_x, scroll_y: e.scroll_y,
+            follow: e.follow, focused: e.focused, preedit: e.preedit.clone(), dragging: e.dragging, over: e.over, starts: e.starts.clone(), folds: e.folds.clone() }
+        now.lay_rows(if e.wrap { s.cols } else { 0u64 })
+        draw(mut v, key, box, now, look, s, more)
+    } else { draw(mut v, key, box, e, look, s, more) }
+}
+
+fn draw<Msg>(mut v: ui.View<Msg>, key: str, box: ui.Box, e: Editor, look: Look, s: Seen, more: Extras) {
+    let (_, sy) = e.scrolled(s)
+    let first = (sy / s.line).to_u64()
+    let end = ((sy + s.h) / s.line).to_u64() + 1u64
+    let last = if end > e.row_count() { e.row_count() } else { end }
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(look.back) })
+    v.stack(key, ui.Box { style: clip, ..box }) { mut v =>
+        v.row("page", ui.Box.fill()) { mut v =>
+            v.col("numbers", ui.Box { w: .Fixed(s.left), h: .Fill }) { mut v => if look.numbers { numbers(mut v, e, look, s, more, first, last) } }
+            v.col("text", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.cursor(.Text)
+                under(mut v, e, look, s, more, first, last)
+                over(mut v, e, look, s, more, first, last)
+            }
+        }
+        let on = e.over == .Bar || e.grab is .Some(_)
+        if e.thumb(s) is .Some((at, long)) && (more.bar || on) {
+            v.row("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                v.col("area", ui.Box { w: .Fixed(BAR), h: .Fill, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+                    v.cursor(.Default)
+                    let wide = if on { 8.0 } else { 6.0 }
+                    tint(mut v, ui.Rect.new(BAR - 4.0 - wide, at + 4.0, wide, long - 8.0), if on { look.thumb_over } else { look.thumb }, wide / 2.0)
+                }
+            }
+        }
+    }
+}
+
+/// The current line's rows, when the lines are numbered.
+fn current(e: Editor, look: Look, r: Row) -> bool { look.numbers && r.line == e.line_at(e.caret) }
+
+fn numbers<Msg>(mut v: ui.View<Msg>, e: Editor, look: Look, s: Seen, more: Extras, first: u64, last: u64) {
+    let (_, sy) = e.scrolled(s)
+    let font = ui.Font.aligned(look.size, look.face, .Right)
+    for i in first..last { if current(e, look, e.row(i)) { tint(mut v, ui.Rect.new(0.0, i.to_f32() * s.line - sy, s.left, s.line), look.current_line) } }
+    for i in first..last {
+        let r = e.row(i)
+        if r.from != e.line_from(r.line) { continue }
+        let y = i.to_f32() * s.line - sy
+        let here = current(e, look, r)
+        let _ = v.paint_text("${r.line + 1u64}", ui.PaintText { at: ui.Rect.new(0.0, y, s.left - FOLDS - EDGE, s.line), color: if here { look.text } else { look.faint }, font })
+        let shut = e.is_folded(r.line)
+        if (shut || here || e.over == .Numbers) && more.foldable.any({ f => f.first == r.line }) {
+            // An arrow head of two strokes: fonts differ in theirs.
+            chevron(mut v, s.left - EDGE - FOLDS / 2.0, y + s.line / 2.0, shut, look.faint)
+        }
+    }
+}
+
+/// An arrow head pointing right when `shut`, else down, around a middle.
+fn chevron<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, shut: bool, color: ui.Color) {
+    for i in 0u64..5u64 {
+        let along = i.to_f32() - 2.0
+        let away = 1.5 - std.f32.abs(along)
+        let at = if shut { ui.Rect.new(x + away - 0.75, y + along - 0.75, 1.5, 1.5) } else { ui.Rect.new(x + along - 0.75, y + away - 0.75, 1.5, 1.5) }
+        tint(mut v, at, color, 0.75)
+    }
+}
+
+/// What is under the text: the current line, how far in it is, the selections, marks and carets.
+fn under<Msg>(mut v: ui.View<Msg>, e: Editor, look: Look, s: Seen, more: Extras, first: u64, last: u64) {
+    let (sx, sy) = e.scrolled(s)
+    let picks: Vec<Cursor> = [c for c in e.more]
+    picks.push(Cursor { anchor: e.anchor, caret: e.caret })
+    // A blank line shows the guides of the one before it.
+    let deep = 0u64
+    if first < last {
+        let l = e.row(first).line
+        while l > 0u64 && e.line_from(l) == e.line_to(l) { l -= 1u64 }
+        deep = e.spaces(l)
+    }
+    for i in first..last {
+        let r = e.row(i)
+        let y = i.to_f32() * s.line - sy
+        if current(e, look, r) { tint(mut v, ui.Rect.new(0.0, y, s.w, s.line), look.current_line) }
+        if e.line_from(r.line) != e.line_to(r.line) { deep = e.spaces(r.line) }
+        let n = 0u64
+        while n < deep { tint(mut v, ui.Rect.new(n.to_f32() * s.cell - sx, y, 1.0, s.line), look.guide); n += e.indent }
+        if e.focused {
+            for c in picks {
+                let (a, b) = if c.anchor < c.caret { (c.anchor, c.caret) } else { (c.caret, c.anchor) }
+                if a == b || a > r.to || b <= r.from { continue }
+                let x0 = if a > r.from { e.column(r.from, a) } else { 0u64 }
+                let x1 = e.column(r.from, if b < r.to { b } else { r.to })
+                // A selected newline shows as a cell.
+                let tail = if b > r.to && r.to == e.line_to(r.line) { 1.0 } else { 0.0 }
+                tint(mut v, ui.Rect.new(x0.to_f32() * s.cell - sx, y, ((x1 - x0).to_f32() + tail) * s.cell, s.line), look.selection)
+            }
+        }
+        for m in more.marks {
+            if m.to < r.from || m.from > r.to || m.from == m.to && m.from != r.from { continue }
+            let x0 = e.column(r.from, if m.from > r.from { m.from } else { r.from })
+            let x1 = e.column(r.from, if m.to < r.to { m.to } else { r.to })
+            let w = (if x1 > x0 { x1 - x0 } else { 1u64 }).to_f32() * s.cell
+            let x = x0.to_f32() * s.cell - sx
+            match m.under {
+                .Fill => tint(mut v, ui.Rect.new(x, y, w, s.line), m.color)
+                .Line => tint(mut v, ui.Rect.new(x, y + s.line - 3.0, w, 2.0), m.color)
+                .Box => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + 1.0, w, s.line - 2.0), fill: ui.Color.clear(), radius: 2.0, border_w: 1.0, border_color: m.color }) }
+            }
+        }
+    }
+    if !e.focused || more.shape is .Hidden || !e.preedit.is_empty() { return }
+    for c in picks {
+        let block = more.shape is .Block
+        let on = if block && c.caret == e.caret { more.block_at ?? c.caret } else { c.caret }
+        let at = e.caret_box(s, on)
+        if at.y + s.line < 0.0 || at.y > s.h { continue }
+        let n = if block && on < e.text.len() && std.text.byte(e.text, on) != '\n' { e.column(on, e.next(on)) } else { 1u64 }
+        if block { tint(mut v, ui.Rect.new(at.x - s.left, at.y, n.to_f32() * s.cell, s.line), look.caret) } else {
+            tint(mut v, ui.Rect.new(at.x - s.left, at.y + s.line * 0.075, 2.0, s.line * 0.85), look.caret)
+        }
+    }
+}
+
+/// How many spaces a line starts with.
+fn Editor.spaces(e: Editor, line: u64) -> u64 {
+    let (from, to) = (e.line_from(line), e.line_to(line))
+    let n = from
+    while n < to && std.text.byte(e.text, n) == ' ' { n += 1u64 }
+    n - from
+}
+
+/// The text itself, with the input method's unfinished text in it.
+fn over<Msg>(mut v: ui.View<Msg>, e: Editor, look: Look, s: Seen, more: Extras, first: u64, last: u64) {
+    let (sx, sy) = e.scrolled(s)
+    let font = ui.Font.sized(look.size, look.face)
+    if e.text.is_empty() && e.preedit.is_empty() && !more.placeholder.is_empty() {
+        let _ = v.paint_text(more.placeholder, ui.PaintText { at: ui.Rect.new(0.0, 0.0, s.w - s.left, s.line), color: look.faint, font })
+    }
+    let block: Option<u64> = if more.shape is .Block && e.focused { .Some(more.block_at ?? e.caret) } else { .None }
+    let pen = Pen { cell: s.cell, line: s.line, x: 0.0 - sx, look, bold: more.bold, block }
+    let here = e.row_at(e.caret)
+    let ink = 0u64
+    // Only the columns in sight: a line of a minified document can be a megabyte.
+    let skip = (sx / s.cell).to_u64()
+    for i in first..last {
+        let r = e.row(i)
+        let y = i.to_f32() * s.line - sy
+        let at = e.byte_at(r.from, r.to, skip)
+        let col = e.column(r.from, at)
+        let to = e.byte_at(at, r.to, s.cols + 3u64)
+        let split = !e.preedit.is_empty() && i == here
+        let push = 0.0
+        while at < to {
+            while ink < more.inks.len() && more.inks[ink].to <= at { ink += 1u64 }
+            let on = ink < more.inks.len() && more.inks[ink].from <= at
+            let (next, color, bold) = if on { (more.inks[ink].to, more.inks[ink].color, more.inks[ink].bold) }
+                else if ink < more.inks.len() && more.inks[ink].from < to { (more.inks[ink].from, look.text, false) } else { (to, look.text, false) }
+            if next > to { next = to }
+            if split && at < e.caret && next > e.caret { next = e.caret }
+            if split && at >= e.caret { push = std.text.str_width(e.preedit).to_f32() * s.cell }
+            col = stretch(mut v, e, Pen { x: pen.x + push, ..pen }, y, at, next, col, color, bold)
+            at = next
+        }
+        if e.is_folded(r.line) {
+            let _ = v.paint_text(" ⋯", ui.PaintText { at: ui.Rect.new(pen.x + col.to_f32() * s.cell, y, 60.0, s.line), color: look.faint, font })
+        }
+    }
+    if !e.preedit.is_empty() {
+        let c = e.caret_box(s, e.caret)
+        let w = std.text.str_width(e.preedit).to_f32() * s.cell
+        tint(mut v, ui.Rect.new(c.x - s.left, c.y + s.line - 3.0, w, 1.0), look.text)
+        let _ = v.paint_text(e.preedit, ui.PaintText { at: ui.Rect.new(c.x - s.left, c.y, w + 40.0, s.line), color: look.text, font })
+    }
+}

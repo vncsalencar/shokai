@@ -1,0 +1,159 @@
+/// How the command line prints: aligned tables for reading, JSON and the export formats for other
+/// programs.
+namespace cmd
+
+/// The widest a column of a table gets in a terminal; longer values end in an ellipsis. Piped
+/// output keeps values whole.
+const MAX_WIDTH: u64 = 60
+
+pub fn print(line: str) needs { base.C } { let _ = base.C.write_out("$line\n") }
+pub fn note(line: str) needs { base.C } { let _ = base.C.write_err("$line\n") }
+
+/// A JSON document on several lines, two spaces a level.
+fn print_json(text: str) needs { base.C } fails { base.Fault } {
+    let pretty = (try std.json.format_pretty(text)).ok() ?? text
+    if base.C.stdout_write("$pretty\n") == 0 { fail base.c_fault() }
+}
+
+// ---- Building JSON ------------------------------------------------------------------------------
+
+/// JSON objects are put together as text: their keys keep the order they are written in.
+pub struct Object { priv text: str = "" }
+
+pub fn Object.new() -> Object { Object {} }
+
+pub fn Object.put(mut o: Object, key: str, json: str) {
+    o.text.push(if o.text == "" { "{" } else { "," })
+    store.push_json(mut o.text, key)
+    o.text.push(":")
+    o.text.push(json)
+}
+
+pub fn Object.text(mut o: Object, key: str, value: str) { o.put(key, store.json_text(value)) }
+pub fn Object.done(o: Object) -> str { if o.text == "" { "{}" } else { "${o.text}}" } }
+
+pub fn json_maybe(v: Option<str>) -> str { match v { .Some(s) => store.json_text(s), .None => "null" } }
+pub fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+pub fn json_texts(items: Vec<str>) -> str { json_list([store.json_text(s) for s in items]) }
+
+// ---- Tables -------------------------------------------------------------------------------------
+
+/// Columns of text, padded to line up, as `ls -l` or `kubectl get` print them.
+struct Table { rows: Vec<Vec<str>> }
+
+fn Table.new(header: Vec<str>) -> Table { Table { rows: [header.clone()] } }
+
+fn Table.print(t: Table) needs { base.C } {
+    let widths = widths_of(t.rows, 18_446_744_073_709_551_615)
+    let out = ""
+    for row in t.rows {
+        let line = ""
+        for i in 0..row.len() {
+            if i > 0 { line.push("  ") }
+            push_padded(mut line, row[i], widths[i])
+        }
+        out.push(line.trim_end())
+        out.push("\n")
+    }
+    let _ = base.C.write_out(out)
+}
+
+/// The width of every column: its widest cell, up to `max`, but always all of its name, which is
+/// in the first row.
+fn widths_of(rows: Vec<Vec<str>>, max: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0 for _ in rows[0]]
+    for r in 0..rows.len() {
+        for i in 0..rows[r].len() {
+            let w = cells(rows[r][i])
+            if r > 0 && w > max { w = max }
+            if w > out[i] { out[i] = w }
+        }
+    }
+    out
+}
+
+/// A cell and the spaces after it. One that is too wide is cut, and ends in `…`.
+fn push_padded(mut out: str, cell: str, width: u64) {
+    let used = cells(cell)
+    if used <= width {
+        out.push(cell)
+    } else {
+        used = 0
+        for c in cell.chars() {
+            let w = char_cells(c)
+            if used + w + 1 > width { break }
+            out.push_char(c)
+            used += w
+        }
+        out.push("…")
+        used += 1
+    }
+    for _ in used..width { out.push(" ") }
+}
+
+/// One line of a value: line breaks, tabs and the like show as spaces.
+fn one_line(value: str) -> str {
+    let out = ""
+    for c in value.chars() {
+        let code: u32 = c
+        if code < 0x20 || (code >= 0x7f && code < 0xa0) { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+/// Rows in a box, as psql prints them.
+fn print_grid(result: db.QueryResult) needs { base.C, std.sys.Host } {
+    let max = if std.sys.Stdio.is_tty(1) { MAX_WIDTH } else { 18_446_744_073_709_551_615 }
+    let rows: Vec<Vec<str>> = [result.columns.clone()]
+    for row in result.rows {
+        rows.push([match row.get(i) { .Some(v) => one_line(v), .None => "NULL" } for i in 0..row.len()])
+    }
+    let widths = widths_of(rows, max)
+    let out = ""
+    for r in 0..rows.len() {
+        let line = " "
+        for i in 0..rows[r].len() {
+            if i > 0 { line.push(" │ ") }
+            push_padded(mut line, rows[r][i], widths[i])
+        }
+        out.push(line.trim_end())
+        out.push("\n")
+        if r == 0 {
+            out.push(std.text.join(["─".repeat(w + 2) for w in widths], "┼"))
+            out.push("\n")
+        }
+        if out.len() > 65_536 {
+            // Nobody reads the rest: `shokai query … | head`.
+            if base.C.stdout_write(out) == 0 { return }
+            out.clear()
+        }
+    }
+    let _ = base.C.stdout_write(out)
+}
+
+/// A query's result in the chosen format, then a summary on standard error so piped output stays
+/// clean.
+fn print_result(result: db.QueryResult, format: str) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let ms = result.elapsed_us / 1000
+    if result.columns.len() == 0 {
+        note(match result.affected { .Some(n) => "$n rows affected ($ms ms).", .None => "Done ($ms ms)." })
+        return
+    }
+    let chosen: Option<store.Format> = match format {
+        "csv" => .Some(.Csv)
+        "tsv" => .Some(.Tsv)
+        "json" => .Some(.Json)
+        "jsonl" => .Some(.JsonLines)
+        "markdown" => .Some(.Markdown)
+        _ => .None
+    }
+    match chosen {
+        .Some(f) => {
+            let w = store.RowWriter.new(f, result.columns, .None, .Stdout)?
+            for row in result.rows { w.row(row)? }
+            let _ = w.finish()?
+        }
+        .None => print_grid(result)
+    }
+    note("${base.plural(result.rows.len(), "row")}${if result.truncated { ", cut short at --max-rows" } else { "" }} ($ms ms).")
+}

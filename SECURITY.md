@@ -8,7 +8,7 @@ Please do not open a public issue. Use the repository's [**Security → Report a
 
 ## What the app does with secrets
 
-- Saved passwords go to the platform credential store: the macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux. They are never written to the connections file.
+- Saved passwords go to the Secret Service (GNOME Keyring, KWallet, KeePassXC). They are never written to the connections file.
 - `connections.json` holds host, port, user, database and SSL mode in plain text.
 - Logs never contain SQL text, row values or passwords. Connection attempts are logged with the password redacted.
 - A password in a command-line URL is visible in the process list while the app runs.

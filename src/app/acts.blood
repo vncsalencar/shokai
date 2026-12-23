@@ -1,0 +1,481 @@
+/// What the user does to the workspace: its shortcuts, the sidebar, the menus and lists, and the
+/// tabs and lines dragged about.
+namespace app
+
+/// What stands over the workspace.
+pub enum Over { None, Menu { m: look.Menu, of: MenuOf }, Pick { p: Picker } }
+
+/// What a menu is about.
+pub enum MenuOf {
+    /// A group's: how many of its lines are the tab's own.
+    Group { group: u64, own: u64 }
+    Source { on: str }
+    Schema { on: str, name: str }
+}
+
+/// A tab under the pointer, pressed at `from`, `gx` and `gy` into it. It is dragged once `live`.
+pub struct Drag { pub tab: u64, pub from: (f32, f32), pub gx: f32, pub gy: f32, pub x: f32, pub y: f32, pub live: bool = false, pub over: Drop = .Nowhere }
+
+/// A line being moved, with the lengths there were when that began.
+pub struct Pull { pub grip: Grip, pub sizes: Vec<f32>, pub side: f32 }
+
+/// The commands that have a shortcut or a button.
+@derive(Copy, Eq)
+pub enum Act {
+    NewQuery, OpenNotebook, NewNotebook, OpenFile, Palette, History, Reload, ToggleSide, CloseTab, NextTab, LastTab, Leave
+    Run, Save, SaveAs, Filter, ValuePanel
+}
+
+pub enum SideMsg {
+    Filter { change: ui.FieldChange }
+    Clear
+    /// Enter in the filter opens the first thing found; Down goes to the list.
+    FilterEnter
+    FilterDown
+    Press { row: u64, clicks: u64 }
+    Menu { row: u64, x: f32, y: f32 }
+    Step { down: bool }
+    Turn { right: bool }
+    Open { pin: bool }
+    Scroll { x: f32, y: f32 }
+    /// The list got the keyboard, or lost it.
+    Focus { on: bool }
+}
+
+pub enum SpaceMsg {
+    Do { act: Act }
+    Show { id: u64 }
+    Close { id: u64 }
+    Press { tab: u64, x: f32, y: f32, gx: f32, gy: f32 }
+    Drag { x: f32, y: f32, over: Drop }
+    LetGo
+    CallOff
+    Pull { grip: Grip, by: f32, kind: ui.DragKind }
+    Strip { group: u64, x: f32 }
+    GroupMenu { group: u64, x: f32, y: f32 }
+    Zoom { group: u64 }
+    Menu { m: look.MenuMsg }
+    Picker { m: PickerMsg }
+    Side { m: SideMsg }
+    SaveDue { change: u64 }
+    /// The window has this size now.
+    Sized { area: ui.Rect }
+}
+
+pub fn Space.on(mut s: Space, move m: SpaceMsg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match move m {
+        .Do { act } => s.act(act, mut cx, mut cmds)
+        .Show { id } => s.show(id, mut cx, mut cmds)
+        .Close { id } => s.close(id, mut cx, mut cmds)
+        .Press { tab, x, y, gx, gy } => s.drag = .Some(Drag { tab, from: (x, y), gx, gy, x, y })
+        .Drag { x, y, over } => {
+            if std.mem.replace(mut s.drag, .None) is .Some(d) {
+                let far = std.f32.abs(x - d.from.0) + std.f32.abs(y - d.from.1) > 2.0
+                s.drag = .Some(Drag { x, y, live: d.live || (far && s.dock.is_loose(d.tab)), over, ..d })
+            }
+        }
+        .LetGo => s.let_go(mut cx, mut cmds)
+        .CallOff => s.drag = .None
+        .Pull { grip, by, kind } => s.move_grip(grip, by, kind, mut cmds)
+        .Strip { group, x } => { s.follow_strip(group); s.strips.push((group, x)) }
+        .GroupMenu { group, x, y } => s.group_menu(group, x, y)
+        .Zoom { group } => s.zoom(group, mut cx, mut cmds)
+        .Menu { m } => s.menu_on(m, mut cx, mut cmds)
+        .Picker { m } => s.picker_on(move m, mut cx, mut cmds)
+        .Side { m } => s.side_on(move m, mut cx, mut cmds)
+        .SaveDue { change } => if change == s.changes { s.save(cx) }
+        .Sized { area } => { s.area = area; s.clamp_side() }
+    }
+    if !s.left { s.sync(mut cx, mut cmds) }
+}
+
+/// The connection in use, the sidebar's highlight and the context all follow the tab in front.
+pub fn Space.sync(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    cx.front = s.front
+    let .Some(i) = s.tab_at(s.front) else { let _ = s.side.set_active(.None, cx.links); return }
+    let on = s.tabs[i].on()
+    if on != "" { s.current = on }
+    if s.side.set_active(s.tabs[i].relation(), cx.links) { s.changed(mut cmds) }
+}
+
+fn Space.act(mut s: Space, act: Act, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match act {
+        .NewQuery => { let _ = s.new_query("", "", false, mut cx, mut cmds) }
+        .OpenNotebook => s.open_notebook(mut cx, mut cmds)
+        .NewNotebook => s.new_notebook(mut cx, mut cmds)
+        .OpenFile => {
+            let ask = cx.number()
+            s.asks.push((ask, .Files))
+            cx.wish(.PickFile { ask, dialog: ui.FileDialog { kind: .OpenMany, title: "Open" } })
+        }
+        .Palette => s.pick(palette_picker(s.contents(cx), cx.now), mut cmds)
+        .History => s.show_history(mut cx, mut cmds)
+        .Reload => for l in cx.links.clone() { s.read(l.source.id, mut cx) }
+        .ToggleSide => { s.dock.side_open = !s.dock.side_open; s.changed(mut cmds) }
+        .CloseTab => s.close(s.front, mut cx, mut cmds)
+        .NextTab | .LastTab => {
+            let all = [t for t in s.dock.order() if t != SIDE]
+            if all.is_empty() { return }
+            let n = all.len()
+            let next = match (all.find_index { t => t == s.front }) { .None => 0, .Some(i) => if act is .NextTab { (i + 1) % n } else { (i + n - 1) % n } }
+            s.show(all[next], mut cx, mut cmds)
+        }
+        .Leave => s.disconnect(mut cx, mut cmds)
+        .Run => s.tell(.Run, mut cx, mut cmds)
+        .Save => s.tell(.Save, mut cx, mut cmds)
+        .SaveAs => s.tell(.SaveAs, mut cx, mut cmds)
+        .Filter => s.tell(.Filter, mut cx, mut cmds)
+        .ValuePanel => s.tell(.ValuePanel, mut cx, mut cmds)
+    }
+}
+
+/// Has the tab in front do something.
+fn Space.tell(mut s: Space, move what: look.Task, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.tab_at(s.front) is .Some(i) { s.tabs[i].hear(.Do { tab: s.front, what }, mut cx, mut cmds) }
+}
+
+// ---- answers
+
+/// Hands an answer to whoever waits for it: the workspace, or else a tab.
+pub fn Space.hear(mut s: Space, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let mine = match a {
+        .Reply(r) => s.fetched(r, mut cx, mut cmds)
+        .Files { ask, paths } => if s.asked(ask) is .Some(_) { for p in paths { s.open_file(p, mut cx, mut cmds) }; true } else { false }
+        .Named { ask, name } => if s.asked(ask) is .Some(.Project { saved }) { s.name_project(saved, name, mut cx, mut cmds); true } else { false }
+        .Agreed { ask, yes } => if s.asked(ask) is .Some(.Close { tab }) { if yes { s.shut(tab, mut cx, mut cmds) }; true } else { false }
+        .Do { tab, .. } => { if s.tab_at(tab) is .Some(i) { s.tabs[i].hear(a, mut cx, mut cmds) }; true }
+        .Pasted { .. } => false
+    }
+    if !mine { for i in 0..s.tabs.len() { s.tabs[i].hear(a, mut cx, mut cmds) } }
+    s.sync(mut cx, mut cmds)
+}
+
+fn Space.asked(mut s: Space, ask: u64) -> Option<Asking> {
+    let .Some(i) = s.asks.find_index { x => x.0 == ask } else { return .None }
+    let (_, what) = (try s.asks.remove(i)).ok()?
+    .Some(what)
+}
+
+fn Space.fetched(mut s: Space, r: work.Reply, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> bool needs { base.C, base.Sys } {
+    let .Some(i) = s.fetching.find_index { x => x.0 == r.ticket } else { return false }
+    let .Some((_, what)) = (try s.fetching.remove(i)).ok() else { return false }
+    match what {
+        .Relations { on } => {
+            let .Some(l) = cx.link(on) else { return true }
+            match r.outcome {
+                .Relations(list) => {
+                    cx.links[l].relations = list.clone()
+                    cx.links[l].words = logic.Completions.new(cx.links[l].source.kind, list.clone())
+                    s.side.set_status(on, .Ready)
+                }
+                .Failed(why) => { s.side.set_status(on, .Failed(why.clone())); base.log(.Warn, "couldn't list relations: $why") }
+                _ => {}
+            }
+            s.side.rebuild(cx.links)
+            s.refresh(mut cx, mut cmds)
+        }
+        .Definition { on, relation } => {
+            let text = match r.outcome { .Definition(text) => text.clone(), .Failed(why) => "-- Couldn't load the definition: $why", _ => return true }
+            s.current = on
+            let name = if base.cut(relation.name, "(") is .Some((first, _)) { first } else { relation.name.clone() }
+            let _ = s.new_query(name, text, false, mut cx, mut cmds)
+        }
+        .Databases { on } => {
+            let .Some(l) = cx.link(on) else { return true }
+            let p = cx.links[l].credentials.params
+            let own = if p.database.is_empty() { p.user.clone() } else { p.database.clone() }
+            let names: Vec<str> = match r.outcome { .Databases(all) => [n.clone() for n in all if n != own && cx.link("$on~$n") is .None], _ => [] }
+            if names.is_empty() {
+                cx.say(.Info, "${cx.links[l].source.name} has no other databases to open: one connection sees them all, or there are none.")
+            } else {
+                s.pick(databases_picker(on, names), mut cmds)
+            }
+        }
+    }
+    true
+}
+
+/// The settings changed, or a connection's tables were read again.
+pub fn Space.refresh(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    for i in 0..s.tabs.len() { s.tabs[i].do_to(.Refresh, mut cx, mut cmds) }
+}
+
+/// Opens a file in a query tab of its own, which saves back to it.
+fn Space.open_file(mut s: Space, path: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match base.read_file(path) {
+        .Text(text) => {
+            let tab = s.new_query("", text, false, mut cx, mut cmds)
+            if s.tab_at(tab) is .Some(i) { s.tabs[i].hear(.Do { tab, what: .Bind { path: path.clone(), text: text.clone() } }, mut cx, mut cmds) }
+        }
+        .Missing => cx.say(.Error, "Couldn't open $path: No such file or directory")
+        .Failed(why) => cx.say(.Error, "Couldn't open $path: $why")
+    }
+}
+
+/// A tab for the wish, or whatever else of the workspace it is about.
+pub fn Space.follow(mut s: Space, move w: look.Wish, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match move w {
+        .OpenQuery { on, name, sql, run } => { if cx.link(on) is .Some(_) { s.current = on }; let _ = s.new_query(name, sql, run, mut cx, mut cmds) }
+        .OpenTable { on, relation, filters, preview } => s.open_relation(on, relation, filters, !preview, mut cx, mut cmds)
+        .OpenNotebook { on, id } => s.open_notebook_by(on, id, mut cx, mut cmds)
+        .PickNotebook { on } => { if cx.link(on) is .Some(_) { s.current = on }; s.act(.OpenNotebook, mut cx, mut cmds) }
+        .OpenDiagram { on, scope: what } => s.open_diagram(on, what, mut cx, mut cmds)
+        .CloseTab { tab } => { s.shut(tab, mut cx, mut cmds); if s.dock.is_empty() { s.open_first(mut cx, mut cmds) } }
+        .Reload { on } => s.read(on, mut cx)
+        .ShowHistory => s.show_history(mut cx, mut cmds)
+        .ShowPalette => s.act(.Palette, mut cx, mut cmds)
+        .SaveLayout => s.changed(mut cmds)
+        .SaveNow => s.flush(mut cx, mut cmds)
+        _ => {}
+    }
+    s.sync(mut cx, mut cmds)
+}
+
+// ---- dragging
+
+fn Space.let_go(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let was = std.mem.replace(mut s.drag, .None)
+    let .Some(d) = was else { return }
+    if !d.live { if d.tab == SIDE { s.dock.show(SIDE) } else { s.show(d.tab, mut cx, mut cmds) }; return }
+    if !s.dock.drop(d.tab, d.over, s.area) { return }
+    let shows = s.dock.shown().any({ g => g.1 == d.tab })
+    if shows && d.tab != SIDE { s.show(d.tab, mut cx, mut cmds) } else { s.changed(mut cmds) }
+}
+
+fn Space.move_grip(mut s: Space, grip: Grip, by: f32, kind: ui.DragKind, mut cmds: ui.Cmds<Msg>) {
+    if kind is .Start || s.pull is .None {
+        s.dock.fix(s.area)
+        s.pull = .Some(Pull { grip, sizes: s.dock.sizes_of(grip.split), side: s.dock.side_size })
+    }
+    if s.pull is .Some(p) {
+        let by = if kind is .Cancel { 0.0 } else { by }
+        if grip.split == 0 { s.dock.side_size = side_width(p.side + by, s.area.w) } else { s.dock.set_sizes(grip.split, moved(p.sizes, grip.ix, by)) }
+    }
+    if kind is .End | .Cancel { s.pull = .None; s.changed(mut cmds) }
+}
+
+fn Space.clamp_side(mut s: Space) { s.dock.side_size = side_width(s.dock.side_size, s.area.w) }
+
+fn Space.zoom(mut s: Space, group: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.dock.zoomed = if s.dock.zoomed == group { 0 } else { group }
+    let (tabs, on) = s.dock.tabs_of(group)
+    if !tabs.is_empty() && tabs[on] != SIDE { s.show(tabs[on], mut cx, mut cmds) }
+}
+
+// ---- menus
+
+fn Space.group_menu(mut s: Space, group: u64, x: f32, y: f32) {
+    let (tabs, on) = s.dock.tabs_of(group)
+    if tabs.is_empty() { return }
+    let tab = tabs[on]
+    let items: Vec<look.Item> = []
+    if s.tab_at(tab) is .Some(i) { items = s.tabs[i].menu() }
+    let own = items.len()
+    items.push(look.Item { label: if s.dock.zoomed == group { "Zoom Out" } else { "Zoom In" }, off: tab == SIDE, line: own > 0 })
+    if tab != SIDE && s.dock.is_loose(tab) { items.push(look.Item { label: "Close", hint: logic.shortcut("W"), line: true }) }
+    s.over = .Menu { m: look.Menu { x, y, right: true, items }, of: .Group { group, own } }
+}
+
+fn Space.menu_on(mut s: Space, m: look.MenuMsg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let was = std.mem.replace(mut s.over, .None)
+    match move was {
+        .Menu { m: menu, of } => match menu.on(m) {
+            .Nothing => s.over = .Menu { m: menu, of }
+            .Shut => {}
+            .Item { ix } => s.menu_pick(of, ix, mut cx, mut cmds)
+        }
+        other => s.over = move other
+    }
+}
+
+fn Space.menu_pick(mut s: Space, of: MenuOf, ix: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match of {
+        .Group { group, own } => {
+            let (tabs, on) = s.dock.tabs_of(group)
+            if tabs.is_empty() { return }
+            let tab = tabs[on]
+            if ix < own {
+                s.front = tab
+                s.tell(.Menu { ix }, mut cx, mut cmds)
+            } else if ix == own { s.zoom(group, mut cx, mut cmds) } else { s.close(tab, mut cx, mut cmds) }
+        }
+        .Schema { on, name } => s.open_diagram(on, .Schema(name.clone()), mut cx, mut cmds)
+        .Source { on } => match ix {
+            0 => { s.current = on.clone(); let _ = s.new_query("", "", false, mut cx, mut cmds) }
+            1 => { s.current = on.clone(); s.open_notebook(mut cx, mut cmds) }
+            2 => s.open_diagram(on, .Database, mut cx, mut cmds)
+            3 => s.read(on, mut cx)
+            4 => s.ask_databases(on, mut cx)
+            _ => s.remove_connection(on, mut cx, mut cmds)
+        }
+    }
+}
+
+fn Space.ask_databases(mut s: Space, on: str, mut cx: look.Ctx) {
+    let .Some(l) = cx.link(on) else { return }
+    s.fetching.push((cx.desk.ask_shared(cx.links[l].conn, cx.links[l].credentials, .Databases), .Databases { on: on.clone() }))
+}
+
+// ---- lists
+
+fn Space.pick(mut s: Space, move p: Picker, mut cmds: ui.Cmds<Msg>) {
+    s.over = .Pick { p }
+    cmds.focus(picker_field())
+}
+
+fn Space.show_history(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let entries = store.recent(s.current, 500)
+    if entries.is_empty() { cx.say(.Info, "No queries have run on this connection yet."); return }
+    s.pick(history_picker(s.current, entries, cx.now), mut cmds)
+}
+
+/// The saved connections that aren't open here, to add one.
+fn Space.pick_connection(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let saved: Vec<store.Saved> = [c.clone() for c in store.Store.load().sorted() if cx.link(c.id) is .None]
+    if saved.is_empty() { cx.say(.Info, "Every saved connection is open here. Add one on the connections screen first."); return }
+    s.pick(connections_picker(saved), mut cmds)
+}
+
+/// What the palette lists: the open tabs first, and nothing twice.
+fn Space.contents(s: Space, cx: look.Ctx) -> logic.PaletteContents needs { base.C, base.Sys } {
+    let c = logic.PaletteContents { in_project: s.project is .Some(_), several: cx.links.len() > 1, recent: store.recent(s.current, 20) }
+    let tables: Vec<(str, db.Relation)> = []
+    let books: Vec<(str, str)> = []
+    for id in s.dock.order() {
+        if s.tab_at(id) is .Some(i) {
+            let t = s.tabs[i]
+            let on = t.on()
+            let source = if cx.link(on) is .Some(l) { cx.links[l].source.name.clone() } else { "" }
+            c.tabs.push(logic.OpenTab { id, label: t.title(), icon: t.icon(), source })
+            if t.relation() is .Some(r) { tables.push(r.clone()) }
+            if t.notebook() is .Some(b) { books.push((on, b.clone())) }
+        }
+    }
+    for l in cx.links { for r in l.relations { if !tables.any({ o => o.0 == l.source.id && o.1 == r }) { c.relations.push((l.source.clone(), r.clone())) } } }
+    // Every connection's notebooks, those of the one in use first.
+    for first in [true, false] { for l in cx.links {
+        if (l.source.id == s.current) != first { continue }
+        for n in store.notebooks(l.source.id) { if !books.any({ o => o.0 == l.source.id && o.1 == n.id }) { c.notebooks.push((l.source.clone(), n.clone())) } }
+    } }
+    c
+}
+
+fn Space.picker_on(mut s: Space, move m: PickerMsg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let was = std.mem.replace(mut s.over, .None)
+    match move was {
+        .Pick { p } => match p.on(move m, cx.look) {
+            .Open => s.over = .Pick { p }
+            .Shut => s.focus_front(mut cx, mut cmds)
+            .Picked { target } => s.picked(p.listing, target, mut cx, mut cmds)
+        }
+        other => s.over = move other
+    }
+}
+
+fn Space.picked(mut s: Space, listing: Listing, target: logic.PaletteTarget, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match target {
+        .Tab(id) => s.show(id, mut cx, mut cmds)
+        .Notebook { source, id } => s.open_notebook_by(source, id, mut cx, mut cmds)
+        .Relation { source, relation } => s.open_relation(source, relation, [], true, mut cx, mut cmds)
+        .Query(sql) => { let _ = s.new_query("", sql, false, mut cx, mut cmds) }
+        .Entry(i) => match listing {
+            .Palette => {}
+            .Connections { saved } => s.add_saved(saved[i], mut cx, mut cmds)
+            .Databases { on, names } => s.add_database(on, names[i], mut cx, mut cmds)
+            .History { on, entries } => { s.current = on.clone(); let _ = s.new_query("", entries[i].sql, false, mut cx, mut cmds) }
+        }
+        .Action(a) => {
+            // Those that open nothing leave the keyboard where it was.
+            s.focus_front(mut cx, mut cmds)
+            match a {
+                .NewQuery => s.act(.NewQuery, mut cx, mut cmds)
+                .NewNotebook => s.new_notebook(mut cx, mut cmds)
+                .OpenFile => s.act(.OpenFile, mut cx, mut cmds)
+                .History => s.show_history(mut cx, mut cmds)
+                .OpenDatabase => s.ask_databases(s.current.clone(), mut cx)
+                .Diagram => s.open_diagram(s.current.clone(), .Database, mut cx, mut cmds)
+                .Refresh => s.act(.Reload, mut cx, mut cmds)
+                .ToggleSidebar => s.act(.ToggleSide, mut cx, mut cmds)
+                .Preferences => cx.wish(.ShowPreferences)
+                .InstallCommand => cx.wish(.InstallCommand)
+                .Close => s.disconnect(mut cx, mut cmds)
+            }
+        }
+    }
+}
+
+// ---- the sidebar
+
+fn Space.side_on(mut s: Space, move m: SideMsg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let list = side_node().child("under").child("place")
+    match move m {
+        .Filter { change } => {
+            let _ = s.side.filter.apply_change(change)
+            s.side.rebuild(cx.links)
+            // The first thing found is where Enter and the arrow go.
+            s.side.cursor = s.side.first_relation()
+            s.side.y = 0.0
+        }
+        .Clear => { s.side.filter.set(""); s.side.rebuild(cx.links); s.side.y = 0.0; cmds.focus(side_node().child("search").child("filter")) }
+        .FilterEnter => if s.side.first_relation() is .Some(i) { s.side.cursor = .Some(i); s.side_open(i, true, mut cx, mut cmds) }
+        .FilterDown => {
+            if s.side.cursor is .None { s.side.move_to(s.side.first_relation() ?? 0) }
+            cmds.focus(list)
+        }
+        .Press { row, clicks } => {
+            s.side.move_to(row)
+            cmds.focus(list)
+            if row >= s.side.rows.len() { return }
+            let heading = !(s.side.rows[row] is .Relation { .. })
+            // The second press of a double click pins what the first one opened. What opens as a
+            // definition was opened by the first already.
+            if s.side.rows[row] is .Relation { src, ix, .. } && clicks > 1 && !cx.links[src].relations[ix].kind.has_rows() { return }
+            s.side_open(row, heading || clicks > 1, mut cx, mut cmds)
+        }
+        .Menu { row, x, y } => s.side_menu(row, x, y, cx)
+        .Step { down } => { s.side.step(down); s.side.reveal(s.side_view(cx.look), cx.look) }
+        .Turn { right } => { let go = s.side.turn(right, cx.links); s.side.reveal(s.side_view(cx.look), cx.look); s.side_go(go, mut cx, mut cmds) }
+        .Open { pin } => if s.side.cursor is .Some(i) { s.side_open(i, pin, mut cx, mut cmds) }
+        .Scroll { x, y } => { s.side.x = x; s.side.y = y }
+        .Focus { on } => s.side.focused = on
+    }
+}
+
+fn Space.side_open(mut s: Space, row: u64, pin: bool, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let go = s.side.open_row(row, pin, cx.links)
+    s.side_go(go, mut cx, mut cmds)
+}
+
+fn Space.side_go(mut s: Space, go: SideGo, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match go {
+        .Nothing => {}
+        .Folded => s.changed(mut cmds)
+        .Open { on, relation, pin } => s.open_relation(on, relation, [], pin, mut cx, mut cmds)
+        .Reload { on } => s.read(on, mut cx)
+        .Add => s.pick_connection(mut cx, mut cmds)
+    }
+}
+
+fn Space.side_menu(mut s: Space, row: u64, x: f32, y: f32, cx: look.Ctx) {
+    if row >= s.side.rows.len() { return }
+    match s.side.rows[row] {
+        .Source { src, .. } => {
+            let source = cx.links[src].source
+            let items: Vec<look.Item> = [
+                look.Item { label: "New query", icon: "square-terminal" },
+                look.Item { label: "Open notebook", icon: "notebook-pen" },
+                look.Item { label: "Diagram", icon: "workflow", off: !source.kind.is_sql() },
+                look.Item { label: "Reload tables", icon: "refresh-cw" },
+                look.Item { label: "Open another database…", icon: "database" },
+                look.Item { label: "Remove from project", icon: "trash", line: true, off: cx.links.len() < 2 },
+            ]
+            s.over = .Menu { m: look.Menu { x, y, items }, of: .Source { on: source.id.clone() } }
+        }
+        .Schema { src, name, .. } => {
+            let source = cx.links[src].source
+            if !source.kind.is_sql() || name.is_empty() { return }
+            s.over = .Menu { m: look.Menu { x, y, items: [look.Item { label: "Diagram of this schema", icon: "workflow" }] }, of: .Schema { on: source.id.clone(), name: name.clone() } }
+        }
+        _ => {}
+    }
+}

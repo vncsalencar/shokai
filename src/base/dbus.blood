@@ -1,0 +1,304 @@
+/// A small D-Bus client: enough to call methods on the session bus and wait for a signal. The
+/// credential store on Linux is reached through it.
+///
+/// Values are laid out by hand with `Marshal` and read back with `Unmarshal`; the caller knows the
+/// types, and names them in the call's signature.
+namespace base
+
+/// Builds the body of a message. Every value starts at a multiple of its own size, counted from
+/// the start of the message; a body starts at a multiple of eight, so counting from there is the
+/// same.
+pub struct Marshal { pub out: Vec<u8> = [] }
+
+pub fn Marshal.align(mut m: Marshal, to: u64) { while m.out.len() % to != 0 { m.out.push(0) } }
+
+pub fn Marshal.u8(mut m: Marshal, v: u8) { m.out.push(v) }
+
+pub fn Marshal.u32(mut m: Marshal, v: u32) {
+    m.align(4)
+    m.out.push_u32_le(v)
+}
+
+pub fn Marshal.bool(mut m: Marshal, v: bool) { m.u32(if v { 1 } else { 0 }) }
+
+/// A string or an object path.
+pub fn Marshal.text(mut m: Marshal, v: str) {
+    m.u32(v.len().to_u32())
+    m.out.push_str(v)
+    m.out.push(0)
+}
+
+pub fn Marshal.signature(mut m: Marshal, v: str) {
+    m.out.push(v.len().to_u8())
+    m.out.push_str(v)
+    m.out.push(0)
+}
+
+/// An array of bytes.
+pub fn Marshal.bytes(mut m: Marshal, v: [u8]) {
+    m.u32(v.len().to_u32())
+    m.out.push_bytes(v)
+}
+
+/// Starts an array of values that align to `to`. `end` takes what this returns.
+pub fn Marshal.begin(mut m: Marshal, to: u64) -> (u64, u64) {
+    m.u32(0)
+    let length = m.out.len() - 4
+    // The padding before the first value isn't part of the array's length.
+    m.align(to)
+    (length, m.out.len())
+}
+
+pub fn Marshal.end(mut m: Marshal, array: (u64, u64)) {
+    let (length, start) = array
+    m.out.put_u32_le(length, (m.out.len() - start).to_u32())
+}
+
+/// Reads a message's values in order.
+pub struct Unmarshal {
+    priv from: Vec<u8> = []
+    priv at: u64 = 0
+}
+
+priv fn Unmarshal.need(mut m: Unmarshal, align: u64, len: u64) fails { Fault } {
+    while m.at % align != 0 { m.at += 1 }
+    if m.at + len > m.from.len() { fail Fault { msg: "a D-Bus message ended early" } }
+}
+
+pub fn Unmarshal.u8(mut m: Unmarshal) -> u8 fails { Fault } {
+    m.need(1, 1)?
+    m.at += 1
+    m.from[m.at - 1]
+}
+
+pub fn Unmarshal.u32(mut m: Unmarshal) -> u32 fails { Fault } {
+    m.need(4, 4)?
+    let v: u32 = 0
+    for i in 0..4 { v = v | m.from[m.at + i].to_u32() << (i * 8).to_u32() }
+    m.at += 4
+    v
+}
+
+pub fn Unmarshal.bool(mut m: Unmarshal) -> bool fails { Fault } { m.u32()? != 0 }
+
+pub fn Unmarshal.bytes(mut m: Unmarshal) -> Vec<u8> fails { Fault } {
+    let len = m.u32()?.to_u64()
+    m.take(len)?
+}
+
+priv fn Unmarshal.take(mut m: Unmarshal, len: u64) -> Vec<u8> fails { Fault } {
+    m.need(1, len)?
+    let out: Vec<u8> = []
+    out.push_bytes(m.from.view_range(m.at, m.at + len))
+    m.at += len
+    out
+}
+
+/// A string or an object path.
+pub fn Unmarshal.text(mut m: Unmarshal) -> str fails { Fault } {
+    let v = std.text.from_utf8_lossy(m.bytes()?)
+    let _ = m.u8()?
+    v
+}
+
+pub fn Unmarshal.signature(mut m: Unmarshal) -> str fails { Fault } {
+    let len = m.u8()?.to_u64()
+    let v = std.text.from_utf8_lossy(m.take(len)?)
+    let _ = m.u8()?
+    v
+}
+
+/// An array of strings or object paths.
+pub fn Unmarshal.texts(mut m: Unmarshal) -> Vec<str> fails { Fault } {
+    let len = m.u32()?.to_u64()
+    let end = m.at + len
+    let out: Vec<str> = []
+    while m.at < end { out.push(m.text()?) }
+    out
+}
+
+/// Aligns to the start of a struct or a dictionary's entry.
+pub fn Unmarshal.record(mut m: Unmarshal) fails { Fault } { m.need(8, 0)? }
+
+/// A variant that holds text or a number, as text. Those are all that headers and the replies
+/// used here have.
+pub fn Unmarshal.variant(mut m: Unmarshal) -> str fails { Fault } {
+    match m.signature()? {
+        "s" | "o" => m.text()?
+        "g" => m.signature()?
+        "u" | "b" => "${m.u32()?}"
+        "y" => "${m.u8()?}"
+        other => fail Fault { msg: "D-Bus sent a value of an unexpected type: $other" }
+    }
+}
+
+/// A signal, or the parts of any message that tell what it is.
+pub struct BusMessage {
+    /// 1 is a call, 2 a reply, 3 an error and 4 a signal.
+    kind: u8
+    reply_to: u64 = 0
+    path: str = ""
+    member: str = ""
+    error: str = ""
+    body: Vec<u8> = []
+}
+
+pub struct Bus {
+    priv net: Net = Net.none()
+    priv serial: u32 = 0
+    /// The name of the last error a service answered with, such as `…DBus.Error.NotSupported`.
+    pub error: str = ""
+    /// Signals that came while waiting for a reply.
+    priv signals: Vec<BusMessage> = []
+}
+
+/// How long a service has to answer, which includes starting it. The same as other clients use.
+priv const REPLY_MS: i32 = 25_000
+/// The most a message can be, by the specification.
+priv const MAX_MESSAGE: u64 = 134_217_728
+
+/// The Unix sockets in a D-Bus address, `unix:path=/run/bus,guid=…;unix:abstract=/tmp/x`, each a
+/// path or, for an abstract one, a name after `@`.
+priv fn bus_sockets(address: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in address.split(";") {
+        let .Some(rest) = after(one, "unix:") else { continue }
+        for pair in rest.split(",") {
+            let (key, value) = cut(pair, "=") ?? (pair.clone(), "")
+            let path = ""
+            std.enc.push_percent_decode_lossy(mut path, value)
+            if key == "path" { out.push(path) } else if key == "abstract" { out.push("@$path") }
+        }
+    }
+    out
+}
+
+/// Connects to the session bus: where `DBUS_SESSION_BUS_ADDRESS` says, or else the usual socket in
+/// `XDG_RUNTIME_DIR`.
+pub fn Bus.session() -> Bus needs { C, Sys } fails { Fault } {
+    let sockets: Vec<str> = []
+    if env("DBUS_SESSION_BUS_ADDRESS") is .Some(address) { sockets = bus_sockets(address) }
+    else if env("XDG_RUNTIME_DIR") is .Some(dir) { sockets.push("$dir/bus") }
+    let last = Fault { msg: "there is no D-Bus session bus" }
+    for path in sockets {
+        match (try Bus.open(path)) {
+            .Ok(b) => return b
+            .Err(e) => last = e.clone()
+        }
+    }
+    fail last
+}
+
+pub fn Bus.open(path: str) -> Bus needs { C } fails { Fault } {
+    let b = Bus { net: Net.open("", 0, path, REPLY_MS)? }
+    match (try b.greet()) {
+        .Ok(_) => {}
+        .Err(e) => { b.close(); fail e.context("couldn't log in to D-Bus") }
+    }
+    b
+}
+
+pub fn Bus.close(mut b: Bus) needs { C } { b.net.close() }
+
+/// Proves who we are by the socket's own credentials, then asks for a name on the bus.
+priv fn Bus.greet(mut b: Bus) needs { C } fails { Fault } {
+    let who = std.enc.hex_str("${C.uid()}")
+    b.net.send("\0AUTH EXTERNAL $who\r\n")?
+    let answer = b.net.until('\n')?
+    if !answer.starts_with("OK ") { fail Fault { msg: "it refused this user: ${answer.trim()}" } }
+    b.net.send("BEGIN\r\n")?
+    let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", Marshal {})?
+}
+
+/// Calls a method and waits for its reply. `signature` gives the types in `body`.
+pub fn Bus.call(mut b: Bus, to: str, path: str, interface: str, member: str, signature: str, body: Marshal) -> Unmarshal needs { C } fails { Fault } {
+    b.serial += 1
+    let serial = b.serial.to_u64()
+    let m = Marshal {}
+    m.u8('l')
+    m.u8(1)
+    m.u8(0)
+    m.u8(1)
+    m.u32(body.out.len().to_u32())
+    m.u32(b.serial)
+    let fields = m.begin(8)
+    bus_field(mut m, 1, "o", path)
+    bus_field(mut m, 2, "s", interface)
+    bus_field(mut m, 3, "s", member)
+    bus_field(mut m, 6, "s", to)
+    if signature != "" { bus_field(mut m, 8, "g", signature) }
+    m.end(fields)
+    m.align(8)
+    m.out.push_bytes(body.out)
+    b.net.send(m.out)?
+    loop {
+        let got = b.receive()?
+        if got.kind == 4 { b.signals.push(got); continue }
+        if got.reply_to != serial { continue }
+        let reply = Unmarshal { from: got.body.clone() }
+        if got.kind == 3 {
+            b.error = got.error.clone()
+            // An error's first value is a sentence, by convention.
+            let why = (try reply.text()).ok() ?? ""
+            fail Fault { msg: if why == "" { got.error.clone() } else { why } }
+        }
+        return reply
+    }
+}
+
+priv fn bus_field(mut m: Marshal, code: u8, kind: str, value: str) {
+    m.align(8)
+    m.u8(code)
+    m.signature(kind)
+    if kind == "g" { m.signature(value) } else { m.text(value) }
+}
+
+/// Asks the bus for the signals that match a rule.
+pub fn Bus.watch(mut b: Bus, rule: str) needs { C } fails { Fault } {
+    let m = Marshal {}
+    m.text(rule)
+    let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", m)?
+}
+
+/// Waits for a signal from an object, for as long as it takes: it is a person who answers.
+pub fn Bus.wait_signal(mut b: Bus, path: str, member: str) -> Unmarshal needs { C } fails { Fault } {
+    for s in b.signals { if s.path == path && s.member == member { return Unmarshal { from: s.body.clone() } } }
+    C.net_timeout(b.net.id, 0)
+    let got = try b.next_signal(path, member)
+    C.net_timeout(b.net.id, REPLY_MS)
+    match got { .Ok(body) => Unmarshal { from: body.clone() }, .Err(e) => fail e.clone() }
+}
+
+priv fn Bus.next_signal(mut b: Bus, path: str, member: str) -> Vec<u8> needs { C } fails { Fault } {
+    loop {
+        let got = b.receive()?
+        if got.kind == 4 && got.path == path && got.member == member { return got.body.clone() }
+    }
+}
+
+priv fn Bus.receive(mut b: Bus) -> BusMessage needs { C } fails { Fault } {
+    let head = b.net.bytes(16)?
+    // The bus passes a message on in its sender's byte order, and every sender is this machine.
+    if head[0] != 'l' { fail Fault { msg: "D-Bus sent a message in an unexpected byte order" } }
+    let start = Unmarshal { from: head.clone(), at: 4 }
+    let body_len = start.u32()?.to_u64()
+    let _ = start.u32()?
+    let fields_len = start.u32()?.to_u64()
+    if body_len + fields_len > MAX_MESSAGE { fail Fault { msg: "D-Bus sent a message that is too long" } }
+    head.push_bytes(b.net.bytes((fields_len + 7) / 8 * 8)?)
+    let got = BusMessage { kind: head[1], body: b.net.bytes(body_len)? }
+    let m = Unmarshal { from: head, at: 16 }
+    while m.at < 16 + fields_len {
+        m.record()?
+        let code = m.u8()?
+        let value = m.variant()?
+        match code {
+            1 => got.path = value
+            3 => got.member = value
+            4 => got.error = value
+            5 => got.reply_to = parse_u64(value) ?? 0
+            _ => {}
+        }
+    }
+    got
+}

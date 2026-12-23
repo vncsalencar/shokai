@@ -1,0 +1,108 @@
+/// Draws the query tab: the toolbar and the editor, the line that can be dragged, and the results.
+namespace query
+
+/// The height of the strip over the line between the halves in which it can be held.
+const GRIP: f32 = 5.0
+
+pub fn draw(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    let l = cx.look
+    let all = if v.placed("all") is .Some(r) { r.h } else { v.vp().h }
+    // In a window too low for both, the results keep a strip.
+    let top = std.f32.max(EDITOR.0, std.f32.min(s.split, all - 60.0))
+    v.col("all", ui.Box.fill()) { mut v =>
+        v.col("top", ui.Box { h: .Fixed(top + 1.0) }) { mut v =>
+            s.toolbar(mut v, cx)
+            v.scope("pen", { move m: pen.Msg => .Pen { m: move m } }) { mut v => pen.show(mut v, "sql", ui.Box.fill(), s.pen, cx) }
+            let grip = v.style(ui.Style { bg: .Some(look.tint(l.t.editor)), hover_bg: .Some(look.tint(l.t.primary.opacity(0.12))) })
+            v.col("grip", ui.Box { h: .Fixed(GRIP), justify: .End, style: grip }) { mut v => rule(mut v, l) }
+            v.cursor(.ResizeNS)
+            let held = s.held is .Some(_)
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { button: .Left, .. } => .Send(.Hold { y: e.rect.y + e.y })
+                    .Move if held => .Send(.Drag { y: e.rect.y + e.y })
+                    .Up { .. } | .Cancel => .Send(.Drop)
+                    _ => .Pass
+                }
+            }
+        }
+        v.col("results", ui.Box.fill()) { mut v => s.results(mut v, cx) }
+    }
+}
+
+fn rule(mut v: ui.View<Msg>, l: look.Look) { v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(l.t.border)) }) }) }
+
+/// One of the toolbar's buttons that opens a menu under itself.
+fn opener(mut v: ui.View<Msg>, key: str, what: Opened) -> Msg { .Open { what, at: v.placed(key) ?? ui.Rect.zero() } }
+
+fn State.toolbar(s: State, mut v: ui.View<Msg>, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(l.rem * 0.5, 0.0) })
+    v.row("bar", ui.Box { h: .Fixed(l.rem * 1.5 - 1.0), gap: l.rem * 0.25, align: .Center, style: bar }) { mut v =>
+        if cx.links.len() > 1 { s.picker(mut v, cx) } else { v.text("language", logic.query_language_label(s.kind(cx)), v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_BOLD))) }
+        v.space()
+        if s.tab.is_running() { l.button(mut v, "cancel", look.Button { label: "Cancel", kind: .Ghost, tiny: true }, .Cancel) }
+        if !s.rows.is_empty() {
+            l.button(mut v, "panel", look.Button { icon: "panel-right", kind: .Ghost, tiny: true, on: s.panel_open(cx), tip: "Value panel  ${cx.keys("I")}" }, .TogglePanel)
+            let open = opener(mut v, "download", .Download)
+            l.button(mut v, "download", look.Button { icon: "download", kind: .Ghost, tiny: true, on: s.menu is .Some(_) && s.opened is .Download, tip: "Save or copy the result's rows" }, move open)
+        }
+        l.button(mut v, "run", look.Button { icon: "play", label: "Run  ${cx.keys("↵")}", kind: .Primary, tiny: true, busy: s.tab.is_running() }, .Run)
+    }
+    rule(mut v, l)
+}
+
+/// Which of several connections the queries run on.
+fn State.picker(s: State, mut v: ui.View<Msg>, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let .Some(i) = cx.link(s.on) else { return }
+    let source = cx.links[i].source
+    let open = opener(mut v, "connection", .Connections)
+    let style = v.style(ui.Style {
+        radius: t.radius, pad: ui.Insets.xy(l.rem * 0.25, 0.0), hover_bg: .Some(look.tint(t.secondary_hover))
+        bg: if s.menu is .Some(_) && s.opened is .Connections { .Some(look.tint(t.secondary_active)) } else { .None }
+    })
+    v.row("connection", ui.Box { w: .Hug, h: .Fixed(l.rem * 1.25), gap: l.rem * 0.375, align: .Center, style }) { mut v =>
+        v.on_click(move open)
+        v.describe(ui.EXPANDED, source.name)
+        v.tip("The connection this tab's queries run on")
+        if l.tag(source.tag) is .Some(c) { v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(look.tint(c)) }) }) }
+        v.text("name", source.name, v.style(look.ink(t.foreground, l.xs())))
+        l.icon(mut v, "down", "chevron-down", l.rem * 0.75, t.muted_foreground)
+    }
+}
+
+fn State.results(s: State, mut v: ui.View<Msg>, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    if s.tab.error() is .Some(why) { l.banner(mut v, "error-$why", why) }
+    if s.tab.truncated_note() is .Some(note) {
+        let strip = v.style(ui.Style { bg: .Some(look.tint(t.muted)), pad: ui.Insets.xy(l.rem * 0.75, l.rem * 0.25) })
+        v.row("cut", ui.Box { style: strip }) { mut v => v.text("note", note, v.style(look.ink(t.muted_foreground, l.xs()))) }
+        rule(mut v, l)
+    }
+    if s.rows.is_empty() {
+        v.col("empty", ui.Box { h: .Fill, gap: l.rem * 0.5, align: .Center, justify: .Center }) { mut v =>
+            l.icon(mut v, "icon", "database", l.rem * 1.5, t.muted_foreground)
+            v.text("note", s.tab.empty_note(), v.style(look.ink(t.muted_foreground, l.sm())))
+        }
+        return
+    }
+    v.row("split", ui.Box.fill()) { mut v =>
+        v.col(s.result_key(), ui.Box { h: .Fill, style: v.style(look.fade_in(ui.Style {})) }) { mut v =>
+            v.scope("rows", { move m: sheet.Msg => .Grid { m: move m } }) { mut v =>
+                sheet.show(mut v, "grid", s.grid, s.rows.rows.len(), s.cols(), l) { row, col => sheet.Cell.of(s.rows.rows[row].value(col), l) }
+            }
+        }
+        v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.show(mut v, s.side, s.value, s.panel_open(cx), cx) }
+    }
+}
+
+/// Menus and lists that stand over the whole window.
+pub fn over(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    v.scope("pen", { move m: pen.Msg => .Pen { m: move m } }) { mut v => pen.over(mut v, s.pen, cx) }
+    v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.over(mut v, s.side, cx) }
+    if s.menu is .Some(menu) { cx.look.menu(mut v, "menu", menu, { move m => .Menu { m: move m } }) }
+}

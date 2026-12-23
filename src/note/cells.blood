@@ -1,0 +1,435 @@
+/// Draws the cells. Only those in sight are drawn whole, so every part's height is worked out here
+/// rather than by the toolkit: the page scrolls by the same numbers it is drawn with.
+namespace note
+
+/// Sizes the Rust version gave for a text size of 22.4, as parts of the text size.
+fn part(l: look.Look, n: f32) -> f32 { n / 22.4 * l.rem }
+
+/// A see-through colour as it looks on the page. The kit mixes light, which comes out paler than the
+/// mixing of colour values the themes are made for.
+fn washed(c: theme.Color, by: f32, l: look.Look) -> ui.Color { look.tint(l.t.background.under(c.opacity(by))) }
+
+fn head_tall(l: look.Look) -> f32 { part(l, 34.0) }
+fn small_tall(l: look.Look) -> f32 { l.rem * 1.25 }
+/// A line of small text with its padding, for headings.
+fn note_tall(l: look.Look) -> f32 { l.xs() * l.line + l.rem * 0.75 }
+
+/// The editor, with the line for finding or for a `:` command when it is open.
+priv fn pen_tall(c: logic.NotebookCell, f: Face, l: look.Look) -> f32 {
+    let more = (if f.pen.finding.open { pen.find_height(f.pen.finding, l) } else { 0.0 }) + (if f.pen.modal.prompt is .Some(_) { pen.entry_height(l) } else { 0.0 })
+    c.editor_lines().to_f32() * l.code_size * l.code_line + 16.0 + more
+}
+
+// ---- what a cell shows under its editor
+
+/// The grid shows while its rows still come, before there is a run to tell of.
+priv fn State.has_grid(s: State, c: logic.NotebookCell, f: Face) -> bool {
+    if f.shown.is_empty() { return false }
+    if (s.lives.any { l => l.cell == c.id && l.started }) { return true }
+    c.last_run() is .Some(run) && run.error is .None && run.columns.len() > 0
+}
+
+/// The buttons and the note under a grid that doesn't show all there is.
+priv fn footer(c: logic.NotebookCell, f: Face) -> (Option<str>, Option<str>) {
+    let rows = f.shown.rows.len()
+    let kept: Option<str> = if !c.running && c.last_run() is .Some(run) { logic.notebook_kept_note(run, rows) } else { .None }
+    (c.expand_label(rows), kept)
+}
+
+priv fn grid_tall(c: logic.NotebookCell, f: Face, l: look.Look) -> f32 { sheet.row_height(l) * (c.grid_rows(f.shown.rows.len()) + 1).to_f32() + 6.0 }
+
+priv fn State.result_tall(s: State, c: logic.NotebookCell, f: Face, room: Room, l: look.Look) -> f32 {
+    if !c.show_result { return 0.0 }
+    if s.has_grid(c, f) {
+        let (button, kept) = footer(c, f)
+        let foot = if button is .Some(_) || kept is .Some(_) { small_tall(l) + l.rem * 0.5 } else { 0.0 }
+        return 1.0 + grid_tall(c, f, l) + foot
+    }
+    let .Some(run) = c.last_run() else { return 0.0 }
+    if run.error is .Some(why) { return 1.0 + wrapped(why, error_cols(room, l)).len().to_f32() * l.sm() * l.line + l.rem }
+    1.0 + l.sm() * l.line + l.rem
+}
+
+/// How many characters of an error fit on a line of its banner.
+priv fn error_cols(room: Room, l: look.Look) -> u64 {
+    let n = (room.w - l.rem * 4.5) / room.cell
+    if n < 20.0 { 20 } else { n.to_u64() }
+}
+
+/// Text cut into lines of so many characters, at a space where there is one.
+fn wrapped(text: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let from: u64 = 0
+        loop {
+            let at = from
+            let count: u64 = 0
+            let space: Option<u64> = .None
+            while at < line.len() && count < cols {
+                let d = std.text.decode_char(line, at)
+                if d.c == 32 && at > from { space = .Some(at) }
+                at += d.len
+                count += 1
+            }
+            if at >= line.len() { out.push(base.tail(line, from)); break }
+            if space is .Some(sp) { out.push(base.part(line, from, sp)); from = sp + 1 } else { out.push(base.part(line, from, at)); from = at }
+        }
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv fn more_tall(l: look.Look) -> f32 { l.xs() * l.line + l.rem * 0.5 }
+
+/// The changed rows of a comparison with its heading and notes, without the button under them.
+priv fn diff_rows_tall(d: logic.NotebookDiff, l: look.Look) -> f32 {
+    let notes = (if d.removed_note is .Some(_) { 1.0f32 } else { 0.0 }) + (if d.added_note is .Some(_) { 1.0f32 } else { 0.0 })
+    sheet.row_height(l) * (1 + d.removed_shown + d.added_shown).to_f32() + notes * more_tall(l)
+}
+
+priv fn diff_tall(f: Face, l: look.Look) -> f32 {
+    let .Some(d) = f.diff else { return 0.0 }
+    let head = 1.0 + note_tall(l) * (1 + d.warnings.len()).to_f32()
+    if d.empty is .Some(_) { return head + l.sm() * l.line + l.rem }
+    head + diff_rows_tall(d, l) + (if d.button is .Some(_) { 1.0 + small_tall(l) + l.rem * 0.5 } else { 0.0 })
+}
+
+priv fn history_tall(c: logic.NotebookCell, l: look.Look) -> f32 {
+    if !c.show_history || c.saved.runs.is_empty() { return 0.0 }
+    let more = if c.history_label() is .Some(_) { 1.0 + small_tall(l) + l.rem * 0.5 } else { 0.0 }
+    1.0 + note_tall(l) + c.history().len().to_f32() * part(l, 30.0) + more
+}
+
+/// A cell with its border.
+fn State.tall(s: State, i: u64, room: Room, l: look.Look) -> f32 {
+    let c = s.book.cells[i]
+    let .Some(f) = s.face(c.id) else { return 0.0 }
+    2.0 + head_tall(l) + pen_tall(c, s.faces[f], l) + s.result_tall(c, s.faces[f], room, l) + diff_tall(s.faces[f], l) + history_tall(c, l)
+}
+
+/// The line under the cells, with the button that adds one.
+priv fn last_tall(l: look.Look) -> f32 { l.rem * 3.5 }
+
+/// Where the page is scrolled to: where it was, with the cell it follows in sight, and no further
+/// than its ends.
+pub fn State.scrolled(s: State, room: Room, l: look.Look) -> f32 {
+    let y = s.y
+    let at: f32 = 0.0
+    for i in 0..s.book.cells.len() {
+        let c = s.book.cells[i]
+        if s.follow == .Some(c.id) {
+            let end = at + l.rem * 2.0 + 2.0 + head_tall(l) + (if s.face(c.id) is .Some(f) { pen_tall(c, s.faces[f], l) } else { 0.0 })
+            if y < end - room.h { y = end - room.h }
+            if y > at { y = at }
+        }
+        at += l.rem + s.tall(i, room, l)
+    }
+    let most = at + last_tall(l) - room.h
+    if y > most { y = most }
+    if y < 0.0 { 0.0 } else { y }
+}
+
+// ---- drawing
+
+/// The node of a cell's editor and of its grid, for the focus.
+fn at_cell(cx: look.Ctx, id: u64) -> ui.Id { cx.here.child("split").child("page").child("cells").child("cell-$id").child("box") }
+pub fn at_pen(cx: look.Ctx, id: u64) -> ui.Id { at_cell(cx, id).child("write").child("in").child("sql") }
+pub fn at_grid(cx: look.Ctx, id: u64) -> ui.Id { at_cell(cx, id).child("grid").child("in") }
+
+pub fn draw(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    v.row("split", ui.Box.fill()) { mut v =>
+        page(mut v, s, cx)
+        v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.show(mut v, s.side, s.value, s.panel_open(cx), cx) }
+    }
+}
+
+priv fn page(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    let l = cx.look
+    let window = v.vp()
+    let r = v.placed("page") ?? ui.Rect.new(0.0, 0.0, window.w, window.h)
+    let wide = v.measure_text("0000000000000000000000000000000000000000000000000000000000000000", ui.Font.sized(l.sm(), look.FACE_CODE)) / 64.0
+    let room = Room { w: r.w, h: r.h, cell: if wide > 1.0 { wide } else { 1.0 } }
+    let y = s.scrolled(room, l)
+    // The cells in sight, and with them the ones the focus may be in: a node that isn't drawn loses it.
+    let n = s.book.cells.len()
+    let tops: Vec<f32> = []
+    let at: f32 = 0.0
+    let first: Option<u64> = .None
+    let end: u64 = 0
+    for i in 0..n {
+        tops.push(at)
+        let tall = l.rem + s.tall(i, room, l)
+        if at + tall > y && at < y + room.h { if first is .None { first = .Some(i) }; end = i + 1 }
+        at += tall
+    }
+    tops.push(at)
+    let anchor = first ?? n
+    let from = anchor
+    let to = if at < y + room.h { n + 1 } else { end }
+    for id in [s.book.focused, s.book.panel_source] {
+        if id is .Some(id) && s.book.position(id) is .Some(i) { from = std.num.min(from, i); to = std.num.max(to, i + 1) }
+    }
+    let list = ui.ListAt { first: from, end: to, anchor, top: tops[anchor] - y, sticky: .None, count: n + 1 }
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(look.tint(l.t.background)), clip_children: true }) }) { mut v =>
+        v.list("cells", ui.Box.fill(), list) { mut v =>
+            for i in from..to {
+                if i == n { add_line(mut v, room, l); continue }
+                let id = s.book.cells[i].id
+                let tall = s.tall(i, room, l)
+                let far = tops[i] + l.rem + tall <= y || tops[i] >= y + room.h
+                if far && s.book.focused != .Some(id) && s.book.panel_source != .Some(id) {
+                    v.rect("cell-$id", ui.Box { h: .Fixed(l.rem + tall) })
+                    continue
+                }
+                let side = v.style(ui.Style { pad: ui.Insets { left: l.rem, right: l.rem, top: l.rem } })
+                v.col("cell-$id", ui.Box { h: .Fixed(l.rem + tall), style: side }) { mut v => cell_box(mut v, s, i, tall, y - tops[i] - l.rem, room, cx) }
+            }
+        }
+    }
+    v.on_input { move e => if e.kind is .Wheel { dy, .. } && !e.mods.cmd { .Send(.Do { room, what: .Scroll { dy } }) } else { .Pass } }
+}
+
+priv fn add_line(mut v: ui.View<Msg>, room: Room, l: look.Look) {
+    v.row("add", ui.Box { h: .Fixed(last_tall(l)), align: .Center, justify: .Center }) { mut v =>
+        l.button(mut v, "new", look.Button { label: "Add cell", icon: "plus", kind: .Ghost, small: true }, .Do { room, what: .AddCell })
+    }
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str, l: look.Look) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.tint(l.t.border)) }) }) }
+
+/// A text that keeps to the width it is given.
+priv fn cut(mut v: ui.View<Msg>, key: str, w: ui.Sizing, text: str, style: ui.Style) {
+    v.col(key, ui.Box { w, h: .Hug, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("text", text, v.style(style)) }
+}
+
+/// `above` is how much of the cell is over the top of the page.
+priv fn cell_box(mut v: ui.View<Msg>, s: State, i: u64, tall: f32, above: f32, room: Room, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let c = s.book.cells[i]
+    let id = c.id
+    let .Some(fi) = s.face(id) else { return }
+    let f = s.faces[fi]
+    let frame = v.style(ui.Style {
+        border: .Some(look.tint(if s.book.focused == .Some(id) { t.ring } else { t.border })), border_w: 1.0, radius: t.radius
+        pad: ui.Insets.all(1.0), clip_children: true
+    })
+    v.col("box", ui.Box { h: .Fixed(tall), style: frame }) { mut v =>
+        cell_head(mut v, s, i, room, cx)
+        v.col("write", ui.Box { h: .Fixed(pen_tall(c, f, l)), style: v.style(ui.Style { bg: .Some(look.tint(t.editor)), pad: ui.Insets { left: l.rem * 0.5 } }) }) { mut v =>
+            v.scope("in", { move m: pen.Msg => .Pen { room: .Some(room), id, m: move m } }) { mut v => pen.show(mut v, "sql", ui.Box.fill(), f.pen, cx) }
+        }
+        if c.show_result { result(mut v, s, c, f, room, cx) }
+        if f.diff is .Some(d) { diff_box(mut v, f, d, above - (tall - 1.0 - history_tall(c, l) - diff_tall(f, l)), room, l) }
+        if c.show_history && !c.saved.runs.is_empty() { history(mut v, c, room, cx) }
+    }
+}
+
+/// One of the small buttons at the right of a cell.
+priv fn tool(icon: str, tip: str, on: bool = false) -> look.Button { look.Button { icon: icon.clone(), tip: tip.clone(), on, kind: .Ghost, tiny: true } }
+
+priv fn cell_head(mut v: ui.View<Msg>, s: State, i: u64, room: Room, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let c = s.book.cells[i]
+    let id = c.id
+    let bar = v.style(ui.Style { bg: .Some(washed(t.muted, 0.35, l)), pad: ui.Insets.xy(l.rem * 0.5, 0.0) })
+    v.row("head", ui.Box { h: .Fixed(head_tall(l) - 1.0), gap: l.rem * 0.5, align: .Center, style: bar }) { mut v =>
+        cut(mut v, "number", .Fixed(34.0), "[${i + 1}]", look.ink(if s.book.focused == .Some(id) { t.primary } else { t.muted_foreground }, l.xs(), look.FACE_CODE))
+        if c.running { l.button(mut v, "cancel", look.Button { label: "Cancel", icon: "square", tiny: true }, .Do { room, what: .Cancel { id } }) }
+        else { l.button(mut v, "run", look.Button { label: "Run", icon: "play", kind: .Primary, tiny: true }, .Do { room, what: .Run { id } }) }
+        let bad = !c.running && c.last_run() is .Some(run) && run.error is .Some(_)
+        cut(mut v, "status", .Fill, c.status(cx.now) ?? "", look.ink(if bad { t.danger } else { t.muted_foreground }, l.xs()))
+        if c.can_diff() { l.button(mut v, "diff", tool("git-compare", "Diff with the previous run", c.show_diff), .Do { room, what: .Toggle { id, what: .Diff } }) }
+        if c.last_run() is .Some(run) && run.columns.len() > 0 {
+            l.button(mut v, "aside", tool("panel-right", "Value panel  ${logic.shortcut("I")}", s.book.panel_shows(id, cx.settings.value_panel.open)), .Do { room, what: .Aside { id } })
+        }
+        if !c.saved.runs.is_empty() {
+            l.button(mut v, "history", tool("clock", "Earlier runs", c.show_history), .Do { room, what: .Toggle { id, what: .History } })
+            l.button(mut v, "fold", tool(if c.show_result { "chevron-down" } else { "chevron-right" }, "Show or hide the result"), .Do { room, what: .Toggle { id, what: .Result } })
+        }
+        l.button(mut v, "open", tool("square-terminal", "Open in a query tab"), .Do { room, what: .OpenQuery { id } })
+        l.button(mut v, "below", tool("plus", "Add a cell below"), .Do { room, what: .AddBelow { id } })
+        l.button(mut v, "remove", tool("trash", "Delete cell"), .Do { room, what: .Remove { id } })
+    }
+    rule(mut v, "head-line", l)
+}
+
+priv fn result(mut v: ui.View<Msg>, s: State, c: logic.NotebookCell, f: Face, room: Room, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let id = c.id
+    if s.has_grid(c, f) {
+        rule(mut v, "result-line", l)
+        v.col("grid", ui.Box { h: .Fixed(grid_tall(c, f, l)) }) { mut v =>
+            v.scope("in", { move m: sheet.Msg => .Grid { room: .Some(room), id, m: move m } }) { mut v =>
+                sheet.show(mut v, "grid", f.grid, f.shown.rows.len(), f.cols(), l) { r, c => sheet.Cell.of(if r < f.shown.rows.len() { f.shown.rows[r].value(c) } else { .None }, l) }
+            }
+        }
+        let (button, kept) = footer(c, f)
+        if button is .None && kept is .None { return }
+        v.row("foot", ui.Box { h: .Fixed(small_tall(l) + l.rem * 0.5), gap: l.rem * 0.75, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(l.rem * 0.75, 0.0) }) }) { mut v =>
+            if button is .Some(label) { l.button(mut v, "expand", look.Button { label: label.clone(), kind: .Ghost, tiny: true }, .Do { room, what: .Toggle { id, what: .Expanded } }) }
+            if kept is .Some(text) { cut(mut v, "kept", .Fill, text, look.ink(t.muted_foreground, l.xs())) }
+        }
+        return
+    }
+    let .Some(run) = c.last_run() else { return }
+    rule(mut v, "result-line", l)
+    let inside = ui.Insets.xy(l.rem * 0.75, l.rem * 0.5)
+    if run.error is .Some(why) {
+        let lines = wrapped(why, error_cols(room, l))
+        let line = l.sm() * l.line
+        v.row("error", ui.Box { h: .Fixed(lines.len().to_f32() * line + l.rem), gap: l.rem * 0.5, style: v.style(ui.Style { bg: .Some(washed(t.danger, 0.12, l)), pad: inside }) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, lines.len().to_f32() * line + l.rem - 1.0, room.w, 1.0), fill: washed(t.danger, 0.4, l) })
+            v.row("mark", ui.Box { w: .Hug, h: .Fixed(line), align: .Center }) { mut v => l.icon(mut v, "icon", "circle-alert", l.sm(), t.danger) }
+            v.col("lines", ui.Box { w: .Fill }) { mut v =>
+                for i in 0..lines.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(line), align: .Center }) { mut v => v.text("text", lines[i], v.style(look.ink(t.danger, l.sm(), look.FACE_CODE))) }
+                }
+            }
+        }
+        return
+    }
+    v.row("affected", ui.Box { h: .Fixed(l.sm() * l.line + l.rem), align: .Center, style: v.style(ui.Style { pad: inside }) }) { mut v =>
+        v.text("text", logic.notebook_affected_note(run), v.style(look.ink(t.muted_foreground, l.sm())))
+    }
+}
+
+/// More of a value than any column shows.
+priv const SHOWN_BYTES: u64 = 1200
+
+priv fn history(mut v: ui.View<Msg>, c: logic.NotebookCell, room: Room, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let id = c.id
+    let side = l.rem * 0.75
+    rule(mut v, "runs-line", l)
+    let bar = v.style(ui.Style { bg: .Some(washed(t.muted, 0.35, l)), pad: ui.Insets.xy(side, 0.0) })
+    v.row("runs-head", ui.Box { h: .Fixed(note_tall(l)), align: .Center, style: bar }) { mut v => v.text("text", c.history_heading(), v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_BOLD))) }
+    for at in c.history() {
+        let run = c.saved.runs[at]
+        v.col("run-$at", ui.Box { h: .Fixed(part(l, 30.0)) }) { mut v =>
+            rule(mut v, "line", l)
+            v.row("row", ui.Box { h: .Fill, gap: side, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(side, 0.0) }) }) { mut v =>
+                cut(mut v, "when", .Fixed(72.0), logic.notebook_ago(run.at, cx.now), look.ink(t.muted_foreground, l.xs()))
+                cut(mut v, "what", .Fixed(90.0), run.summary(), look.ink(if run.error is .Some(_) { t.danger } else { t.muted_foreground }, l.xs()))
+                cut(mut v, "sql", .Fill, run.first_line(), look.ink(t.foreground, l.xs(), look.FACE_CODE))
+                l.button(mut v, "load", look.Button { icon: "rotate-ccw", tip: "Put this SQL back in the cell", kind: .Ghost, tiny: true }, .Do { room, what: .Load { id, at, run: false } })
+                l.button(mut v, "again", look.Button { icon: "play", tip: "Run this SQL again", kind: .Ghost, tiny: true }, .Do { room, what: .Load { id, at, run: true } })
+            }
+        }
+    }
+    if c.history_label() is .Some(label) { more_line(mut v, "all-runs", label, l, .Do { room, what: .Toggle { id, what: .AllHistory } }) }
+}
+
+/// A button on a line of its own, for the rest of a list.
+priv fn more_line(mut v: ui.View<Msg>, key: str, label: str, l: look.Look, move msg: Msg) {
+    rule(mut v, "$key-line", l)
+    v.row(key, ui.Box { h: .Fixed(small_tall(l) + l.rem * 0.5), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(l.rem * 0.5, 0.0) }) }) { mut v =>
+        l.button(mut v, "button", look.Button { label: label.clone(), kind: .Ghost, tiny: true, wide: true }, move msg)
+    }
+}
+
+// ---- comparing two runs
+
+/// The column of plus and minus signs.
+priv const SIGNS: f32 = 28.0
+
+/// The comparison moved sideways, no further than its columns go.
+fn slid(f: Face, dx: f32, room: Room) -> f32 {
+    let wide: f32 = SIGNS + 34.0
+    for w in f.diff_widths { wide += w }
+    let x = std.f32.min(f.diff_x + dx, wide - room.w)
+    if x < 0.0 { 0.0 } else { x }
+}
+
+/// `above` is how much of it is over the top of the page: all its rows can be a few hundred, and
+/// only those in sight are painted.
+priv fn diff_box(mut v: ui.View<Msg>, f: Face, d: logic.NotebookDiff, above: f32, room: Room, l: look.Look) {
+    let t = l.t
+    let id = f.id
+    rule(mut v, "diff-line", l)
+    let bar = v.style(ui.Style { bg: .Some(washed(t.muted, 0.35, l)), pad: ui.Insets.xy(l.rem * 0.75, 0.0) })
+    v.row("diff-head", ui.Box { h: .Fixed(note_tall(l)), gap: l.rem * 0.5, align: .Center, style: bar }) { mut v =>
+        v.text("name", "DIFF", v.style(look.ink(t.muted_foreground, l.xs(), look.FACE_BOLD)))
+        v.text("summary", d.summary, v.style(look.ink(t.muted_foreground, l.xs())))
+    }
+    for i in 0..d.warnings.len() {
+        v.row("diff-warning-$i", ui.Box { h: .Fixed(note_tall(l)), align: .Center, style: bar }) { mut v => v.text("text", d.warnings[i], v.style(look.ink(t.warning, l.xs()))) }
+    }
+    if d.empty is .Some(text) {
+        v.row("diff-empty", ui.Box { h: .Fixed(l.sm() * l.line + l.rem), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(l.rem * 0.75, 0.0) }) }) { mut v => v.text("text", text, v.style(look.ink(t.muted_foreground, l.sm()))) }
+        return
+    }
+    v.col("diff-rows", ui.Box { h: .Fixed(diff_rows_tall(d, l)), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let p = Paint { row: sheet.row_height(l), x: 0.0 - f.diff_x, w: room.w, from: above, to: above + room.h }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, room.w, p.row), fill: look.tint(t.table_head) })
+        let x = p.x + SIGNS
+        for i in 0..d.columns.len() {
+            if i >= f.diff_widths.len() { break }
+            let _ = v.paint_text(d.columns[i], ui.PaintText { at: line_box(x + 8.0, 0.0, f.diff_widths[i] - 16.0, p.row, l.sm()), color: look.tint(t.table_head_foreground), font: ui.Font.sized(l.sm(), look.FACE_UI) })
+            x += f.diff_widths[i]
+        }
+        let y = p.row
+        y = p.rows(mut v, y, d.removed, d.removed_shown, "−", t.danger, f, l)
+        if d.removed_note is .Some(text) { y = p.note(mut v, y, text, l) }
+        y = p.rows(mut v, y, d.added, d.added_shown, "+", t.success, f, l)
+        if d.added_note is .Some(text) { let _ = p.note(mut v, y, text, l) }
+    }
+    v.on_input { move e =>
+        // The page doesn't hear of a wheel that turned here, so it is passed on by hand.
+        if e.kind is .Wheel { dx, dy, .. } && !e.mods.cmd {
+            let aside = if e.mods.shift && dx == 0.0 { dy } else if dx.abs() > dy.abs() { dx } else { 0.0 }
+            .Send(.Do { room, what: if aside != 0.0 { .SlideDiff { id, dx: aside } } else { .Scroll { dy } } })
+        } else { .Pass }
+    }
+    if d.button is .Some(label) { more_line(mut v, "all-diff", label, l, .Do { room, what: .Toggle { id, what: .AllDiff } }) }
+}
+
+/// Where the rows of a comparison are painted, and which part of them is in sight.
+@derive(Copy)
+priv struct Paint { row: f32, x: f32, w: f32, from: f32, to: f32 }
+
+/// Paints rows from `y` down, and returns where they end.
+priv fn Paint.rows(p: Paint, mut v: ui.View<Msg>, y: f32, rows: Vec<Vec<Option<str>>>, shown: u64, sign: str, color: theme.Color, f: Face, l: look.Look) -> f32 {
+    for i in 0..std.num.min(shown, rows.len()) {
+        let top = y + i.to_f32() * p.row
+        if top + p.row < p.from || top > p.to { continue }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, top, p.w, p.row), fill: washed(color, 0.12, l) })
+        let _ = v.paint_text(sign, ui.PaintText { at: line_box(p.x, top, SIGNS, p.row, l.sm()), color: look.tint(color), font: ui.Font.aligned(l.sm(), look.FACE_BOLD, .Center) })
+        let x = p.x + SIGNS
+        for j in 0..std.num.min(rows[i].len(), f.diff_widths.len()) {
+            let (text, ink) = match rows[i][j] {
+                .Some(text) => (logic.single_line(base.clip(text, SHOWN_BYTES)), l.t.foreground)
+                .None => ("NULL", l.t.muted_foreground.opacity(0.7))
+            }
+            let _ = v.paint_text(text, ui.PaintText { at: line_box(x + 8.0, top, f.diff_widths[j] - 16.0, p.row, l.table_size), color: look.tint(ink), font: ui.Font.sized(l.table_size, look.FACE_TABLE) })
+            x += f.diff_widths[j]
+        }
+    }
+    y + shown.to_f32() * p.row
+}
+
+priv fn Paint.note(p: Paint, mut v: ui.View<Msg>, y: f32, text: str, l: look.Look) -> f32 {
+    let _ = v.paint_text(text, ui.PaintText { at: line_box(l.rem * 0.75, y, p.w, more_tall(l), l.xs()), color: look.tint(l.t.muted_foreground), font: ui.Font.sized(l.xs(), look.FACE_UI) })
+    y + more_tall(l)
+}
+
+/// The box for one line of text in the middle of a taller one: in one over twice its size, text
+/// starts from the top.
+priv fn line_box(x: f32, y: f32, w: f32, h: f32, size: f32) -> ui.Rect {
+    let tall = if h > size * 2.0 { size * 2.0 } else { h }
+    ui.Rect.new(x, y + (h - tall) / 2.0, w, tall)
+}
+
+// ---- over the page
+
+/// Menus and lists that stand over the whole window.
+pub fn over(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {
+    if s.book.focused is .Some(id) && s.face(id) is .Some(i) {
+        v.scope("pen", { move m: pen.Msg => .Pen { room: .None, id, m: move m } }) { mut v => pen.over(mut v, s.faces[i].pen, cx) }
+    }
+    v.scope("side", { move m: aside.Msg => .Aside { m: move m } }) { mut v => aside.over(mut v, s.side, cx) }
+    if s.menu is .Some(m) { cx.look.menu(mut v, "menu", m.list, { move m => .Menu { m: move m } }) }
+}

@@ -1,0 +1,260 @@
+/// An open connection to any engine, behind one set of functions. Each driver is a struct with
+/// the same functions, in a file of its own; this is the only place that tells them apart.
+namespace db
+
+/// Close it with `Conn.close` when done: nothing does so on its own.
+pub struct Conn {
+    pub kind: DriverKind
+    /// The SSH tunnel it goes through, in the native layer; 0 for none.
+    pub tunnel: u64 = 0
+    priv pg: Postgres = Postgres {}
+    priv my: Mysql = Mysql {}
+    priv ms: SqlServer = SqlServer {}
+    priv rd: Redis = Redis {}
+    priv mg: Mongodb = Mongodb {}
+    priv ch: Clickhouse = Clickhouse {}
+    priv dk: Duckdb = Duckdb {}
+    priv lite: Sqlite = Sqlite {}
+}
+
+/// What it takes to stop the statement a connection is running, from another thread. Which of
+/// these a driver fills is up to it.
+pub struct Canceller {
+    pub kind: DriverKind
+    /// An id in the native layer: a database, or a socket.
+    pub id: u64 = 0
+    /// The server's own name for the connection.
+    pub session: u64 = 0
+    pub key: str = ""
+    /// For engines that take the request over a second connection.
+    pub params: Option<ConnectParams> = .None
+}
+
+/// Reads a target as one engine's URL or connection string, or `None` when it isn't one.
+pub fn parse_target(kind: DriverKind, text: str) -> Option<ConnectParams> needs { base.C, base.Sys } fails { base.Fault } {
+    match kind {
+        .Postgres => parse_postgres(text)?
+        .Mysql => parse_mysql(text)?
+        .SqlServer => parse_sqlserver(text)?
+        .Redis => parse_redis(text)?
+        .Mongodb => parse_mongodb(text)?
+        .Clickhouse => parse_clickhouse(text)?
+        .Duckdb => parse_duckdb(text)?
+        .Sqlite => parse_sqlite(text)
+    }
+}
+
+/// Opens a connection as `p` says, without its SSH tunnel or `init` statements.
+pub fn Conn.open_direct(p: ConnectParams) -> Conn needs { base.C } fails { base.Fault } {
+    let c = Conn { kind: p.kind }
+    match p.kind {
+        .Postgres => c.pg = Postgres.open(p)?
+        .Mysql => c.my = Mysql.open(p)?
+        .SqlServer => c.ms = SqlServer.open(p)?
+        .Redis => c.rd = Redis.open(p)?
+        .Mongodb => c.mg = Mongodb.open(p)?
+        .Clickhouse => c.ch = Clickhouse.open(p)?
+        .Duckdb => c.dk = Duckdb.open(p)?
+        .Sqlite => c.lite = Sqlite.open(p)?
+    }
+    c
+}
+
+pub fn Conn.close(mut c: Conn) needs { base.C } {
+    match c.kind {
+        .Postgres => c.pg.close()
+        .Mysql => c.my.close()
+        .SqlServer => c.ms.close()
+        .Redis => c.rd.close()
+        .Mongodb => c.mg.close()
+        .Clickhouse => c.ch.close()
+        .Duckdb => c.dk.close()
+        .Sqlite => c.lite.close()
+    }
+    if c.tunnel != 0 { base.C.tunnel_close(c.tunnel) }
+}
+
+/// A short description of the server or file, for the title bar.
+pub fn Conn.describe(c: Conn) -> str { if c.tunnel == 0 { c.server_name() } else { "${c.server_name()} (SSH)" } }
+
+priv fn Conn.server_name(c: Conn) -> str {
+    match c.kind {
+        .Postgres => c.pg.describe()
+        .Mysql => c.my.describe()
+        .SqlServer => c.ms.describe()
+        .Redis => c.rd.describe()
+        .Mongodb => c.mg.describe()
+        .Clickhouse => c.ch.describe()
+        .Duckdb => c.dk.describe()
+        .Sqlite => c.lite.describe()
+    }
+}
+
+/// What cancels whatever this connection is running.
+pub fn Conn.canceller(c: Conn) -> Canceller {
+    match c.kind {
+        .Postgres => c.pg.canceller()
+        .Mysql => c.my.canceller()
+        .SqlServer => c.ms.canceller()
+        .Redis => c.rd.canceller()
+        .Mongodb => c.mg.canceller()
+        .Clickhouse => c.ch.canceller()
+        .Duckdb => c.dk.canceller()
+        .Sqlite => c.lite.canceller()
+    }
+}
+
+pub fn Canceller.cancel(c: Canceller) needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Postgres => cancel_postgres(c)?
+        .Mysql => cancel_mysql(c)?
+        .SqlServer => cancel_sqlserver(c)?
+        .Redis => cancel_redis(c)?
+        .Mongodb => cancel_mongodb(c)?
+        .Clickhouse => cancel_clickhouse(c)?
+        .Duckdb => cancel_duckdb(c)?
+        .Sqlite => cancel_sqlite(c)
+    }
+}
+
+pub fn Conn.relations(mut c: Conn) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Postgres => c.pg.relations()?
+        .Mysql => c.my.relations()?
+        .SqlServer => c.ms.relations()?
+        .Redis => c.rd.relations()?
+        .Mongodb => c.mg.relations()?
+        .Clickhouse => c.ch.relations()?
+        .Duckdb => c.dk.relations()?
+        .Sqlite => c.lite.relations()?
+    }
+}
+
+/// Runs statements, one or more, handing results to `emit` as they arrive rather than after the
+/// last row. `cell` is the most bytes of one value to keep.
+pub fn Conn.stream(mut c: Conn, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Postgres => c.pg.stream(text, cell, emit)?
+        .Mysql => c.my.stream(text, cell, emit)?
+        .SqlServer => c.ms.stream(text, cell, emit)?
+        .Redis => c.rd.stream(text, cell, emit)?
+        .Mongodb => c.mg.stream(text, cell, emit)?
+        .Clickhouse => c.ch.stream(text, cell, emit)?
+        .Duckdb => c.dk.stream(text, cell, emit)?
+        .Sqlite => c.lite.stream(text, cell, emit)?
+    }
+}
+
+/// Runs statements and collects their result, within `limits`.
+pub fn Conn.execute(mut c: Conn, text: str, limits: Limits) -> QueryResult needs { base.C } fails { base.Fault } {
+    let started = base.C.now_us()
+    let collect = Collect.new(limits)
+    c.stream(text, limits.cell_bytes) { move ev => collect.take(move ev) }?
+    collect.result.elapsed_us = base.C.now_us() - started
+    collect.result
+}
+
+pub fn Conn.structure(mut c: Conn, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Postgres => c.pg.structure(r)?
+        .Mysql => c.my.structure(r)?
+        .SqlServer => c.ms.structure(r)?
+        .Redis => c.rd.structure(r)?
+        .Mongodb => c.mg.structure(r)?
+        .Clickhouse => c.ch.structure(r)?
+        .Duckdb => c.dk.structure(r)?
+        .Sqlite => c.lite.structure(r)?
+    }
+}
+
+/// One page of a relation's rows, every column.
+pub fn Conn.fetch_page(mut c: Conn, r: Relation, page: PageRequest) -> QueryResult needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .SqlServer => return c.ms.fetch_page(r, page)?
+        .Redis => return c.rd.fetch_page(r, page)?
+        .Mongodb => return c.mg.fetch_page(r, page)?
+        .Duckdb => return c.dk.fetch_page(r, page)?
+        _ => {}
+    }
+    c.execute(page_sql(c.kind, r, page), Limits { cell_bytes: page.cell_bytes })?
+}
+
+/// One whole value, for a value a page cut short. The row is found by its key.
+pub fn Conn.fetch_value(mut c: Conn, r: Relation, key: Vec<ColumnValue>, column: str) -> Option<str> needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Redis => return c.rd.fetch_value(r, key, column)?
+        .Mongodb => return c.mg.fetch_value(r, key, column)?
+        _ => {}
+    }
+    let found = c.comparable(r, key)?
+    if found.len() == 0 {
+        fail base.Fault { msg: "this table has no key to find the row by, so the whole value can't be found" }
+    }
+    let sql = "SELECT ${c.kind.quote_ident(column)} FROM ${qualified_name(c.kind, r)} WHERE ${key_condition(c.kind, found)}"
+    let result = c.execute(sql, Limits { cell_bytes: WHOLE, max_bytes: WHOLE, max_rows: 1 })?
+    if result.rows.len() == 0 { fail base.Fault { msg: "the row is gone; reload and try again" } }
+    result.rows[0].value(0)
+}
+
+/// Applies every change in one transaction and returns the rows changed. Each update and delete
+/// must change exactly one row (see `check_one`), or none of them is kept.
+pub fn Conn.apply_changes(mut c: Conn, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Postgres => c.pg.apply_changes(r, changes)?
+        .Mysql => c.my.apply_changes(r, changes)?
+        .SqlServer => c.ms.apply_changes(r, changes)?
+        .Redis => c.rd.apply_changes(r, changes)?
+        .Mongodb => c.mg.apply_changes(r, changes)?
+        .Clickhouse => c.ch.apply_changes(r, changes)?
+        .Duckdb => c.dk.apply_changes(r, changes)?
+        .Sqlite => c.lite.apply_changes(r, changes)?
+    }
+}
+
+/// The values of `key` whose columns this engine can compare reliably with the text the grid
+/// holds, for finding a row by all its columns. Floating-point numbers, documents and binary
+/// values don't come back equal to their text on every engine; those drivers leave them out.
+pub fn Conn.comparable(mut c: Conn, r: Relation, key: Vec<ColumnValue>) -> Vec<ColumnValue> needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Mysql => c.my.comparable(r, key)?
+        .SqlServer => c.ms.comparable(r, key)?
+        _ => key.clone()
+    }
+}
+
+/// The statement that creates it: a table's `CREATE TABLE`, a view's or function's definition.
+pub fn Conn.definition(mut c: Conn, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Postgres => c.pg.definition(r)?
+        .Mysql => c.my.definition(r)?
+        .SqlServer => c.ms.definition(r)?
+        .Mongodb => c.mg.definition(r)?
+        .Clickhouse => c.ch.definition(r)?
+        .Duckdb => c.dk.definition(r)?
+        .Sqlite => c.lite.definition(r)?
+        .Redis => fail base.Fault { msg: "Redis can't show definitions" }
+    }
+}
+
+/// The other databases on the server, which can be opened beside this one. Empty when there are
+/// none, or one connection sees them all.
+pub fn Conn.databases(mut c: Conn) -> Vec<str> needs { base.C } fails { base.Fault } {
+    match c.kind {
+        .Postgres => c.pg.databases()?
+        .SqlServer => c.ms.databases()?
+        _ => []
+    }
+}
+
+/// Whether running this would change anything, for connections that confirm or refuse writes.
+/// Errs on the side of yes.
+pub fn Conn.writes(mut c: Conn, text: str) -> bool needs { base.C } {
+    match c.kind {
+        .Redis => c.rd.writes(text)
+        .Mongodb => c.mg.writes(text)
+        .SqlServer => sqlserver_writes(text)
+        .Clickhouse => clickhouse_writes(text)
+        .Duckdb => duckdb_writes(text)
+        _ => sql_writes(text)
+    }
+}

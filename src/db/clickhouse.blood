@@ -1,0 +1,654 @@
+/// ClickHouse, over its HTTP interface: every statement is a POST, and its rows come back as
+/// tab-separated text read line by line as they arrive.
+///
+/// - Each connection keeps a server session, so `SET` and temporary tables last from one
+///   statement to the next. `USE` is remembered here too, since every request names its database.
+/// - Every database is listed, each as a schema, as with MySQL.
+/// - Rows can't be edited: ClickHouse keys aren't unique, and it changes rows through
+///   `ALTER TABLE … UPDATE` mutations, which rewrite whole parts in the background.
+namespace db
+
+/// Engines whose rows live in another system, shown as foreign tables.
+priv const CH_FOREIGN: [str; 14] = [
+    "MySQL", "PostgreSQL", "MongoDB", "SQLite", "Redis", "S3", "URL", "HDFS", "JDBC", "ODBC",
+    "AzureBlobStorage", "Kafka", "RabbitMQ", "NATS",
+]
+
+pub struct Clickhouse {
+    priv http: ChHttp = ChHttp {}
+    priv name: str = ""
+    /// The database every statement runs in, sent with each request: the one connected to, or the
+    /// last `USE`. Empty for the server's default.
+    priv database: str = ""
+    /// Names the server's session, and starts the id of every statement, so a cancel can find
+    /// whichever is running.
+    priv session: str = ""
+    /// How long the server keeps an idle session, in seconds: an hour, unless the server allows
+    /// less, when its default applies.
+    priv keep: str = "3600"
+    /// Ask the server to refuse writes with `readonly=2`, which still allows `SET`. Off when the
+    /// account is read-only already, since the server then refuses any change to `readonly`.
+    priv read_only: bool = false
+    priv count: u64 = 0
+    /// Ask for rows that end in a carriage return and a newline, which an error written after them
+    /// doesn't: with one column, nothing else tells it from a row. Off for accounts that can't change
+    /// settings, and for servers that mark errors themselves.
+    priv crlf: bool = true
+}
+
+// ---- Connection strings -------------------------------------------------------------------------
+
+priv fn ch_after(text: str, prefix: str) -> Option<str> {
+    if text.len() < prefix.len() || !std.text.is_char_boundary(text, prefix.len()) { return .None }
+    if base.same_ignoring_case(base.part(text, 0, prefix.len()), prefix) { .Some(base.tail(text, prefix.len())) } else { .None }
+}
+
+/// `clickhouse://` and `ch://` (TLS with `?secure=true`), `clickhouse+https://` and
+/// `clickhouses://`, JDBC's `clickhouse:http(s)://`, and `http(s)://` URLs on ClickHouse's ports or
+/// hosts.
+pub fn parse_clickhouse(text: str) -> Option<ConnectParams> needs { base.C, base.Sys } fails { base.Fault } {
+    let schemes: [(str, Option<bool>); 7] = [
+        ("clickhouse://", .None), ("ch://", .None),
+        ("clickhouse+http://", .Some(false)), ("clickhouse:http://", .Some(false)),
+        ("clickhouse+https://", .Some(true)), ("clickhouse:https://", .Some(true)), ("clickhouses://", .Some(true)),
+    ]
+    for s in schemes {
+        if ch_after(text, s.0) is .Some(rest) { return .Some(ch_server(rest, s.1)?) }
+    }
+    // Plain HTTP URLs are claimed only when they look like ClickHouse's.
+    for s in [("http://", false), ("https://", true)] {
+        let .Some(rest) = ch_after(text, s.0) else { continue }
+        let .Some(parts) = (try split_url(rest)).ok() else { return .None }
+        for h in parts.hosts {
+            if h.port == .Some(8123) || h.port == .Some(8443) || base.contains_ignoring_case(h.name, "clickhouse") {
+                return .Some(ch_server(rest, .Some(s.1))?)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ch_server(rest: str, tls: Option<bool>) -> ConnectParams fails { base.Fault } {
+    let parts = split_url(rest)?
+    let p = ConnectParams.new(.Clickhouse)
+    p.port = .None
+    parts.apply(mut p)
+    p.database = p.database.trim_bytes({ b => b == '/' })
+    ch_settings(mut p, parts, tls)
+    // The native protocol's ports, which drivers such as clickhouse-go put in their URLs, stand
+    // for the same server's HTTP ports.
+    if p.port == .Some(9000) || p.port == .Some(9440) { p.port = .None }
+    if p.port is .None && !p.host.contains(",") { p.port = .Some(ch_port(p.ssl)) }
+    p
+}
+
+priv fn ch_settings(mut p: ConnectParams, parts: UrlParts, tls: Option<bool>) {
+    if parts.param(["database", "db"]) is .Some(database) { p.database = database.clone() }
+    if parts.param(["user", "username"]) is .Some(user) { p.user = user.clone() }
+    if parts.param(["password"]) is .Some(password) { p.password = password.clone() }
+    // `secure=true` in clickhouse-go and the Python clients, `ssl=true` in JDBC; a native port of
+    // 9440 means TLS too.
+    let secure = tls ?? parts.hosts.find_index { h => h.port == .Some(9440) } is .Some(_)
+    if parts.param(["secure", "ssl", "tls"]) is .Some(said) && SslMode.from_name(said) is .Some(mode) { secure = !(mode is .Disable) }
+    p.ssl = if secure { .VerifyFull } else { .Disable }
+    // JDBC's `sslmode` is `strict` or `none`.
+    if parts.param(["sslmode"]) == .Some("none") { p.ssl = .Require }
+    let before = p.ssl
+    parts.apply_tls(mut p)
+    // Certificates mean nothing without TLS.
+    if before is .Disable && p.ssl is .Disable && !p.tls.is_empty() { p.ssl = .VerifyFull }
+    if parts.param(["readonly", "read_only"]) is .Some(said) { p.read_only = !base.among(said, ["0", "false", ""]) }
+}
+
+/// Whether a mode means HTTPS: HTTP can't offer TLS on its port, so "prefer" is plain HTTP.
+priv fn ch_tls(mode: SslMode) -> bool { !(mode is .Disable | .Prefer) }
+
+priv fn ch_port(mode: SslMode) -> u16 { if ch_tls(mode) { 8443 } else { 8123 } }
+
+// ---- HTTP ---------------------------------------------------------------------------------------
+
+/// A connection to the server's HTTP port, kept between requests while the server allows it, and
+/// the answer being read from it.
+priv struct ChHttp {
+    /// Where to connect, down to one host and port.
+    params: ConnectParams = ConnectParams { kind: .Clickhouse, ssl: .Disable }
+    net: base.Net = base.Net.none()
+    status: u64 = 0
+    /// What marks an error written after rows, for servers that say so.
+    tag: str = ""
+    /// Rows the statement wrote, from the server's summary.
+    written: u64 = 0
+    /// Bytes of the body that are here and unread, from `at`.
+    buf: Vec<u8> = []
+    at: u64 = 0
+    /// Whether the body comes in chunks, each with its size in front.
+    chunked: bool = false
+    /// What is left of the chunk, or of the whole body.
+    left: u64 = 0
+    /// Whether the body ends where the connection does.
+    to_end: bool = false
+    done: bool = true
+    /// Whether the connection can take another request after this one.
+    keep: bool = false
+}
+
+priv const CH_AGENT: str = "shokai/0.1.0"
+
+priv fn ch_gone() -> base.Fault { base.Fault { msg: "the server closed the connection" } }
+
+priv fn ChHttp.close(mut h: ChHttp) needs { base.C } {
+    h.net.close()
+    h.done = true
+}
+
+/// Whether the server hung up on a connection kept from an earlier request. An interrupt makes a
+/// read that would wait return at once.
+priv fn ChHttp.stale(mut h: ChHttp) -> bool needs { base.C } {
+    let one = Vec.zeroed_u8(1)
+    let _ = base.C.net_interrupt(h.net.id)
+    let got = base.C.net_read(h.net.id, mut one.slice_mut(0, 1))
+    base.C.net_calm(h.net.id)
+    // -2 is the interrupt. Nothing else is due, so anything else means the end, or something wrong.
+    got != -2
+}
+
+/// Sends a request and reads the answer's head. `wait` is the most milliseconds between two
+/// pieces of the answer, 0 for as long as it takes.
+priv fn ChHttp.post(mut h: ChHttp, query: str, headers: str, body: str, wait: i32) needs { base.C } fails { base.Fault } {
+    let p = h.params
+    if h.net.id != 0 && (!h.done || !h.keep || h.stale()) { h.net.close() }
+    if h.net.id == 0 {
+        h.net = base.Net.open(p.host, p.port ?? 8123, "", p.connect_timeout_ms())?
+        if ch_tls(p.ssl) { start_tls(h.net, p)? }
+    }
+    base.C.net_timeout(h.net.id, wait)
+    let name = if p.tls_host != "" { p.tls_host } else { p.host }
+    let host = if name.contains(":") { "[$name]" } else { name.clone() }
+    let auth = ""
+    if p.user != "" || p.password != "" {
+        auth = "X-ClickHouse-User: ${ch_header(if p.user == "" { "default" } else { p.user })?}\r\nX-ClickHouse-Key: ${ch_header(p.password)?}\r\n"
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(body.len() + 1024)
+    out.push_str("POST /?$query HTTP/1.1\r\nHost: $host:${p.port ?? 8123}\r\nUser-Agent: $CH_AGENT\r\nAccept: */*\r\n")
+    out.push_str("X-ClickHouse-Format: TabSeparatedWithNames\r\n$auth$headers")
+    out.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\n\r\n")
+    out.push_str(body)
+    h.done = false
+    h.net.send(out)?
+    h.read_head()?
+}
+
+/// A value fit for a header, which can't hold a line's end.
+priv fn ch_header(value: str) -> str fails { base.Fault } {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 && value.byte(i) != '\t' || value.byte(i) == 127 { fail base.Fault { msg: "ClickHouse can't be sent a name or password with a control character" } }
+    }
+    value.clone()
+}
+
+priv fn ChHttp.read_head(mut h: ChHttp) needs { base.C } fails { base.Fault } {
+    h.buf.clear()
+    h.at = 0
+    loop {
+        let first = h.net.until('\n')?
+        let words = first.trim().split(" ")
+        if !first.starts_with("HTTP/") || words.len() < 2 { fail base.Fault { msg: "the server doesn't speak HTTP; ClickHouse's HTTP port is usually 8123, or 8443 with TLS" } }
+        h.status = base.parse_u64(words[1]) ?? 0
+        h.keep = words[0] != "HTTP/1.0"
+        h.tag = ""
+        h.written = 0
+        h.chunked = false
+        h.left = 0
+        h.to_end = true
+        loop {
+            let line = h.net.until('\n')?.trim()
+            if line == "" { break }
+            let (name, value) = base.cut(line, ":") ?? (line.clone(), "")
+            let value = value.trim()
+            match std.text.ascii_lower_str(name) {
+                "transfer-encoding" => if base.contains_ignoring_case(value, "chunked") { h.chunked = true; h.to_end = false }
+                "content-length" => if !h.chunked { h.left = base.parse_u64(value) ?? 0; h.to_end = false }
+                "connection" => h.keep = !base.contains_ignoring_case(value, "close") && (h.keep || base.contains_ignoring_case(value, "keep-alive"))
+                "x-clickhouse-exception-tag" => h.tag = value
+                "x-clickhouse-summary" => h.written = ch_written(value)
+                _ => {}
+            }
+        }
+        // "Continue" and the like come before the answer.
+        if h.status >= 200 { break }
+    }
+    if h.status == 204 { h.to_end = false; h.chunked = false; h.left = 0 }
+    if h.to_end { h.keep = false }
+    h.done = !h.chunked && !h.to_end && h.left == 0
+}
+
+/// The written rows in `X-ClickHouse-Summary`.
+priv fn ch_written(summary: str) -> u64 {
+    let .Some(doc) = (try std.json.decode_value_bytes(summary, std.json.MAX_DEPTH)).ok() else { return 0 }
+    match doc.get_view("written_rows") { .Some(.Str { value }) => base.parse_u64(value) ?? 0, _ => 0 }
+}
+
+/// A chunk's size, in hex, before any `;` and what follows it.
+priv fn ch_size(line: str) -> Option<u64> {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for i in 0..line.len() {
+        let d = hex(line.byte(i))
+        if d > 15 { break }
+        if digits == 15 { return .None }
+        size = size * 16 + d.to_u64()
+        digits += 1
+    }
+    if digits > 0 { .Some(size) } else { .None }
+}
+
+/// Reads more of the body into `buf`. `false` at its end.
+priv fn ChHttp.more(mut h: ChHttp) -> bool needs { base.C } fails { base.Fault } {
+    if h.done { return false }
+    if h.chunked && h.left == 0 {
+        let line = h.net.until('\n')?
+        let .Some(size) = ch_size(line.trim()) else { fail base.Fault { msg: "the server sent something that isn't HTTP" } }
+        if size == 0 {
+            while h.net.until('\n')?.trim() != "" {}
+            h.done = true
+            return false
+        }
+        h.left = size
+    }
+    if h.net.ready() == 0 && !h.net.pull()? {
+        if !h.to_end { fail ch_gone() }
+        h.done = true
+        return false
+    }
+    let n = if h.to_end || h.net.ready() < h.left { h.net.ready() } else { h.left }
+    if h.at == h.buf.len() {
+        h.buf.clear()
+        h.at = 0
+    } else if h.at > 262_144 {
+        h.buf.drop_front(h.at)
+        h.at = 0
+    }
+    h.buf.push_bytes(h.net.peek(n))
+    h.net.skip(n)?
+    if h.to_end { return true }
+    h.left -= n
+    if h.left == 0 {
+        if h.chunked { let _ = h.net.until('\n')? } else { h.done = true }
+    }
+    true
+}
+
+/// Brings the next line here and returns its length with its end, which the body's last may lack.
+/// 0 when there are no more. The line starts at `at`.
+priv fn ChHttp.line(mut h: ChHttp) -> u64 needs { base.C } fails { base.Fault } {
+    let seen: u64 = 0
+    loop {
+        let end = h.buf.len()
+        let found = std.bytes.find_byte(h.buf, h.at + seen, end, '\n')
+        if found < end { return found + 1 - h.at }
+        seen = end - h.at
+        if !h.more()? { return seen }
+    }
+}
+
+/// The rest of the body, or what came of it.
+priv fn ChHttp.rest(mut h: ChHttp) -> str needs { base.C } {
+    loop {
+        match (try h.more()) { .Ok(true) => {}, _ => break }
+    }
+    std.text.from_utf8_lossy(h.buf.view_range(h.at, h.buf.len()))
+}
+
+/// Fails with the server's own message for a failed request, such as `Code: 60. DB::Exception:
+/// Unknown table …`.
+priv fn ChHttp.check(mut h: ChHttp) needs { base.C } fails { base.Fault } {
+    if h.status < 300 { return }
+    let message = ch_clean(h.rest())
+    fail base.Fault { msg: if message == "" { "the server answered ${h.status}" } else { message } }
+}
+
+/// A message without the server's version on the end.
+priv fn ch_clean(whole: str) -> str {
+    let text = whole.trim()
+    if text.ends_with(")") && base.rcut(text, " (version ") is .Some((message, _)) { message.clone() } else { text }
+}
+
+/// Runs `KILL QUERY` through a request of its own. `how` is `SYNC` to wait for the statement to
+/// stop, so the session is free for the next.
+priv fn ch_kill(p: ConnectParams, which: str, how: str) needs { base.C } fails { base.Fault } {
+    let h = ChHttp { params: p.clone() }
+    defer h.close()
+    let sent = try h.post("query_id=${ch_id()?}", "", "KILL QUERY WHERE $which $how", 10_000)
+    if sent is .Err(e) { fail e.context("couldn't cancel the query") }
+    if (try h.check()) is .Err(e) { fail e.context("couldn't cancel the query") }
+}
+
+/// An id no other connection has.
+priv fn ch_id() -> str needs { base.C } fails { base.Fault } { "shokai-${std.text.to_hex(base.random(12)?)}" }
+
+// ---- Connecting ---------------------------------------------------------------------------------
+
+pub fn Clickhouse.open(p: ConnectParams) -> Clickhouse needs { base.C } fails { base.Fault } {
+    let (first, port) = p.first_host()
+    let host = if first == "" { "localhost" } else { first }
+    let one = ConnectParams { host: host.clone(), port: .Some(port ?? ch_port(p.ssl)), ..p.clone() }
+    let d = Clickhouse { http: ChHttp { params: one }, database: p.database.clone(), session: ch_id()? }
+    let rows = match (try d.probe()) {
+        .Ok(rows) => rows
+        .Err(e) => { d.close(); fail e.context("could not connect") }
+    }
+    if rows.len() == 0 { d.close(); fail base.Fault { msg: "the server didn't answer" } }
+    d.read_only = p.read_only && rows[0].text(2) == "0"
+    let version = rows[0].text(0).split(".")
+    let short = if version.len() > 1 { "${version[0]}.${version[1]}" } else { rows[0].text(0) }
+    d.name = "ClickHouse $short · ${rows[0].text(1)} @ ${if p.tls_host != "" { p.tls_host } else { host }}"
+    d
+}
+
+priv fn Clickhouse.probe(mut d: Clickhouse) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    let ask = "SELECT version(), currentDatabase(), getSetting('readonly')"
+    loop {
+        match (try d.rows(ask)) {
+            .Ok(rows) => {
+                if d.http.tag != "" { d.crlf = false }
+                return rows
+            }
+            .Err(e) => {
+                if d.keep != "" && e.msg.contains("INVALID_SESSION_TIMEOUT") { d.keep = "" }
+                else if d.crlf && (e.msg.contains("(READONLY)") || e.msg.contains("SETTING")) { d.crlf = false }
+                else { fail e.clone() }
+            }
+        }
+    }
+}
+
+pub fn Clickhouse.close(mut d: Clickhouse) needs { base.C } { d.http.close() }
+pub fn Clickhouse.describe(d: Clickhouse) -> str { d.name.clone() }
+
+pub fn Clickhouse.canceller(d: Clickhouse) -> Canceller {
+    Canceller { kind: .Clickhouse, key: d.session.clone(), params: .Some(d.http.params.clone()) }
+}
+
+/// Kills whichever statement of the connection is running, by how their ids start.
+pub fn cancel_clickhouse(c: Canceller) needs { base.C } fails { base.Fault } {
+    let .Some(p) = c.params else { return }
+    ch_kill(p, "startsWith(query_id, ${DriverKind.Clickhouse.quote_literal("${c.key}-")})", "ASYNC")?
+}
+
+// ---- Statements ---------------------------------------------------------------------------------
+
+/// Runs one statement, handing over its rows as they are read. When `emit` wants no more, the
+/// statement is killed and the rest left unread.
+priv fn Clickhouse.run(mut d: Clickhouse, sql: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    d.count += 1
+    let id = "${d.session}-${d.count}"
+    let ran = try d.ask(sql, id, cell, emit)
+    // What is left of an answer would be taken for the next one's.
+    if !d.http.done { d.http.close() }
+    if !(ran?) {
+        // If it can't be stopped early, the server finds out when it next writes.
+        let _ = try ch_kill(d.http.params, "query_id = ${DriverKind.Clickhouse.quote_literal(id)}", "SYNC")
+    }
+}
+
+/// `false` when it stopped before the end.
+priv fn Clickhouse.ask(mut d: Clickhouse, sql: str, id: str, cell: u64, emit: (move Event) -> bool) -> bool needs { base.C } fails { base.Fault } {
+    let query = "query_id=$id&session_id=${d.session}"
+    if d.keep != "" { query.push("&session_timeout=${d.keep}") }
+    if d.read_only { query.push("&readonly=2") }
+    if d.crlf { query.push("&output_format_tsv_crlf_end_of_line=1") }
+    let headers = if d.database == "" { "" } else { "X-ClickHouse-Database: ${ch_header(d.database)?}\r\n" }
+    d.http.post(query, headers, sql, 0)?
+    d.http.check()?
+    // A statement with no result sends nothing; one with a result sends at least its column names.
+    let len = d.http.line()?
+    if len == 0 {
+        let _ = emit(.Affected(d.http.written))
+        return true
+    }
+    // Other formats, when the statement names one, have their own line ends.
+    let crlf = d.crlf && ch_has_cr(d.http.buf.view_range(d.http.at, d.http.at + len))
+    let value: Vec<u8> = []
+    let columns = ch_names(d.http.buf.view_range(d.http.at, d.http.at + len), mut value)
+    let width = columns.len()
+    d.http.at += len
+    let _ = emit(.Columns(move columns))
+    let b = RowBuilder.new(cell)
+    loop {
+        let len = d.http.line()?
+        if len == 0 { return true }
+        if ch_is_error(d.http.buf.view_range(d.http.at, d.http.at + len), width, crlf) {
+            let tag = d.http.tag.clone()
+            fail base.Fault { msg: ch_trailing(d.http.rest(), tag) }
+        }
+        let row = ch_row(d.http.buf.view_range(d.http.at, d.http.at + len), mut value, mut b)
+        d.http.at += len
+        if !emit(.Row(row)) { return d.http.done && d.http.at == d.http.buf.len() }
+    }
+}
+
+priv fn ch_has_cr(line: [u8]) -> bool { line.len() > 1 && line[line.len() - 1] == '\n' && line[line.len() - 2] == '\r' }
+
+/// Where a line ends, without its line end.
+priv fn ch_end(line: [u8]) -> u64 {
+    if ch_has_cr(line) { line.len() - 2 } else if line.len() > 0 && line[line.len() - 1] == '\n' { line.len() - 1 } else { line.len() }
+}
+
+priv fn ch_names(line: [u8], mut value: Vec<u8>) -> Vec<str> {
+    let names: Vec<str> = []
+    let end = ch_end(line)
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(line, from, end, '\t')
+        ch_unescape(line[from..to], mut value)
+        names.push(std.text.from_utf8_lossy(value))
+        if to == end { return names }
+        from = to + 1
+    }
+}
+
+priv fn ch_row(line: [u8], mut value: Vec<u8>, mut b: RowBuilder) -> Row {
+    let end = ch_end(line)
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(line, from, end, '\t')
+        if std.bytes.find_byte(line, from, to, '\\') == to {
+            b.push_bytes(line[from..to])
+        } else if to - from == 2 && line[from + 1] == 'N' {
+            b.push_null()
+        } else {
+            ch_unescape(line[from..to], mut value)
+            b.push_bytes(value)
+        }
+        if to == end { return b.finish() }
+        from = to + 1
+    }
+}
+
+/// A field as its value, undoing ClickHouse's escapes.
+priv fn ch_unescape(field: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let i: u64 = 0
+    while i < field.len() {
+        let plain = std.bytes.find_byte(field, i, field.len(), '\\')
+        out.push_bytes(field[i..plain])
+        if plain == field.len() { return }
+        if plain + 1 == field.len() { out.push('\\'); return }
+        let b: u8 = field[plain + 1]
+        out.push(match b { 'n' => 10, 't' => 9, 'r' => 13, '0' => 0, 'b' => 8, 'f' => 12, 'a' => 7, 'v' => 11, _ => b })
+        i = plain + 2
+    }
+}
+
+/// Whether a line is an error the server wrote after rows it had sent, rather than a row. Newer
+/// servers mark it with a carriage return, which a value never holds raw; older ones write the
+/// message as is, without the line end `crlf` rows have.
+priv fn ch_is_error(line: [u8], width: u64, crlf: bool) -> bool {
+    if crlf && ch_has_cr(line) { return false }
+    if !crlf && std.bytes.find_byte(line, 0, line.len(), '\r') < line.len() { return true }
+    let at = std.bytes.find_byte(line, 0, line.len(), 'C')
+    if at == line.len() || at > 0 && !crlf { return false }
+    let fields: u64 = 1
+    for i in 0..line.len() { if line[i] == '\t' { fields += 1 } }
+    if fields == width && !crlf { return false }
+    let text = std.text.from_utf8_lossy(line)
+    text.contains("Code: ") && text.contains("DB::Exception") && (crlf || text.starts_with("Code: "))
+}
+
+/// The message of an error after rows, from the rest of the body: `__exception__`, the tag, the
+/// message, its length and the tag again.
+priv fn ch_trailing(body: str, tag: str) -> str {
+    let message = match (try body.find("Code: ")) { .Ok(i) => base.tail(body, i), .Err(_) => body.clone() }
+    if tag != "" && base.cut(message, tag) is .Some((before, _)) {
+        // Back over the length before the closing tag.
+        let text = before.trim_end()
+        let end = text.len()
+        while end > 0 && std.text.is_ascii_digit(text.byte(end - 1)) { end -= 1 }
+        message = base.part(text, 0, end)
+    }
+    ch_clean(message)
+}
+
+/// A metadata query's rows, values whole.
+priv fn Clickhouse.rows(mut d: Clickhouse, sql: str) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    let rows: Vec<Row> = []
+    d.run(sql, WHOLE) { move ev =>
+        if move ev is .Row(row) { rows.push(row) }
+        true
+    }?
+    rows
+}
+
+/// The database a `USE` statement switches to.
+priv fn ch_used(statement: str) -> Option<str> {
+    let text = without_comments(statement).trim()
+    let end = std.text.find_byte_from(text, 0, { b => std.text.is_ascii_space(b) })?
+    if !base.same_ignoring_case(base.part(text, 0, end), "USE") { return .None }
+    let name = base.tail(text, end).trim().trim_bytes({ b => b == ';' }).trim()
+    for q in ["`", "\""] {
+        if name.len() >= 2 && name.starts_with(q) && name.ends_with(q) { return .Some(base.part(name, 1, name.len() - 1)) }
+    }
+    .Some(name)
+}
+
+/// Runs each statement as a request of its own.
+pub fn Clickhouse.stream(mut d: Clickhouse, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    for statement in split_statements(text) {
+        d.run(statement, cell, emit)?
+        if ch_used(statement) is .Some(database) { d.database = database.clone() }
+    }
+}
+
+// ---- What is there ------------------------------------------------------------------------------
+
+/// Every database's tables and views, each database a schema, the current one first. The hidden
+/// tables materialized views keep their rows in are left out.
+pub fn Clickhouse.relations(mut d: Clickhouse) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    let rows = d.rows("""
+        SELECT database, name, engine FROM system.tables
+        WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')
+          AND NOT is_temporary AND NOT startsWith(name, '.inner')
+        ORDER BY database = currentDatabase() DESC, database, name
+        """)?
+    [
+        Relation {
+            schema: r.value(0)
+            name: r.text(1)
+            kind: match r.text(2) {
+                "View" | "LiveView" | "WindowView" => .View
+                "MaterializedView" => .MaterializedView
+                engine => if base.among(engine, CH_FOREIGN) { .ForeignTable } else { .Table }
+            }
+        } for r in rows
+    ]
+}
+
+/// The parts of a key expression, `a, toDate(b)`, split at top-level commas.
+priv fn ch_key_parts(expression: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let quote: u8 = 0
+    for i in 0..expression.len() + 1 {
+        let b: u8 = if i < expression.len() { expression.byte(i) } else { ',' }
+        if i == expression.len() || quote == 0 && depth == 0 && b == ',' {
+            let part = base.part(expression, start, i).trim()
+            if part != "" { parts.push(part) }
+            start = i + 1
+        } else if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '\'' || b == '"' || b == '`' {
+            quote = b
+        } else if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            depth -= 1
+        }
+    }
+    parts
+}
+
+priv fn ch_index(name: str, expression: str, primary: bool) -> IndexInfo {
+    IndexInfo { name: name.clone(), columns: ch_key_parts(expression), unique: false, primary, partial: false }
+}
+
+/// Columns from `system.columns`. None is marked as the primary key: ClickHouse's key orders rows
+/// but doesn't make them unique, so it can't find a row to edit. The keys show as indexes instead,
+/// with the data skipping indexes.
+pub fn Clickhouse.structure(mut d: Clickhouse, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    let database = match r.schema { .Some(schema) => DriverKind.Clickhouse.quote_literal(schema), .None => "currentDatabase()" }
+    let table = DriverKind.Clickhouse.quote_literal(r.name)
+    let t = TableStructure {}
+    for row in d.rows("""
+        SELECT name, type, default_kind, default_expression FROM system.columns
+        WHERE database = $database AND table = $table ORDER BY position
+        """)? {
+        let data_type = row.text(1)
+        let kind = row.text(2)
+        t.columns.push(ColumnInfo {
+            name: row.text(0)
+            nullable: data_type.starts_with("Nullable(") || data_type.starts_with("LowCardinality(Nullable(")
+            data_type
+            default: if kind == "" || row.value(3) is .None { .None } else if kind == "DEFAULT" { row.value(3) } else { .Some("$kind ${row.text(3)}") }
+            primary_key: false
+        })
+    }
+    let keys = d.rows("SELECT primary_key, sorting_key FROM system.tables WHERE database = $database AND name = $table")?
+    if keys.len() > 0 {
+        let primary = keys[0].text(0)
+        let sorting = keys[0].text(1)
+        if primary != "" { t.indexes.push(ch_index("PRIMARY KEY", primary, true)) }
+        if sorting != "" && sorting != primary { t.indexes.push(ch_index("ORDER BY", sorting, false)) }
+    }
+    for row in d.rows("SELECT name, type_full, expr FROM system.data_skipping_indices WHERE database = $database AND table = $table")? {
+        t.indexes.push(ch_index("${row.text(0)} (${row.text(1)})", row.text(2), false))
+    }
+    t
+}
+
+pub fn Clickhouse.apply_changes(mut d: Clickhouse, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    fail base.Fault { msg: "ClickHouse changes rows through ALTER TABLE … UPDATE and DELETE mutations, which rewrite data in the background; this client doesn't edit ClickHouse rows" }
+}
+
+pub fn Clickhouse.definition(mut d: Clickhouse, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let rows = d.rows("SHOW CREATE TABLE ${qualified_name(.Clickhouse, r)}")?
+    if rows.len() == 0 { fail base.Fault { msg: "the server returned no definition" } }
+    "${rows[0].text(0).trim_end()};"
+}
+
+/// `SET` and `EXISTS` read, though they don't start as reads do.
+pub fn clickhouse_writes(text: str) -> bool {
+    for statement in split_statements(without_comments(text)) {
+        // The first thing in it, not its first word: ClickHouse takes `# set` as a comment too.
+        let start = statement.trim()
+        let first = base.part(start, 0, std.text.skip_bytes(start, 0) { b => is_word_byte(b) })
+        if !base.among(std.text.ascii_upper_str(first), ["SET", "EXISTS"]) && sql_writes(statement) { return true }
+    }
+    false
+}
+
+// ---- Tests --------------------------------------------------------------------------------------
+
+priv fn ch_parsed(text: str) -> ConnectParams needs { base.C, base.Sys } fails { base.Fault } {
+    parse_clickhouse(text)? ?? ConnectParams.new(.Sqlite)
+}

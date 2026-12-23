@@ -1,0 +1,147 @@
+/// A connection to a server, read through a buffer. The drivers' protocols are built on this.
+namespace base
+
+pub struct Net {
+    /// The socket in the native layer, 0 when closed.
+    pub id: u64 = 0
+    priv buf: Vec<u8> = []
+    priv at: u64 = 0
+}
+
+/// Connects to a Unix socket when `path` isn't empty, or else to `host` and `port`.
+pub fn Net.open(host: str, port: u16, path: str, timeout_ms: i32) -> Net needs { C } fails { Fault } {
+    let id = C.net_connect(host, port.to_i32(), path, timeout_ms)
+    if id == 0 { fail c_fault() }
+    Net { id }
+}
+
+/// A connection that isn't open.
+pub fn Net.none() -> Net { Net {} }
+
+pub fn Net.close(mut n: Net) needs { C } {
+    if n.id != 0 { C.net_close(n.id) }
+    n.id = 0
+}
+
+pub fn Net.send(mut n: Net, bytes: [u8]) needs { C } fails { Fault } {
+    if C.net_write(n.id, bytes) == 0 { fail c_fault() }
+}
+
+/// How many bytes are here, unread.
+pub fn Net.ready(n: Net) -> u64 { n.buf.len() - n.at }
+
+priv const CHUNK: u64 = 65_536
+
+/// Reads once from the server. `false` at the end of the stream.
+pub fn Net.pull(mut n: Net) -> bool needs { C } fails { Fault } {
+    if n.at == n.buf.len() {
+        n.buf.clear()
+        n.at = 0
+    } else if n.at > CHUNK * 4 {
+        n.buf.drop_front(n.at)
+        n.at = 0
+    }
+    let old = n.buf.len()
+    // Growing with what is already waiting keeps a long value from taking thousands of reads.
+    let room = if n.ready() > CHUNK { n.ready() } else { CHUNK }
+    n.buf.resize_u8(old + room, 0)
+    let got = C.net_read(n.id, mut n.buf.slice_mut(old, old + room))
+    n.buf.truncate(if got > 0 { old + got.to_u64() } else { old })
+    if got == -2 { fail Fault { msg: "the query was cancelled" } }
+    if got < 0 { fail c_fault() }
+    got > 0
+}
+
+/// Waits until at least `want` bytes are here.
+pub fn Net.fill(mut n: Net, want: u64) needs { C } fails { Fault } {
+    while n.ready() < want {
+        if !n.pull()? { fail Fault { msg: "the server closed the connection" } }
+    }
+}
+
+/// The next `len` bytes, without reading past them. `fill` must have brought them.
+pub fn Net.peek(n: Net, len: u64) -> [u8] from { n } { n.buf.view_range(n.at, n.at + len) }
+
+pub fn Net.skip(mut n: Net, len: u64) needs { C } fails { Fault } {
+    n.fill(len)?
+    n.at += len
+}
+
+pub fn Net.bytes(mut n: Net, len: u64) -> Vec<u8> needs { C } fails { Fault } {
+    n.fill(len)?
+    let out: Vec<u8> = []
+    out.push_bytes(n.peek(len))
+    n.at += len
+    out
+}
+
+/// The next `len` bytes as text, with anything that isn't UTF-8 replaced.
+pub fn Net.text(mut n: Net, len: u64) -> str needs { C } fails { Fault } { std.text.from_utf8_lossy(n.bytes(len)?) }
+
+pub fn Net.u8(mut n: Net) -> u8 needs { C } fails { Fault } {
+    n.fill(1)?
+    let b: u8 = n.buf[n.at]
+    n.at += 1
+    b
+}
+
+/// `len` bytes as a number, the most significant first.
+pub fn Net.be(mut n: Net, len: u64) -> u64 needs { C } fails { Fault } {
+    n.fill(len)?
+    let v: u64 = 0
+    for i in 0..len { v = v << 8 | n.buf[n.at + i].to_u64() }
+    n.at += len
+    v
+}
+
+/// `len` bytes as a number, the least significant first.
+pub fn Net.le(mut n: Net, len: u64) -> u64 needs { C } fails { Fault } {
+    n.fill(len)?
+    let v: u64 = 0
+    for i in 0..len { v = v | n.buf[n.at + i].to_u64() << i * 8 }
+    n.at += len
+    v
+}
+
+/// Text up to the byte `end`, which is read too but left out.
+pub fn Net.until(mut n: Net, end: u8) -> str needs { C } fails { Fault } {
+    let len: u64 = 0
+    loop {
+        while n.at + len < n.buf.len() && n.buf[n.at + len] != end { len += 1 }
+        if n.at + len < n.buf.len() { break }
+        n.fill(len + 1)?
+    }
+    let text = n.text(len)?
+    n.at += 1
+    text
+}
+
+/// A digest of `bytes`: 1 is MD5, 2 SHA-1, 3 SHA-256 and 4 SHA-512.
+pub fn digest(alg: i32, bytes: [u8]) -> Vec<u8> needs { C } {
+    let out = Vec.zeroed_u8(64)
+    let len = C.digest(alg, bytes, mut out.slice_mut(0, 64))
+    out.truncate(len.to_u64())
+    out
+}
+
+pub fn hmac(alg: i32, key: [u8], bytes: [u8]) -> Vec<u8> needs { C } {
+    let out = Vec.zeroed_u8(64)
+    let len = C.hmac(alg, key, bytes, mut out.slice_mut(0, 64))
+    out.truncate(len.to_u64())
+    out
+}
+
+pub fn random(len: u64) -> Vec<u8> needs { C } fails { Fault } {
+    let out = Vec.zeroed_u8(len)
+    if C.random(mut out.slice_mut(0, len)) == 0 { fail c_fault() }
+    out
+}
+
+pub fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.Standard) }
+
+pub fn unbase64(text: str) -> Vec<u8> fails { Fault } {
+    match (try std.enc.base64_decode_vec(text, std.enc.Base64.Standard)) {
+        .Ok(bytes) => bytes.clone()
+        .Err(_) => fail Fault { msg: "the server sent text that isn't base64" }
+    }
+}

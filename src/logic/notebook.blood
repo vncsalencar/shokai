@@ -1,0 +1,468 @@
+/// A notebook for a connection: SQL in cells, each keeping the results of its runs, the way
+/// Jupyter does. From `workspace/notebook.rs`: the cells and what is done to them, runs and their
+/// history, comparing runs, when to save and when to load what another process wrote. The files
+/// are `store.Notebook`'s; editors, grids and the connection are the screen's.
+///
+/// Calls that move to another cell return its id, whose editor then takes the focus. The full
+/// rows of a cell's last run are in its grid; its `saved.runs` keep the first `store.MAX_ROWS`.
+namespace logic
+
+/// Rows of a result shown before the grid scrolls, and when a cell is expanded. Space on screen
+/// is the scarce thing in a notebook.
+pub const NOTEBOOK_VISIBLE_ROWS: u64 = 8
+pub const NOTEBOOK_EXPANDED_ROWS: u64 = 30
+/// Diff and history rows shown until all are asked for.
+pub const NOTEBOOK_PREVIEW_ROWS: u64 = 5
+/// Lines the editor grows to before it scrolls.
+priv const NB_MAX_EDITOR_LINES: u64 = 16
+/// How long after a change the notebook is saved, unless another comes first.
+pub const NOTEBOOK_SAVE_MS: u64 = 600
+/// How often the file is looked at for changes made elsewhere.
+pub const NOTEBOOK_WATCH_MS: u64 = 1000
+
+pub const NOTEBOOK_DELETE_WARNING: str = "The notebook, its cells and every saved run will be gone."
+
+pub struct NotebookCell {
+    /// Its own while the notebook is open; not kept on disk.
+    pub id: u64
+    /// The SQL as last told by `edited`, and the runs, oldest first.
+    pub saved: store.Cell
+    /// Counts the times the editor should take the SQL from here.
+    pub loads: u64 = 1
+    pub running: bool = false
+    pub show_result: bool = true
+    /// Taller result grid.
+    pub expanded: bool = false
+    pub show_history: bool = false
+    pub show_all_history: bool = false
+    pub show_diff: bool = false
+    pub show_all_diff: bool = false
+}
+
+/// What a cell's buttons switch.
+@derive(Copy, Eq)
+pub enum NotebookToggle { Result, Expanded, History, AllHistory, Diff, AllDiff }
+
+pub struct NotebookState {
+    pub id: str
+    pub name: str
+    pub cells: Vec<NotebookCell> = []
+    priv next_id: u64 = 1
+    /// The cell whose editor was focused last; shortcuts act on it.
+    pub focused: Option<u64> = .None
+    /// Bumped on every change; a pending save only writes if it still holds.
+    pub save_generation: u64 = 0
+    /// When the file was last written by this window, and when it was last seen changed, so a
+    /// change made elsewhere (the MCP server) is loaded. As `base.modified` tells it.
+    priv own_write: i64 = 0
+    priv seen: i64 = 0
+    /// The file was deleted, so nothing may write it again.
+    pub deleted: bool = false
+    /// One value panel for the notebook, beside all its cells.
+    pub panel: ResultPanel = ResultPanel {}
+    /// The cell whose result the panel follows: the one last selected in. When it goes away the
+    /// panel must forget its cell too: `value_panel.rows_moved { _ => .None }`.
+    pub panel_source: Option<u64> = .None
+}
+
+/// What the window's saved layout keeps of a notebook's tab.
+@derive(Eq, std.Json)
+pub struct NotebookTabInfo { pub id: str = "", pub name: str = "Notebook", pub connection: str = "" }
+
+/// Opens a notebook with what its file has, or starts it with `name` when that is empty. A new
+/// one should be saved at once, so it is listed.
+pub fn NotebookState.of(id: str, name: str, move saved: store.Notebook) -> NotebookState {
+    let n = NotebookState { id: id.clone(), name: if saved.name == "" { name.clone() } else { saved.name.clone() } }
+    n.fill(saved.cells)
+    n.focused = .Some(n.cells[0].id)
+    n
+}
+
+/// Opens the notebook from its file, if it is there and can be read.
+pub fn NotebookState.open(connection: str, id: str, name: str) -> NotebookState needs { base.C, base.Sys } {
+    let saved = store.Notebook {}
+    if store.notebook_dir(connection) is .Some(dir) && base.modified("$dir/$id.json") != 0 {
+        match (try store.load_notebook(connection, id)) {
+            .Ok(n) => saved = n.clone()
+            .Err(e) => base.log(.Warn, "notebook unreadable: ${e.msg}")
+        }
+    }
+    NotebookState.of(id, name, saved)
+}
+
+/// Puts saved cells in, each showing its last run. There is always at least one cell.
+priv fn NotebookState.fill(mut n: NotebookState, move cells: Vec<store.Cell>) {
+    for cell in move cells {
+        let shows = true
+        if cell.runs.len() > 0 {
+            let last = cell.runs[cell.runs.len() - 1]
+            shows = last.error is .Some(_) || last.columns.len() > 0
+        }
+        n.cells.push(NotebookCell { id: n.next_id, saved: move cell, show_result: shows })
+        n.next_id += 1
+    }
+    if n.cells.len() == 0 { let _ = n.insert_cell(.None, "") }
+}
+
+pub fn NotebookState.info(n: NotebookState, connection: str) -> NotebookTabInfo {
+    NotebookTabInfo { id: n.id.clone(), name: n.name.clone(), connection: connection.clone() }
+}
+
+pub fn NotebookState.position(n: NotebookState, id: u64) -> Option<u64> { n.cells.find_index { c => c.id == id } }
+
+/// Adds a cell after `after`, or at the end, and returns its id.
+pub fn NotebookState.insert_cell(mut n: NotebookState, after: Option<u64>, sql: str) -> u64 {
+    let id = n.next_id
+    n.next_id += 1
+    let at = n.cells.len()
+    if after is .Some(a) && n.position(a) is .Some(i) { at = i + 1 }
+    let _ = try n.cells.insert(at, NotebookCell { id, saved: store.Cell { sql: sql.clone() } })
+    id
+}
+
+/// Adds an empty cell and moves to it.
+pub fn NotebookState.add_cell_after(mut n: NotebookState, after: Option<u64>) -> u64 {
+    let id = n.insert_cell(after, "")
+    n.focused = .Some(id)
+    n.changed()
+    id
+}
+
+/// Removes a cell and moves to the one that takes its place. The last one leaves an empty cell.
+pub fn NotebookState.remove_cell(mut n: NotebookState, id: u64) -> Option<u64> {
+    let i = n.position(id)?
+    let _ = try n.cells.remove(i)
+    if n.panel_source == .Some(id) { n.panel_source = .None }
+    if n.cells.len() == 0 { let _ = n.insert_cell(.None, "") }
+    n.focused = .Some(n.cells[if i < n.cells.len() { i } else { n.cells.len() - 1 }].id)
+    n.changed()
+    n.focused
+}
+
+/// The cell to focus when the tab is: whichever was focused last.
+pub fn NotebookState.focus_target(n: NotebookState) -> u64 { n.focused ?? n.cells[0].id }
+
+/// The text in a cell's editor changed.
+pub fn NotebookState.edited(mut n: NotebookState, id: u64, sql: str) {
+    let .Some(i) = n.position(id) else { return }
+    n.cells[i].saved.sql = sql.clone()
+    n.changed()
+}
+
+pub fn NotebookState.is_busy(n: NotebookState) -> bool { n.cells.any { c => c.running } }
+
+/// What running a cell runs. Nothing for an empty cell or one that is running.
+pub fn NotebookState.to_run(n: NotebookState, id: u64) -> Option<str> {
+    let i = n.position(id)?
+    if n.cells[i].running || n.cells[i].saved.sql.trim_view() == "" { return .None }
+    .Some(n.cells[i].saved.sql.clone())
+}
+
+/// Moves on from a cell just run, to the next one, adding one at the end: Shift+Enter, as in
+/// Jupyter. Option+Enter is `add_cell_after`.
+pub fn NotebookState.move_on(mut n: NotebookState, id: u64) -> Option<u64> {
+    let i = n.position(id)?
+    if i + 1 == n.cells.len() { return .Some(n.add_cell_after(.Some(id))) }
+    n.focused = .Some(n.cells[i + 1].id)
+    n.focused
+}
+
+/// Starts running a cell that the connection's safety setting has let through. `false` when it
+/// is running already, or gone.
+pub fn NotebookState.start(mut n: NotebookState, id: u64) -> bool {
+    let .Some(i) = n.position(id) else { return false }
+    if n.cells[i].running { return false }
+    n.cells[i].running = true
+    n.cells[i].show_result = true
+    true
+}
+
+/// A run ended well: keeps it, and returns its entry for the history. The grid takes the result
+/// when it has columns, and is emptied otherwise. `at` is now, in seconds since the Unix epoch.
+pub fn NotebookState.finish(mut n: NotebookState, id: u64, sql: str, result: db.QueryResult, at: u64) -> store.Entry {
+    n.keep_run(id, store.Run.of(sql, at, result))
+    store.Entry { sql: sql.clone(), at, elapsed_ms: result.elapsed_us / 1000, rows: .Some(result.affected ?? result.rows.len()) }
+}
+
+/// A run failed, or the safety setting refused it. The grid is emptied.
+pub fn NotebookState.fail(mut n: NotebookState, id: u64, sql: str, why: str, at: u64) -> store.Entry {
+    n.keep_run(id, store.Run.failed(sql, at, why))
+    store.Entry { sql: sql.clone(), at, error: .Some(why.clone()) }
+}
+
+priv fn NotebookState.keep_run(mut n: NotebookState, id: u64, move run: store.Run) {
+    let .Some(i) = n.position(id) else { return }
+    n.cells[i].running = false
+    n.cells[i].saved.push_run(run)
+    n.changed()
+}
+
+/// A run from disk as a result for the grid. Without columns, the grid is emptied.
+pub fn notebook_run_result(run: store.Run) -> db.QueryResult {
+    db.QueryResult {
+        columns: run.columns.clone()
+        rows: [db.Row.from(row.clone()) for row in run.rows]
+        affected: run.affected
+        truncated: run.total_rows > run.rows.len()
+        elapsed_us: run.elapsed_us
+    }
+}
+
+/// Puts an earlier run's SQL back in the editor, which takes the focus. To run it again, run the
+/// cell after. `false` when there is no such run.
+pub fn NotebookState.load_run(mut n: NotebookState, id: u64, run: u64) -> bool {
+    let .Some(i) = n.position(id) else { return false }
+    if run >= n.cells[i].saved.runs.len() { return false }
+    let sql = n.cells[i].saved.runs[run].sql.clone()
+    n.cells[i].saved.sql = sql
+    n.cells[i].loads += 1
+    n.focused = .Some(id)
+    n.changed()
+    true
+}
+
+pub fn NotebookState.toggle(mut n: NotebookState, id: u64, what: NotebookToggle) {
+    let .Some(i) = n.position(id) else { return }
+    match what {
+        .Result => n.cells[i].show_result = !n.cells[i].show_result
+        .Expanded => n.cells[i].expanded = !n.cells[i].expanded
+        .History => n.cells[i].show_history = !n.cells[i].show_history
+        .AllHistory => n.cells[i].show_all_history = !n.cells[i].show_all_history
+        .Diff => n.cells[i].show_diff = !n.cells[i].show_diff
+        .AllDiff => n.cells[i].show_all_diff = !n.cells[i].show_all_diff
+    }
+}
+
+/// Renames the notebook. `false` for no name or the same one.
+pub fn NotebookState.rename(mut n: NotebookState, name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed == "" || trimmed == n.name { return false }
+    n.name = trimmed
+    n.changed()
+    true
+}
+
+/// Something worth saving changed. Save `NOTEBOOK_SAVE_MS` later if `save_generation` is still
+/// what it is now.
+pub fn NotebookState.changed(mut n: NotebookState) { n.save_generation += 1 }
+
+/// The file's text: `store.Notebook` as JSON, without copying the runs.
+pub fn NotebookState.to_json(n: NotebookState) -> str {
+    let out = "{\"name\":${std.json.encode(n.name)},\"cells\":["
+    for i in 0..n.cells.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(n.cells[i].saved))
+    }
+    out.push("]}")
+    out
+}
+
+/// Writes the file now; a pending delayed save becomes redundant. To write on another thread,
+/// use `to_json` and `wrote`.
+pub fn NotebookState.save(mut n: NotebookState, connection: str) needs { base.C, base.Sys } {
+    n.changed()
+    if n.deleted { return }
+    let .Some(dir) = store.notebook_dir(connection) else { return }
+    let path = "$dir/${n.id}.json"
+    if (try base.write_file(path, n.to_json())) is .Err(e) { base.log(.Warn, "couldn't save the notebook: ${e.msg}") }
+    n.wrote(base.modified(path))
+}
+
+/// The file was written by this window; its own write isn't a change to load back.
+pub fn NotebookState.wrote(mut n: NotebookState, modified: i64) { n.own_write = modified }
+
+/// Looks at when the file was last written: whether to `reload` it, because something else, such
+/// as the MCP server, wrote it. A cell still running keeps what is on screen; its save wins.
+pub fn NotebookState.changed_elsewhere(mut n: NotebookState, modified: i64) -> bool {
+    if n.deleted || modified == 0 || modified == n.seen { return false }
+    if modified == n.own_write { n.seen = modified; return false }
+    if n.is_busy() { return false }
+    n.seen = modified
+    true
+}
+
+/// Replaces the cells with the file's, keeping the focused cell's place. The cells come back under
+/// new ids. Whether the name changed, for the tab.
+pub fn NotebookState.reload(mut n: NotebookState, move saved: store.Notebook) -> bool {
+    let place: Option<u64> = .None
+    if n.focused is .Some(id) { place = n.position(id) }
+    n.cells.clear()
+    n.panel_source = .None
+    n.fill(saved.cells.clone())
+    n.focused = .Some(n.cells[if place is .Some(i) && i < n.cells.len() { i } else { 0 }].id)
+    if saved.name == "" || saved.name == n.name { return false }
+    n.name = saved.name.clone()
+    true
+}
+
+/// Removes the file, for good. The caller closes the tab.
+pub fn NotebookState.delete_file(mut n: NotebookState, connection: str) needs { base.C, base.Sys } {
+    n.deleted = true
+    if store.notebook_dir(connection) is .Some(dir) { base.remove_file("$dir/${n.id}.json") }
+}
+
+pub fn NotebookState.delete_question(n: NotebookState) -> str { "Delete “${n.name}”?" }
+
+/// A cell's own button for the value panel: shows the panel on that cell's result, or with the
+/// panel already on it, hides it. `open` is `value_panel.open` from the settings, and what comes
+/// back is its new value.
+pub fn NotebookState.toggle_panel_for(mut n: NotebookState, id: u64, open: bool) -> bool {
+    let visible = n.panel.is_visible(open)
+    if visible && n.panel_source == .Some(id) { return n.panel.toggle(open) }
+    n.panel_source = .Some(id)
+    open || !visible
+}
+
+/// Whether the panel shows this cell's result, for its button.
+pub fn NotebookState.panel_shows(n: NotebookState, id: u64, open: bool) -> bool { n.panel_source == .Some(id) && n.panel.is_visible(open) }
+
+/// What an empty cell suggests.
+pub fn notebook_placeholder(kind: db.DriverKind) -> str { "${kind.info().example_query}   (⇧↵ runs and moves on)" }
+
+/// `Notebook`, `Notebook 2`, and so on: the first name that isn't taken.
+pub fn notebook_free_name(taken: Vec<str>) -> str {
+    let name = "Notebook"
+    let n: u64 = 2
+    while base.among(name, taken) {
+        name = "Notebook $n"
+        n += 1
+    }
+    name
+}
+
+/// `just now`, `5 min ago`, `3 h ago`, `2 d ago`.
+pub fn notebook_ago(at: u64, now: u64) -> str {
+    let s = if now > at { now - at } else { 0 }
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 86_400 { "${s / 3600} h ago" } else { "${s / 86_400} d ago" }
+}
+
+/// How many lines tall the editor is: as many as its text has, within reason.
+pub fn NotebookCell.editor_lines(c: NotebookCell) -> u64 {
+    let text = c.saved.sql
+    let lines = text.count("\n") + (if text == "" || text.ends_with("\n") { 0 } else { 1 })
+    if lines < 2 { 2 } else if lines > NB_MAX_EDITOR_LINES { NB_MAX_EDITOR_LINES } else { lines }
+}
+
+pub fn NotebookCell.last_run(c: NotebookCell) -> Option<view store.Run> {
+    if c.saved.runs.len() == 0 { return .None }
+    c.saved.runs.get_view(c.saved.runs.len() - 1)
+}
+
+/// What is said beside a cell's Run button.
+pub fn NotebookCell.status(c: NotebookCell, now: u64) -> Option<str> {
+    if c.running { return .Some("Running…") }
+    let .Some(run) = c.last_run() else { return .None }
+    let when = notebook_ago(run.at, now)
+    if run.error is .Some(_) { return .Some("${run.summary()} · $when") }
+    .Some("${run.summary()} · ${format_elapsed(run.elapsed_us)} · $when")
+}
+
+/// Whether there are two runs to compare.
+pub fn NotebookCell.can_diff(c: NotebookCell) -> bool { c.saved.runs.len() >= 2 }
+
+/// How many rows tall the grid is, without its header, for a result of `rows`.
+pub fn NotebookCell.grid_rows(c: NotebookCell, rows: u64) -> u64 {
+    let most = if c.expanded { NOTEBOOK_EXPANDED_ROWS } else { NOTEBOOK_VISIBLE_ROWS }
+    if rows == 0 { 1 } else if rows > most { most } else { rows }
+}
+
+/// The button that makes the grid taller or shorter, for a result that doesn't fit.
+pub fn NotebookCell.expand_label(c: NotebookCell, rows: u64) -> Option<str> {
+    if rows <= NOTEBOOK_VISIBLE_ROWS { return .None }
+    .Some(if c.expanded { "Show fewer rows" } else { "Show more rows" })
+}
+
+/// The note under a run from disk that had more rows than were kept. `rows` is what the grid has.
+pub fn notebook_kept_note(run: store.Run, rows: u64) -> Option<str> {
+    if rows >= run.total_rows { return .None }
+    .Some("The first $rows of ${run.total_rows} rows were kept from this run; run the cell again for all of them.")
+}
+
+/// What a run that returned no columns says in place of a grid.
+pub fn notebook_affected_note(run: store.Run) -> str { "${run.affected ?? 0} row(s) affected" }
+
+/// The runs the history lists, by their places in `saved.runs`: newest first, a few until all are
+/// asked for.
+pub fn NotebookCell.history(c: NotebookCell) -> Vec<u64> {
+    let total = c.saved.runs.len()
+    let shown = if c.show_all_history || total < NOTEBOOK_PREVIEW_ROWS { total } else { NOTEBOOK_PREVIEW_ROWS }
+    [total - 1 - i for i in 0..shown]
+}
+
+pub fn NotebookCell.history_heading(c: NotebookCell) -> str { "RUNS  ${c.saved.runs.len()}" }
+
+/// The button under a history that is longer than the preview.
+pub fn NotebookCell.history_label(c: NotebookCell) -> Option<str> {
+    let total = c.saved.runs.len()
+    if total <= NOTEBOOK_PREVIEW_ROWS { return .None }
+    .Some(if c.show_all_history { "Show the latest $NOTEBOOK_PREVIEW_ROWS" } else { "Show all $total runs" })
+}
+
+/// The rows that changed between two runs, as they are shown: a few of each until asked for all.
+@derive(Eq)
+pub struct NotebookDiff {
+    /// `+1 −2 · 10 unchanged · compared with the run 5 min ago`
+    pub summary: str
+    /// Reasons to read the diff with care.
+    pub warnings: Vec<str> = []
+    pub columns: Vec<str> = []
+    /// Every changed row; the first `removed_shown` and `added_shown` are listed.
+    pub removed: Vec<Vec<Option<str>>> = []
+    pub added: Vec<Vec<Option<str>>> = []
+    pub removed_shown: u64 = 0
+    pub added_shown: u64 = 0
+    /// `… 7 more removed rows`, after each list.
+    pub removed_note: Option<str> = .None
+    pub added_note: Option<str> = .None
+    /// The button that shows all of them, or a few again.
+    pub button: Option<str> = .None
+    /// What it says when no rows changed.
+    pub empty: Option<str> = .None
+}
+
+priv fn nb_hidden(total: u64, show_all: bool) -> u64 {
+    if show_all || total <= NOTEBOOK_PREVIEW_ROWS { 0 } else { total - NOTEBOOK_PREVIEW_ROWS }
+}
+
+priv fn nb_more(hidden: u64, kind: str) -> Option<str> { if hidden == 0 { .None } else { .Some("… $hidden more $kind rows") } }
+
+pub fn notebook_diff(old: store.Run, new: store.Run, show_all: bool, now: u64) -> NotebookDiff {
+    let d = store.diff(old, new)
+    let removed_hidden = nb_hidden(d.removed.len(), show_all)
+    let added_hidden = nb_hidden(d.added.len(), show_all)
+    let out = NotebookDiff {
+        summary: "+${d.added.len()} −${d.removed.len()} · ${d.unchanged} unchanged · compared with the run ${notebook_ago(old.at, now)}"
+        columns: new.columns.clone()
+        removed: d.removed.clone()
+        added: d.added.clone()
+        removed_shown: d.removed.len() - removed_hidden
+        added_shown: d.added.len() - added_hidden
+        removed_note: nb_more(removed_hidden, "removed")
+        added_note: nb_more(added_hidden, "added")
+    }
+    if d.columns_changed { out.warnings.push("The columns differ between the runs; rows are compared as text.") }
+    if new.rows.len() < new.total_rows || old.rows.len() < old.total_rows {
+        out.warnings.push("Only the first ${store.MAX_ROWS} rows of each run are kept, so the diff covers those.")
+    }
+    if d.added.len() == 0 && d.removed.len() == 0 {
+        out.empty = .Some(if d.columns_changed { "Same rows, different columns." } else { "No changes." })
+    } else if show_all {
+        out.button = .Some("Show fewer")
+    } else if removed_hidden + added_hidden > 0 {
+        out.button = .Some("Show all (${removed_hidden + added_hidden} more)")
+    }
+    out
+}
+
+/// A cell's last run compared with the one before.
+pub fn NotebookCell.diff(c: NotebookCell, now: u64) -> Option<NotebookDiff> {
+    if !c.can_diff() { return .None }
+    let last = c.saved.runs.len() - 1
+    .Some(notebook_diff(c.saved.runs[last - 1], c.saved.runs[last], c.show_all_diff, now))
+}
+
+priv fn nb_test_result(values: Vec<str>) -> db.QueryResult {
+    db.QueryResult { columns: ["a"], rows: [db.Row.from([.Some(v.clone())]) for v in values], elapsed_us: 2500 }
+}
+
+priv fn nb_test_ids(n: NotebookState) -> Vec<u64> { [c.id for c in n.cells] }

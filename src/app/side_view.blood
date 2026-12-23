@@ -1,0 +1,215 @@
+/// Draws the sidebar: the filter, and the list of connections, schemas and what is in them.
+namespace app
+
+/// The node the sidebar draws in, for the focus.
+fn side_node() -> ui.Id { tab_node(SIDE) }
+
+/// How tall a row is.
+fn row_high(l: look.Look) -> f32 { std.f32.floor(l.rem * 26.0 / 22.4 + 0.99) }
+fn filter_high(l: look.Look) -> f32 { l.rem * 2.5 }
+
+/// How much of the list there is room for.
+fn Space.side_view(s: Space, l: look.Look) -> f32 {
+    let (panes, _) = s.dock.places(s.area)
+    for p in panes { if s.dock.tabs_of(p.group).0.contains(SIDE) { return p.at.h - STRIP - filter_high(l) } }
+    0.0
+}
+
+/// Scrolls as little as it must for the row of the arrow keys to be in sight.
+fn Side.reveal(mut s: Side, view: f32, l: look.Look) {
+    let .Some(i) = s.cursor else { return }
+    let h = row_high(l)
+    let from = h * i.to_f32()
+    if from < s.y { s.y = from }
+    if from + h > s.y + view { s.y = from + h - view }
+}
+
+fn to_side(move m: SideMsg) -> Msg { .Space { m: .Side { m } } }
+
+pub fn sidebar_draw(mut v: ui.View<Msg>, s: Side, at: ui.Rect, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    v.col("side", ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, at.w, at.h), fill: look.tint(t.sidebar) })
+    }
+    v.col("search", ui.Box { h: .Fixed(filter_high(l)), pad: ui.Insets.all(l.rem * 0.5) }) { mut v =>
+        l.field_in(mut v, "filter", "Filter tables", s.filter, l.rem * 1.5, { move change => .Space { m: .Side { m: .Filter { change: move change } } } })
+        v.on_key(.Enter, ui.Mods {}, to_side(.FilterEnter))
+        v.on_key(.Down, ui.Mods {}, to_side(.FilterDown))
+    }
+    if !s.filter.value.is_empty() {
+        put(mut v, "clear", ui.Rect.new(at.w - l.rem * 1.75, l.rem * 0.625, l.rem * 1.25, l.rem * 1.25)) { mut v =>
+            l.button(mut v, "x", look.Button { icon: "circle-x", kind: .Ghost, tiny: true }, to_side(.Clear))
+        }
+    }
+    let top = filter_high(l)
+    let note = s.note(cx.links)
+    if !note.is_empty() {
+        put(mut v, "note", ui.Rect.new(0.0, top, at.w, at.h - top)) { mut v =>
+            v.col("words", ui.Box { pad: ui.Insets.xy(l.rem * 0.75, l.rem * 0.5) }) { mut v => l.lines(mut v, "text", note, at.w - l.rem * 1.5, t.muted_foreground, l.xs(), look.FACE_UI) }
+        }
+        let rows = look.wrap(mut v, note, at.w - l.rem * 1.5, ui.Font.sized(l.xs(), look.FACE_UI)).len().to_f32()
+        top += l.rem + rows * l.xs() * look.LINE
+    }
+    let view = std.f32.max(0.0, at.h - top)
+    let high = row_high(l)
+    let all = high * s.rows.len().to_f32() + l.rem * 0.5
+    let y = std.f32.max(0.0, std.f32.min(s.y, all - view))
+    let wide: f32 = 0.0
+    for r in s.rows { wide = std.f32.max(wide, s.row_wide(mut v, r, cx)) }
+    let x = std.f32.max(0.0, std.f32.min(s.x, wide - at.w))
+    put(mut v, "under", ui.Rect.new(0.0, top, at.w, view)) { mut v => s.list_draw(mut v, ui.Size { w: at.w, h: view }, x, y, wide, cx) }
+}
+
+/// The rows in sight, and the keys and the wheel for them. A node of its own size: the one that
+/// puts it in its place reaches up over the filter.
+fn Side.list_draw(s: Side, mut v: ui.View<Msg>, size: ui.Size, x: f32, y: f32, wide: f32, cx: look.Ctx) {
+    let high = row_high(cx.look)
+    let view = size.h
+    let count = s.rows.len()
+    let all = high * count.to_f32() + cx.look.rem * 0.5
+    let first = std.num.min((y / high).to_u64(), count)
+    let end = std.num.min(first + (view / high).to_u64() + 2, count)
+    v.col("place", ui.Box.fill()) { mut v =>
+        // First, while they still are about this node and not its last child.
+        v.describe(ui.EXPANDED, "Tables")
+        v.on_key(.Down, ui.Mods {}, to_side(.Step { down: true }))
+        v.on_key(.Up, ui.Mods {}, to_side(.Step { down: false }))
+        v.on_key(.Right, ui.Mods {}, to_side(.Turn { right: true }))
+        v.on_key(.Left, ui.Mods {}, to_side(.Turn { right: false }))
+        v.on_key(.Enter, ui.Mods {}, to_side(.Open { pin: true }))
+        v.on_key(.Space, ui.Mods {}, to_side(.Open { pin: false }))
+        v.list("rows", ui.Box { h: .Fixed(view) }, ui.ListAt { first, end, anchor: first, top: high * first.to_f32() - y, sticky: .None, count }) { mut v =>
+            for i in first..end { s.row_draw(mut v, i, x, y, high, cx) }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Focus => .Send(.Space { m: .Side { m: .Focus { on: true } } })
+            .Blur => .Send(.Space { m: .Side { m: .Focus { on: false } } })
+            .Wheel { dx, dy, .. } => .Send(.Space { m: .Side { m: .Scroll { x: std.f32.max(0.0, std.f32.min(x + dx, wide - size.w)), y: std.f32.max(0.0, std.f32.min(y + dy, all - view)) } } })
+            _ => .Pass
+        }
+    }
+}
+
+/// The words of a row: the text, its size and its face, then how much it stands from the next.
+fn Side.words(s: Side, r: Row, cx: look.Ctx) -> Vec<(str, f32, u8, theme.Color)> {
+    let l = cx.look
+    let t = l.t
+    let quiet = t.muted_foreground
+    match r {
+        .Source { src, shown, .. } => {
+            let source = cx.links[src].source
+            let out: Vec<(str, f32, u8, theme.Color)> = [(source.name.clone(), l.sm(), look.FACE_BOLD, t.sidebar_foreground), (source.kind.label(), l.xs(), look.FACE_UI, quiet)]
+            if s.state_of(source.id) is .Ready { out.push(("$shown", l.xs(), look.FACE_UI, quiet)) }
+            out
+        }
+        .Status { src, .. } => match s.state_of(cx.links[src].source.id) {
+            .Failed(why) => [(failure(why), l.xs(), look.FACE_UI, t.danger), ("Retry", l.xs(), look.FACE_UI, t.link)]
+            _ => [("Connecting…", l.xs(), look.FACE_UI, quiet)]
+        }
+        .Schema { name, shown, .. } => [(if name.is_empty() { "(no schema)" } else { name.clone() }, l.sm(), look.FACE_MEDIUM, t.sidebar_foreground), ("$shown", l.xs(), look.FACE_UI, quiet)]
+        .Group { kind, shown, .. } => [(kind.plural(), l.sm(), look.FACE_UI, quiet), ("$shown", l.xs(), look.FACE_UI, quiet)]
+        .Relation { src, ix, .. } => {
+            let here = s.active is .Some((on, rel)) && on == cx.links[src].source.id && rel == cx.links[src].relations[ix]
+            [(s.label(r, cx.links), l.sm(), look.FACE_UI, if here { t.sidebar_accent_foreground } else { t.sidebar_foreground })]
+        }
+        .Add => [(s.label(r, cx.links), l.sm(), look.FACE_UI, quiet)]
+    }
+}
+
+/// The icons before the words. An empty name leaves the room for a dot.
+fn Side.marks(s: Side, r: Row, cx: look.Ctx) -> Vec<str> {
+    let turn = if r.unfolded() == .Some(true) { "chevron-down" } else { "chevron-right" }
+    match r {
+        .Source { .. } => [turn, ""]
+        .Status { src, .. } => if s.state_of(cx.links[src].source.id) is .Failed(_) { ["circle-alert"] } else { ["loader-circle"] }
+        .Schema { open, .. } => [turn, if open { "folder-open" } else { "folder" }]
+        .Group { kind, .. } => [turn, logic.relation_icon(kind)]
+        .Relation { src, ix, .. } => [logic.relation_icon(cx.links[src].relations[ix].kind)]
+        .Add => ["plus"]
+    }
+}
+
+fn Side.row_wide(s: Side, mut v: ui.View<Msg>, r: Row, cx: look.Ctx) -> f32 {
+    let l = cx.look
+    let gap = l.rem * 0.5
+    let w = 2.0 + l.rem * 0.5 + l.rem * 1.375 * r.depth().to_f32()
+    for m in s.marks(r, cx) { w += gap + (if m.is_empty() { l.rem * 0.5 } else { l.sm() }) }
+    for (text, size, face, _) in s.words(r, cx) { w += v.measure_text(text, ui.Font.sized(size, face)) + gap }
+    // A connection's state, after its words, while there is no count.
+    if r is .Source { src, .. } && !(s.state_of(cx.links[src].source.id) is .Ready) { w += l.sm() + gap }
+    w
+}
+
+/// A row, with `x` of it scrolled out at the left.
+fn Side.row_draw(s: Side, mut v: ui.View<Msg>, i: u64, x: f32, y: f32, high: f32, cx: look.Ctx) {
+    let l = cx.look
+    let t = l.t
+    let r = s.rows[i]
+    let gap = l.rem * 0.5
+    let mid = high / 2.0
+    v.stack_ix(i, ui.Box { h: .Fixed(high) }) { mut v =>
+        // Before any child, so that it is about the row.
+        if r is .Status { src, .. } && s.state_of(cx.links[src].source.id) is .Failed(why) { v.tip(why) }
+        let here = v.scope_id()
+        let lit = v.is_hovered(here)
+        let chosen = r is .Relation { src, ix, .. } && s.active is .Some((on, rel)) && on == cx.links[src].source.id && rel == cx.links[src].relations[ix]
+        let waits = r is .Status { src, .. } && s.state_of(cx.links[src].source.id) is .Loading
+        let ring = s.focused && s.cursor == .Some(i)
+        let wide = s.row_wide(mut v, r, cx)
+        let pane = ui.Rect.new(-x, 0.0, wide, high)
+        let fill = if chosen { t.sidebar_accent } else if lit && !waits { t.sidebar_accent.opacity(0.5) } else { t.sidebar_accent.opacity(0.0) }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: pane, fill: look.tint(if fill.a > 0.0 { t.sidebar.under(fill) } else { fill }), radius: t.radius
+            border_w: if ring { 1.0 } else { 0.0 }, border_color: look.tint(t.ring)
+        })
+        let from = 1.0 + gap + l.rem * 1.375 * r.depth().to_f32() - x
+        let marks = s.marks(r, cx)
+        let at = from
+        for m in marks { at += gap + (if m.is_empty() { l.rem * 0.5 } else { l.sm() }) }
+        let n: u64 = 0
+        for (text, size, face, color) in s.words(r, cx) {
+            let font = ui.Font.sized(size, face)
+            let w = v.measure_text(text, font)
+            let ink = if r is .Add && lit { t.sidebar_foreground } else { color }
+            let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(at, mid - size, w + 2.0, size * 2.0), color: look.tint(ink), font })
+            if r is .Status { .. } && n == 1 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at, mid + size * 0.5, w, 1.0), fill: look.tint(ink) }) }
+            at += w + gap
+            n += 1
+        }
+        let spot = from
+        for k in 0..marks.len() {
+            let m = marks[k]
+            let size = if m.is_empty() { gap } else { l.sm() }
+            // Nothing can hang out at the left, so an icon that would goes.
+            if spot >= 0.0 {
+                put(mut v, "mark-$k", ui.Rect.new(spot, mid - size / 2.0, size, size)) { mut v =>
+                    if m.is_empty() && r is .Source { src, .. } {
+                        v.rect("dot", ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { bg: .Some(look.tint(l.dot(cx.links[src].source))), radius: size / 2.0 }) })
+                    } else if waits { ui.kit.spinner(mut v, "wait", l.rem * 0.75, look.tint(t.muted_foreground)) } else {
+                        l.icon(mut v, "icon", m, size, if m == "circle-alert" { t.danger } else { t.muted_foreground })
+                    }
+                }
+            }
+            spot += size + gap
+        }
+        if r is .Source { src, .. } && at >= 0.0 {
+            match s.state_of(cx.links[src].source.id) {
+                .Ready => {}
+                .Loading => put(mut v, "state", ui.Rect.new(at, mid - l.rem * 0.375, l.rem * 0.75, l.rem * 0.75)) { mut v => ui.kit.spinner(mut v, "wait", l.rem * 0.75, look.tint(t.muted_foreground)) }
+                .Failed(_) => put(mut v, "state", ui.Rect.new(at, mid - l.sm() / 2.0, l.sm(), l.sm())) { mut v => l.icon(mut v, "icon", "circle-alert", l.sm(), t.danger) }
+            }
+        }
+    }
+    v.cursor(.Pointer)
+    if r is .Status { src, .. } && s.state_of(cx.links[src].source.id) is .Failed(why) { v.tip(why) } else { v.describe(ui.EXPANDED, s.label(r, cx.links)) }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(.Space { m: .Side { m: .Press { row: i, clicks: clicks.to_u64() } } })
+            .Down { button: .Right, .. } => .Send(.Space { m: .Side { m: .Menu { row: i, x: e.rect.x + e.x, y: e.rect.y + e.y } } })
+            _ => .Pass
+        }
+    }
+}

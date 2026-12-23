@@ -1,83 +1,60 @@
 {
   lib,
-  rustPlatform,
-  pkg-config,
-  fontconfig,
-  freetype,
-  libxkbcommon,
-  wayland,
+  stdenv,
+  callPackage,
+  lld_22,
+  llvm_22,
+  patchelf,
   vulkan-loader,
-  libx11,
-  libxcb,
-  libxcursor,
-  libxi,
-  libxrandr,
   src,
-  # false builds only the command line and the MCP server, for servers and
-  # other machines with no display.
-  gui ? true,
+  version ? "0-unstable",
 }:
 
 let
-  # GPUI loads these with dlopen when the window opens, so they go on the
-  # binary's rpath rather than its link line. The command line and the MCP
-  # server never touch them.
-  runtimeLibs = [
-    libxkbcommon
-    wayland
-    vulkan-loader
-    libx11
-    libxcb
-    libxcursor
-    libxi
-    libxrandr
-  ];
+  toolchain = callPackage ./blood.nix { };
 in
-rustPlatform.buildRustPackage {
-  pname = if gui then "shokai" else "shokai-cli";
-  version = (lib.importTOML (src + "/Cargo.toml")).package.version;
+stdenv.mkDerivation {
+  pname = "shokai";
+  inherit src version;
 
-  inherit src;
-  cargoLock.lockFile = src + "/Cargo.lock";
+  nativeBuildInputs = [
+    toolchain.blood
+    lld_22
+    llvm_22
+    patchelf
+  ];
+  hardeningDisable = [ "all" ];
+  env.BLOOD_CC = "${toolchain.cc}/bin/clang";
 
-  nativeBuildInputs = [ pkg-config ];
-  buildInputs = lib.optionals gui (
-    [
-      fontconfig
-      freetype
-    ]
-    ++ runtimeLibs
-  );
+  buildPhase = ''
+    runHook preBuild
+    export HOME=$TMPDIR
+    bash scripts/build-release.sh shokai
+    runHook postBuild
+  '';
 
-  buildNoDefaultFeatures = !gui;
-
-  # The release profile's fat LTO and single codegen unit make the last step
-  # long and single-threaded. They pay off in a UI that redraws at frame rate,
-  # not in a command line, so that build trades them for a faster compile.
-  env = lib.optionalAttrs (!gui) {
-    CARGO_PROFILE_RELEASE_LTO = "thin";
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
-  };
-
-  # There are no tests.
-  doCheck = false;
-
-  postInstall = lib.optionalString gui ''
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 shokai $out/bin/shokai
     install -Dm644 packaging/linux/shokai.desktop $out/share/applications/shokai.desktop
     install -Dm644 packaging/linux/shokai.png $out/share/icons/hicolor/1024x1024/apps/shokai.png
+    runHook postInstall
   '';
 
-  postFixup = lib.optionalString gui ''
-    patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/shokai
+  # wgpu opens the Vulkan loader by name when the first window opens, and does not look on this
+  # binary's rpath for it. Once the binary itself needs the library, that name is already loaded.
+  postFixup = ''
+    patchelf --add-needed libvulkan.so.1 --add-rpath ${lib.makeLibraryPath [ vulkan-loader ]} $out/bin/shokai
   '';
 
-  passthru = { inherit runtimeLibs; };
+  passthru = { inherit toolchain; };
 
   meta = {
     description = "A fast, native database client with a command line and an MCP server";
     homepage = "https://github.com/vncsalencar/shokai";
     license = lib.licenses.mit;
     mainProgram = "shokai";
-    platforms = lib.platforms.linux;
+    # Blood is released for other machines too, but this has only been built on this one.
+    platforms = [ "x86_64-linux" ];
   };
 }

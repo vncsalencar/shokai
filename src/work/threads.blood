@@ -1,0 +1,373 @@
+/// The threads behind `work`: a supervisor that takes orders, and one worker per open connection.
+namespace work
+
+/// What a worker is doing, for the supervisor to choose by and for a cancel to find.
+priv struct Doing {
+    conn: u64
+    worker: u64
+    /// Jobs given to it and not finished.
+    pending: u64 = 0
+    open: bool = false
+    ticket: u64 = 0
+    canceller: Option<db.Canceller> = .None
+}
+
+priv struct Board {
+    doing: Vec<Doing> = []
+    /// Tickets called off before they began.
+    dropped: Vec<u64> = []
+    quitting: bool = false
+}
+
+priv struct Task { ticket: u64, credentials: Credentials, job: Job }
+/// A new worker on its way to its thread, which only a channel can take it to.
+priv struct Birth { id: u64, shared: bool, tasks: std.sync.Channel<Task> }
+priv struct Worker { conn: u64, id: u64, tasks: std.sync.Sink<Task> }
+
+/// How many connections a shared one may become.
+const SHARED: u64 = 3
+/// How long a shared connection nobody uses stays open.
+const IDLE_NS: u64 = 120_000_000_000
+/// Rows sent to the UI at a time.
+const BATCH: u64 = 500
+
+/// Runs `body` with a sink for orders and the channel replies come through, and the threads that
+/// turn one into the other. When it returns, statements still running are cancelled and every
+/// connection is closed.
+pub fn run<R>(body: |std.sync.Sink<Order>, std.sync.Channel<Reply>| -> R) -> R needs { base.C, base.Sys, std.tasks.Tasks } {
+    let _ = base.C.wake_fd()
+    let orders: std.sync.Channel<Order> = std.sync.Channel.new(0)
+    let replies: std.sync.Channel<Reply> = std.sync.Channel.new(0)
+    let board = std.sync.Shared.new_mutex(Board {})
+    let result = scope {
+
+        let supervisor = fork { supervise(orders, replies.sink(), board.share()) }
+        let sink = orders.sink()
+        let r = body(sink, replies)
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        std.tasks.Task.join_ok(move supervisor)
+        r
+    }
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move replies)
+    result
+}
+
+priv fn supervise(orders: std.sync.Channel<Order>, move out: std.sync.Sink<Reply>, move board: std.sync.Shared<std.sync.Mutex<Board>>) needs { base.C, base.Sys, std.tasks.Tasks } {
+    // The host's services stay on the thread that has them, so each thread brings its own.
+    let births: std.sync.Channel<Birth> = std.sync.Channel.new(0)
+    scope {
+        let workers: Vec<Worker> = Vec.new_linear()
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let next: u64 = 0
+        loop {
+            match (try orders.recv()) {
+                .Err(_) => break
+                .Ok(.Do { conn, shared, ticket, credentials, job }) => {
+                    let chosen = std.sync.Shared.with_mutex(board) { mut b => b.choose(conn, shared) }
+                    let id = chosen ?? next
+                    if chosen is .None {
+                        next += 1
+                        std.sync.Shared.with_mutex(board) { mut b => b.doing.push(Doing { conn, worker: id, pending: 1 }) }
+                        let tasks: std.sync.Channel<Task> = std.sync.Channel.new(0)
+                        workers.push_linear(Worker { conn, id, tasks: tasks.sink() })
+                        // It has no limit and nobody closes it, so it takes every one.
+                        match births.try_send(Birth { id, shared, tasks }) {
+                            .Ok(_) => {}
+                            .Err(.Full { item }) | .Err(.Closed { item }) => { let Birth { tasks, .. } = move item; std.sync.Channel.release(move tasks) }
+                        }
+                        threads.push_linear(fork {
+                            if (try births.recv()) is .Ok(b) { serve(move b, out.share(), board.share()) }
+                        })
+                    }
+                    if (workers.find_index { w => w.id == id }) is .Some(i) {
+                        let _ = workers[i].tasks.try_send(Task { ticket, credentials, job })
+                    }
+                }
+                .Ok(.CallOff { conn, ticket }) => {
+                    // Cancelling may need a connection of its own, which mustn't hold up the rest.
+
+                    threads.push_linear(fork { call_off(conn, ticket, board.share()) })
+                }
+                .Ok(.Close { conn }) => {
+                    while (workers.find_index { w => w.conn == conn }) is .Some(i) { if (try workers.remove(i)) is .Ok(w) { dismiss(move w) } }
+                }
+            }
+        }
+        // The app is closing: whatever runs is cancelled, and nothing queued begins.
+        let running = std.sync.Shared.with_mutex(board) { mut b =>
+            b.quitting = true
+            let out: Vec<db.Canceller> = []
+            for d in b.doing { if d.canceller is .Some(c) { out.push(c.clone()) } }
+            out
+        }
+        for c in running { let _ = try c.cancel() }
+        for w in move workers { dismiss(move w) }
+        for t in move threads { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move births) { move b => std.sync.Channel.release(move b.tasks) }
+    std.sync.Sink.release(move out)
+    std.sync.Shared.release_mutex(move board)
+}
+
+priv fn dismiss(move w: Worker) {
+    let Worker { tasks, .. } = move w
+    std.sync.Sink.close(tasks)
+    std.sync.Sink.release(move tasks)
+}
+
+/// The worker for a new job, counting the job as its own, or `None` to start another.
+priv fn Board.choose(mut b: Board, conn: u64, shared: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..b.doing.len() {
+        let d = b.doing[i]
+        if d.conn != conn { continue }
+        count += 1
+        let better = match best {
+            .None => true
+            .Some(j) => d.pending < b.doing[j].pending || (d.pending == b.doing[j].pending && d.open && !b.doing[j].open)
+        }
+        if better { best = .Some(i) }
+    }
+    let .Some(i) = best else { return .None }
+    if shared && b.doing[i].pending > 0 && count < SHARED { return .None }
+    b.doing[i].pending += 1
+    .Some(b.doing[i].worker)
+}
+
+priv fn call_off(conn: u64, ticket: u64, move board: std.sync.Shared<std.sync.Mutex<Board>>) needs { base.C, base.Sys } {
+    let running = std.sync.Shared.with_mutex(board) { mut b =>
+        match (b.doing.find_index { d => d.conn == conn && d.ticket == ticket }) {
+            .Some(i) => b.doing[i].canceller.clone()
+            .None => { b.dropped.push(ticket); Option.None }
+        }
+    }
+    if running is .Some(c) && (try c.cancel()) is .Err(e) { base.log(.Warn, "couldn't cancel a statement: ${e.msg}") }
+    std.sync.Shared.release_mutex(move board)
+}
+
+/// One connection's thread: opens it for the first job, and does jobs until its queue closes.
+priv fn serve(move birth: Birth, move out: std.sync.Sink<Reply>, move board: std.sync.Shared<std.sync.Mutex<Board>>) needs { base.C, base.Sys } {
+    let Birth { id, shared, tasks } = move birth
+    let conn: Option<db.Conn> = .None
+    // What it was opened with, and how long that took.
+    let made = db.ConnectParams.new(.Sqlite)
+    let took: u64 = 0
+    loop {
+        let task = match tasks.recv_timeout(if shared && conn is .Some(_) { IDLE_NS } else { 1_000_000_000_000_000 }) {
+            .Ok(t) => t
+            .Err(.Timeout) => {
+                if shared && conn is .Some(c) {
+                    c.close()
+                    conn = .None
+                    std.sync.Shared.with_mutex(board) { mut b => b.set_open(id, .None) }
+                }
+                continue
+            }
+            .Err(.Closed) => break
+        }
+        let ticket = task.ticket
+        let wanted = std.sync.Shared.with_mutex(board) { mut b => b.begin(id, ticket) }
+        let outcome: Outcome = if !wanted { .Dropped } else if alone(task.job) is .Some(done) { done } else {
+            if conn is .None {
+                match (try connect(task.credentials, mut made, mut took)) {
+                    .Ok(c) => {
+                        let canceller = c.canceller()
+                        conn = .Some(move c)
+                        std.sync.Shared.with_mutex(board) { mut b => b.set_open(id, .Some(canceller)) }
+                    }
+                    .Err(e) => {
+                        send(out, ticket, .Failed(e.msg), true)
+                        std.sync.Shared.with_mutex(board) { mut b => b.end(id) }
+                        continue
+                    }
+                }
+            }
+            let .Some(c) = std.mem.replace(mut conn, .None) else { break }
+            let done: Outcome = if task.job is .Try { .Tried { description: c.describe(), elapsed_us: took, params: made.clone() } } else {
+                match (try c.perform(task.job, ticket, out)) { .Ok(o) => o, .Err(e) => .Failed(e.msg) }
+            }
+            conn = .Some(move c)
+            done
+        }
+        std.sync.Shared.with_mutex(board) { mut b => b.end(id) }
+        send(out, ticket, outcome, true)
+    }
+    if conn is .Some(c) { c.close() }
+    std.sync.Shared.with_mutex(board) { mut b => b.doing.retain { d => d.worker != id } }
+    std.sync.Channel.release(move tasks)
+    std.sync.Sink.release(move out)
+    std.sync.Shared.release_mutex(move board)
+}
+
+/// Marks a job as running. False when it was called off, or the app is closing.
+priv fn Board.begin(mut b: Board, worker: u64, ticket: u64) -> bool {
+    if (b.dropped.find_index { t => t == ticket }) is .Some(i) { let _ = try b.dropped.remove(i); return false }
+    if b.quitting { return false }
+    if (b.doing.find_index { d => d.worker == worker }) is .Some(i) { b.doing[i].ticket = ticket }
+    true
+}
+
+priv fn Board.end(mut b: Board, worker: u64) {
+    if (b.doing.find_index { d => d.worker == worker }) is .Some(i) {
+        b.doing[i].ticket = 0
+        if b.doing[i].pending > 0 { b.doing[i].pending -= 1 }
+    }
+}
+
+priv fn Board.set_open(mut b: Board, worker: u64, canceller: Option<db.Canceller>) {
+    if (b.doing.find_index { d => d.worker == worker }) is .Some(i) {
+        b.doing[i].open = canceller is .Some(_)
+        b.doing[i].canceller = canceller.clone()
+    }
+}
+
+/// Opens a connection, and says with what and how long it took, without the time for the passwords.
+priv fn connect(c: Credentials, mut made: db.ConnectParams, mut took: u64) -> db.Conn needs { base.C, base.Sys } fails { base.Fault } {
+    let params = c.params.clone()
+    // Without the credential store it may still work: not every server asks for a password.
+    let locked: Option<str> = .None
+    if c.secrets != "" && (try store.fill_secrets(mut params, c.secrets)) is .Err(e) {
+        base.log(.Warn, e.msg)
+        locked = .Some(e.msg.clone())
+    }
+    let started = base.C.now_us()
+    match (try db.Conn.open(params)) {
+        .Ok(conn) => {
+            took = base.C.now_us() - started
+            made = params
+            conn
+        }
+        .Err(e) => fail base.Fault { msg: if locked is .Some(why) { "$why. Without it: ${e.msg}" } else { e.msg.clone() } }
+    }
+}
+
+priv fn vault(what: Vault) -> Outcome needs { base.C, base.Sys } {
+    match (try vault_do(what)) { .Ok(_) => .Kept, .Err(e) => .Failed(e.msg.clone()) }
+}
+
+priv fn vault_do(what: Vault) needs { base.C, base.Sys } fails { base.Fault } {
+    match what {
+        .Keep { put, forget } => {
+            for (name, secret) in put { store.set_password(name, secret)? }
+            for name in forget { store.delete_password(name)? }
+        }
+        .Copy { names } => for (from, to) in names {
+            if store.password(from)? is .Some(secret) { store.set_password(to, secret)? }
+        }
+    }
+}
+
+priv fn send(out: std.sync.Sink<Reply>, ticket: u64, move outcome: Outcome, last: bool) needs { base.C } {
+    let _ = out.try_send(Reply { ticket, outcome, last })
+    base.C.wake()
+}
+
+priv fn db.Conn.perform(mut c: db.Conn, move job: Job, ticket: u64, out: std.sync.Sink<Reply>) -> Outcome needs { base.C, base.Sys } fails { base.Fault } {
+    match job {
+        .Open => .Opened { description: c.describe() }
+        // `serve` answers these itself.
+        .Try | .Vault(_) => .Dropped
+        .Relations => .Relations(c.relations()?)
+        .Databases => .Databases(c.databases()?)
+        .Page { relation, page } => .Page(c.fetch_page(relation, page)?)
+        .Structure(r) => .Structure(c.structure(r)?)
+        .Definition(r) => .Definition(c.definition(r)?)
+        .Value { relation, key, column } => .Value(c.fetch_value(relation, key, column)?)
+        .Apply { relation, changes } => .Applied(c.apply_changes(relation, changes)?)
+        .Export { relation, page, format, path } => .Applied(store.export_relation(mut c, relation, page, format, path)?)
+        .ReadCsv { path, columns } => .Csv(store.CsvImport.read(path, columns)?)
+        .Import { relation, file } => .Applied(logic.import_rows(mut c, relation, file)?)
+        .Writes(text) => .Writes(c.writes(text))
+        // `alone` did these.
+        .Vault(_) | .Command(_) | .Save { .. } => .Dropped
+        .Run { text, limits } => {
+            let started = base.C.now_us()
+            let batch: Vec<db.Row> = []
+            let sent: u64 = 0
+            let size: u64 = 0
+            let truncated = false
+            let last = started
+            let result = try c.stream(text, limits.cell_bytes) { move ev =>
+                match ev {
+                    .Columns(columns) => { sent = 0; size = 0; truncated = false; batch = []; send(out, ticket, .Columns(columns), false); true }
+                    .Affected(n) => { send(out, ticket, .Affected(n), false); true }
+                    .Row(row) => {
+                        if sent >= limits.max_rows || size + row.byte_len() > limits.max_bytes { truncated = true; return false }
+                        size += row.byte_len()
+                        batch.push(row)
+                        sent += 1
+                        // The first rows go at once, and slow ones as they come.
+                        let now = base.C.now_us()
+                        if batch.len() >= BATCH || now - last > 100_000 {
+                            last = now
+                            send(out, ticket, .Rows(std.mem.replace(mut batch, [])), false)
+                        }
+                        true
+                    }
+                }
+            }
+            if batch.len() > 0 { send(out, ticket, .Rows(batch), false) }
+            result?
+            .Ran { elapsed_us: base.C.now_us() - started, truncated }
+        }
+    }
+}
+
+/// What `run` does beside its `body`, for a caller that forks it: the UI's loop can't be a `body`,
+/// since the window's service may not go into a closure that is given to something that forks.
+pub fn attend(orders: std.sync.Channel<Order>, move out: std.sync.Sink<Reply>) needs { base.C, base.Sys, std.tasks.Tasks } {
+    let board = std.sync.Shared.new_mutex(Board {})
+    supervise(orders, move out, board.share())
+    std.sync.Shared.release_mutex(move board)
+}
+
+/// Installs the `shokai` command or takes it away, which may wait for macOS's password prompt.
+priv fn command(what: Command) -> Outcome needs { base.C, base.Sys } {
+    let said: Option<str> = .None
+    let failed = false
+    match what {
+        .Find => {}
+        .Install => match (try cmd.install(true)) {
+            .Ok(done) => {
+                let text = "Installed the shokai command at ${done.path}."
+                if done.note is .Some(note) { text.push("\n$note") }
+                said = .Some(text)
+            }
+            .Err(e) => { said = .Some(e.msg.clone()); failed = true }
+        }
+        .Remove => match (try cmd.uninstall(true)) {
+            .Ok(.Some(path)) => said = .Some("Removed $path.")
+            .Ok(.None) => said = .Some("The shokai command wasn't installed.")
+            .Err(e) => { said = .Some(e.msg.clone()); failed = true }
+        }
+    }
+    if failed {
+        // The prompt was called off: there is nothing to say.
+        if said == .Some("cancelled") { said = .None; failed = false } else { said = .Some("Couldn't install the command: ${said ?? ""}") }
+    }
+    .Command { installed: cmd.installed(), said, failed }
+}
+
+priv fn export(format: store.Format, names: Vec<str>, rows: Vec<db.Row>, path: str) -> Outcome needs { base.C } {
+    match (try write_rows(format, names, rows, path)) { .Ok(n) => .Exported(n), .Err(e) => .Failed(e.msg.clone()) }
+}
+
+priv fn write_rows(format: store.Format, names: Vec<str>, rows: Vec<db.Row>, path: str) -> u64 needs { base.C } fails { base.Fault } {
+    let w = store.file_writer(format, names, .None, path)?
+    for row in rows { w.row(row)? }
+    w.finish()?
+}
+
+/// Does a job that needs no connection, or answers `None` for one that does.
+priv fn alone(job: Job) -> Option<Outcome> needs { base.C, base.Sys } {
+    match job {
+        .Vault(what) => .Some(vault(what))
+        .Command(what) => .Some(command(what))
+        .Save { format, names, rows, path } => .Some(export(format, names, rows, path))
+        _ => .None
+    }
+}

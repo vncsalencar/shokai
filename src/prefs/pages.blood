@@ -1,0 +1,194 @@
+/// What the Preferences window holds: its pages, their groups, and each setting with its bounds.
+namespace prefs
+
+/// A setting picked from a list.
+@derive(Copy, Eq)
+pub enum Pick { Mode, Light, Dark, UiFont, TableFont, CodeFont, Keys }
+/// A setting that is a number.
+@derive(Copy, Eq)
+pub enum Num { Scale, UiSize, UiLine, TableSize, TableLine, CodeSize, CodeLine, Rows, Memory, Value }
+/// A setting that is on or off.
+@derive(Copy, Eq)
+pub enum Flag { Reopen, Notebook }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Pick { p: Pick }
+    Number { n: Num }
+    Switch { f: Flag }
+    /// The rest aren't settings, and a search never finds them.
+    ThemesNote
+    Shortcuts
+    Command
+}
+
+pub struct Item { pub kind: Kind, pub title: str = "", pub about: str = "" }
+pub struct Group { pub title: str, pub about: str = "", pub items: Vec<Item> }
+/// `ix` is its place among all pages, which a search doesn't change.
+pub struct Page { pub ix: u64, pub title: str, pub groups: Vec<Group> }
+
+// ---- numbers
+
+pub const NUMS: [Num; 10] = [.Scale, .UiSize, .UiLine, .TableSize, .TableLine, .CodeSize, .CodeLine, .Rows, .Memory, .Value]
+
+@derive(Copy)
+pub struct Bounds { pub least: f64, pub most: f64, pub step: f64 }
+
+pub fn Num.bounds(n: Num) -> Bounds {
+    match n {
+        .Scale => Bounds { least: 50.0, most: 250.0, step: 10.0 }
+        .UiSize => Bounds { least: 10.0, most: 28.0, step: 1.0 }
+        .UiLine => Bounds { least: 1.0, most: 2.0, step: 0.1 }
+        .TableSize => Bounds { least: 8.0, most: 28.0, step: 1.0 }
+        .TableLine | .CodeLine => Bounds { least: 1.0, most: 2.5, step: 0.1 }
+        .CodeSize => Bounds { least: 8.0, most: 32.0, step: 1.0 }
+        .Rows => Bounds { least: 100.0, most: 10_000_000.0, step: 10_000.0 }
+        .Memory => Bounds { least: 16.0, most: 4096.0, step: 16.0 }
+        .Value => Bounds { least: 1.0, most: 16_384.0, step: 16.0 }
+    }
+}
+
+priv fn cents(x: f64) -> f64 { (x * 100.0 + 0.5).to_i64().to_f64() / 100.0 }
+pub fn Num.clamp(n: Num, x: f64) -> f64 { let b = n.bounds(); cents(std.f64.max(b.least, std.f64.min(b.most, x))) }
+
+pub fn Num.get(n: Num, s: store.Settings) -> f64 {
+    let a = s.appearance
+    cents(match n {
+        .Scale => a.ui_scale.to_f64() * 100.0
+        .UiSize => a.ui_font_size.to_f64()
+        .UiLine => a.ui_line_height.to_f64()
+        .TableSize => a.table_font_size.to_f64()
+        .TableLine => a.table_line_height.to_f64()
+        .CodeSize => a.editor_font_size.to_f64()
+        .CodeLine => a.editor_line_height.to_f64()
+        .Rows => s.results.max_rows.to_f64()
+        .Memory => s.results.max_megabytes.to_f64()
+        .Value => s.results.value_kilobytes.to_f64()
+    })
+}
+
+pub fn Num.put(n: Num, mut s: store.Settings, x: f64) {
+    match n {
+        .Scale => s.appearance.ui_scale = (x / 100.0).to_f32()
+        .UiSize => s.appearance.ui_font_size = x.to_f32()
+        .UiLine => s.appearance.ui_line_height = x.to_f32()
+        .TableSize => s.appearance.table_font_size = x.to_f32()
+        .TableLine => s.appearance.table_line_height = x.to_f32()
+        .CodeSize => s.appearance.editor_font_size = x.to_f32()
+        .CodeLine => s.appearance.editor_line_height = x.to_f32()
+        .Rows => s.results.max_rows = x.to_u32()
+        .Memory => s.results.max_megabytes = x.to_u32()
+        .Value => s.results.value_kilobytes = x.to_u32()
+    }
+}
+
+pub fn Num.ix(n: Num) -> u64 { NUMS.find_index { x => x == n } ?? 0 }
+
+/// `100000`, `1.3`: two places at most, and none that say nothing.
+pub fn written(x: f64) -> str {
+    let text = std.text.fmt_f64_fixed_ties_even(x, 2)
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 48 { end -= 1 }
+    if end > 0 && text.byte(end - 1) == 46 { end -= 1 }
+    base.part(text, 0, end)
+}
+
+// ---- the pages
+
+priv fn pick(p: Pick, title: str, about: str = "") -> Item { Item { kind: .Pick { p }, title: title.clone(), about: about.clone() } }
+priv fn number(n: Num, title: str, about: str = "") -> Item { Item { kind: .Number { n }, title: title.clone(), about: about.clone() } }
+priv fn switch(f: Flag, title: str, about: str) -> Item { Item { kind: .Switch { f }, title: title.clone(), about: about.clone() } }
+
+priv const MULTIPLE: str = "As a multiple of the font size."
+
+pub fn pages() -> Vec<Page> {
+    [
+        Page { ix: 0, title: "Theme", groups: [Group { title: "Theme", items: [
+            pick(.Mode, "Appearance", "Which of the two themes below is in use.")
+            pick(.Light, "Light theme")
+            pick(.Dark, "Dark theme")
+            Item { kind: .ThemesNote }
+        ] }] }
+        Page { ix: 1, title: "Text", groups: [
+            Group { title: "Interface", items: [
+                number(.Scale, "Scale", "Percent. Scales every text size at once; ${logic.shortcut("+")} and ${logic.shortcut("−")} do the same.")
+                pick(.UiFont, "Font")
+                number(.UiSize, "Base size", "Most text is drawn at 87% of this.")
+                number(.UiLine, "Line height", MULTIPLE)
+            ] }
+            Group { title: "Results and tables", items: [
+                pick(.TableFont, "Font")
+                number(.TableSize, "Size")
+                number(.TableLine, "Row height", "$MULTIPLE Rows snap to the nearest of four heights.")
+            ] }
+            Group { title: "SQL editor", items: [
+                pick(.Keys, "Keys", "Vim and Helix start in normal mode and Esc leaves insert mode. Applies to query tabs and notebook cells.")
+                pick(.CodeFont, "Font")
+                number(.CodeSize, "Size")
+                number(.CodeLine, "Line height")
+            ] }
+        ] }
+        Page { ix: 2, title: "Queries", groups: [
+            Group { title: "Query results", items: [
+                number(.Rows, "Rows kept per result", "A query can return any number of rows; past this many the rest aren't fetched, and the result says so.")
+                number(.Memory, "Memory per result (MB)", "Rows of long values fill this before the row limit; a result stops here too.")
+                number(.Value, "Longest value shown (KB)", "Longer values are cut in the grid. In a table tab, copying or editing one fetches the whole value first.")
+            ] }
+            Group { title: "Startup", items: [
+                switch(.Reopen, "Reopen the last project or connection", "What was open when the app quit opens again, connecting in the background. Closing it with Close project or Disconnect starts at the connections screen next time.")
+            ] }
+            Group { title: "Notebook", items: [
+                switch(.Notebook, "Open the notebook when connecting", "The notebook runs SQL in cells, keeps every result, and can diff a cell's runs. It is always one click away in the tab bar.")
+            ] }
+        ] }
+        Page { ix: 3, title: "Keyboard", groups: [Group { title: "Shortcuts", about: "Not configurable yet.", items: [Item { kind: .Shortcuts }] }] }
+        Page { ix: 4, title: "Command line", groups: [Group {
+            title: "The shokai command"
+            about: "Use your saved connections from a terminal, in scripts, and from AI assistants over MCP. It shares this app's connections, projects and passwords."
+            items: [Item { kind: .Command }]
+        }] }
+    ]
+}
+
+/// The settings whose title or description has `text` in it, whatever the case, on their pages.
+pub fn found(text: str) -> Vec<Page> {
+    let want = std.text.lower(std.text.trim(text))
+    if want == "" { return pages() }
+    let out: Vec<Page> = []
+    for p in pages() {
+        let groups: Vec<Group> = []
+        for g in p.groups {
+            let items = [i.clone() for i in g.items if i.title != "" && (std.text.lower(i.title).contains(want) || std.text.lower(i.about).contains(want))]
+            if !items.is_empty() { groups.push(Group { title: g.title.clone(), about: g.about.clone(), items }) }
+        }
+        if !groups.is_empty() { out.push(Page { ix: p.ix, title: p.title.clone(), groups }) }
+    }
+    out
+}
+
+/// The shortcuts and what they do.
+pub fn shortcuts() -> Vec<(str, str)> {
+    let mac = std.os.target() is .MacOs
+    [
+        (logic.shortcut("P"), "Go to an open tab, a table or a command")
+        (logic.shortcut("T"), "New query tab")
+        (logic.shortcut("O"), "Open .sql files")
+        (logic.shortcut("Y"), "Search the query history")
+        (logic.shortcut("F"), "Filter a table's rows")
+        (logic.shortcut("W"), "Close the tab")
+        (if mac { "⌃Tab / ⌃⇧Tab, ⌘⇧] / ⌘⇧[" } else { "Ctrl+Tab / Ctrl+Shift+Tab" }, "Next / previous tab")
+        (logic.shortcut("⇧N"), "Open the notebook")
+        (logic.shortcut("B"), "Show or hide the tables")
+        (logic.shortcut("R"), "Reload the tables")
+        (logic.shortcut("↵"), "Run the query, or the selection; in a notebook, the focused cell in place")
+        (if mac { "⇧↵ / ⌥↵" } else { "Shift+Enter / Alt+Enter" }, "In a notebook: run the cell and move on / run it and insert a cell below")
+        (if mac { "⌘⌥N" } else { "Ctrl+Alt+N" }, "New notebook")
+        (logic.shortcut("S"), "Commit pending edits; in a query tab, save its file")
+        ("Enter / Tab / Esc", "Edit a cell / commit and move right / cancel")
+        (logic.shortcut(","), "Preferences")
+        (":", "With Vim or Helix keys: :w saves, :q closes the tab, :wq both, :run, :N, :s/old/new/g")
+        ("Esc", "Normal mode in an editor, with Vim or Helix keys on")
+        ("${logic.shortcut("+")}  ${logic.shortcut("−")}  ${logic.shortcut("0")}", "UI scale up, down, reset")
+        ("Drag a tab", "Reorder it, or drop it on an edge to split the view")
+    ]
+}

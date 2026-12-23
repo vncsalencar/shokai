@@ -1,0 +1,920 @@
+/// A tab showing one table or view, from `workspace/table_tab.rs`: its rows, which can be edited,
+/// its structure, definition and diagram. This is everything the tab decides; what it can't do
+/// itself (run something on the connection, copy, ask, move the focus) it leaves in `effects`,
+/// which the screen takes with `take_effects` after each call and carries out in order. What
+/// comes back is handed in with the function named beside each effect.
+namespace logic
+
+@derive(Copy, Eq)
+pub enum TableView { Data, Structure, Definition, Diagram }
+
+pub fn TableView.label(v: TableView) -> str {
+    match v { .Data => "Data", .Structure => "Structure", .Definition => "Definition", .Diagram => "Diagram" }
+}
+
+pub enum StructureState { NotLoaded, Loading, Loaded(db.TableStructure), Failed(str) }
+
+pub enum DefinitionState {
+    NotLoaded
+    Loading
+    /// Shown in a read-only editor, so the text can be selected and searched.
+    Loaded(str)
+    Failed(str)
+}
+
+/// What a cut value is fetched whole for.
+@derive(Copy, Eq)
+pub enum WholeUse {
+    /// The editor in the cell.
+    Edit
+    /// The value panel, whose editor takes the focus if `focus`.
+    Panel { focus: bool }
+    Copy
+}
+
+/// A cut value to fetch with `db.Conn.fetch_value`.
+@derive(Eq)
+pub struct WholeJob {
+    pub row: u64
+    pub col: u64
+    pub key: Vec<db.ColumnValue>
+    pub column: str
+    pub use_for: WholeUse
+    /// The rows it was asked for; rows loaded again aren't the same ones.
+    pub generation: u64
+}
+
+@derive(Copy, Eq)
+pub enum TabConfirmed { Commit, Import }
+
+pub enum TabEffect {
+    /// `Conn.fetch_page`, then `page_arrived` or `page_failed`. Calls off a page still running.
+    LoadPage(PageJob)
+    /// `Conn.structure`, then `structure_loaded` or `structure_failed`.
+    LoadStructure
+    /// `Conn.definition`, then `definition_loaded` or `definition_failed`.
+    LoadDefinition
+    /// Make the diagram of the table and those either side of its foreign keys.
+    OpenDiagram
+    /// `Conn.fetch_value`, then `whole_arrived` or `whole_failed`.
+    FetchWhole(WholeJob)
+    /// `Conn.apply_changes`, then `commit_done` or `commit_failed`.
+    Apply(Vec<db.RowChange>)
+    /// Ask, and call `confirmed` if the user agrees.
+    Ask { question: Confirmation, then: TabConfirmed }
+    /// Ask where to save, then `export_started`, `export_relation`, and `export_done` or
+    /// `export_failed`.
+    PickExport { name: str, format: store.Format, request: db.PageRequest }
+    /// Ask for a CSV file, `store.CsvImport.read` it with these columns, then `import_read` or
+    /// `import_failed`.
+    PickImport { columns: Vec<str> }
+    /// `import_rows`, then `import_done` or `import_failed`.
+    Import(store.CsvImport)
+    /// `remember_key` for this table.
+    RememberKey(Vec<str>)
+    Copy(str)
+    /// A notification.
+    Notify(str)
+    /// After `FLASH_MS`, call `flash_done` with this count.
+    FlashLater(u64)
+    ScrollTo(u64)
+    FocusGrid
+    /// Focus the input in the edited cell and select its text.
+    FocusCellEditor
+    /// Focus the value panel's editor.
+    FocusPanel
+    /// Focus what `filter_bar.focus` says.
+    FocusFilter
+    /// Store `value_panel.open` in the settings, which opens or closes it in every tab.
+    SavePanelOpen(bool)
+    /// The tab stopped being a preview.
+    Pinned
+    /// Open SQL in a query tab of its own.
+    OpenQuery(str)
+    /// Open another table at the rows a foreign key points to.
+    OpenReference { relation: db.Relation, filters: Vec<db.Filter> }
+}
+
+/// Where a cell's foreign key points.
+@derive(Eq)
+pub struct RowReference { pub label: str, pub relation: db.Relation, pub filters: Vec<db.Filter> }
+
+pub struct TableTab {
+    pub relation: db.Relation
+    /// The connection the table is on.
+    pub source: Source
+    pub grid: Grid
+    pub view: TableView = .Data
+    pub structure: StructureState = .NotLoaded
+    pub definition: DefinitionState = .NotLoaded
+    pub has_diagram: bool = false
+    pub committing: bool = false
+    /// What a long export or import is doing, for the status bar.
+    pub busy: Option<str> = .None
+    pub filter_bar: FilterBar
+    pub show_filters: bool = false
+    pub panel: ValuePanel = ValuePanel {}
+    /// The settings' `value_panel.open` and `value_panel.mode`; the screen keeps them current.
+    pub panel_open: bool = false
+    pub panel_mode: str = "value"
+    /// The value panel opened for an edit while it was closed, to close again once that is done.
+    pub panel_for_edit: bool = false
+    /// The selected cell: row, column. The screen sets it on a click or an arrow key.
+    pub selected: Option<(u64, u64)> = .None
+    /// The changes the pending bar last counted, shown while it slides away.
+    pub pending_shown: u64 = 0
+    /// Opened by a single click: the next single click replaces it, unless something in it has
+    /// changed by then.
+    pub preview: bool
+    pub effects: Vec<TabEffect> = []
+    /// The grid's generation the value panel's cell came from.
+    priv panel_generation: u64 = 0
+    /// Cells changed so far, to tell one flash from the next.
+    priv flashes: u64 = 0
+    /// Rows waiting for the user to confirm their import.
+    priv importing: Option<store.CsvImport> = .None
+}
+
+/// Opens the tab. The first page loads right away. A table's structure loads alongside it, for
+/// the key that allows edits and orders the pages; views are read-only, so theirs waits until it
+/// is shown.
+pub fn TableTab.new(relation: db.Relation, source: Source, preview: bool, cell_bytes: u64, char_width: f32) -> TableTab {
+    let grid = Grid { cell_bytes, char_width, read_only: source.safety is .ReadOnly, ..Grid.new(relation) }
+    let t = TableTab { relation: relation.clone(), source: source.clone(), grid, filter_bar: FilterBar.new(source.kind), preview }
+    t.load_first()
+    if relation.kind is .Table { t.load_structure() }
+    t
+}
+
+/// What the window's saved layout keeps of a tab, so it comes back after a restart.
+@derive(Eq, std.Json)
+pub struct TableTabInfo {
+    pub schema: Option<str> = .None
+    pub name: str = ""
+    pub view: bool = false
+    pub preview: bool = false
+    pub connection: str = ""
+}
+
+pub fn TableTab.info(t: TableTab) -> TableTabInfo {
+    TableTabInfo { schema: t.relation.schema.clone(), name: t.relation.name.clone(), view: t.relation.kind is .View, preview: t.preview, connection: t.source.id.clone() }
+}
+
+/// The table to open again; `TableTab.new` takes it with the saved `preview`.
+pub fn TableTabInfo.relation(i: TableTabInfo) -> db.Relation {
+    db.Relation { schema: i.schema.clone(), name: i.name.clone(), kind: if i.view { .View } else { .Table } }
+}
+
+pub fn TableTab.take_effects(mut t: TableTab) -> Vec<TabEffect> { std.mem.take(mut t.effects) }
+
+pub fn TableTab.title(t: TableTab) -> str { t.relation.display_name() }
+
+pub fn TableTab.change_count(t: TableTab) -> u64 { t.grid.rows.change_count() }
+
+/// Pending edits keep the tab open; the pending bar says so.
+pub fn TableTab.closable(t: TableTab) -> bool { t.change_count() == 0 }
+
+/// Keeps the tab: it stops being the preview that the next click replaces.
+pub fn TableTab.pin(mut t: TableTab) {
+    if !t.preview { return }
+    t.preview = false
+    t.effects.push(.Pinned)
+}
+
+priv fn TableTab.load_first(mut t: TableTab) {
+    let job = t.grid.reload()
+    t.effects.push(.LoadPage(job))
+}
+
+/// Whether there is something that a reload would lose, which it then says.
+priv fn TableTab.held_back(mut t: TableTab, doing: str) -> bool {
+    if t.change_count() == 0 { return false }
+    t.set_error("Commit or discard your changes before $doing.")
+    true
+}
+
+pub fn TableTab.set_error(mut t: TableTab, why: str) { t.grid.error = .Some(why.clone()) }
+
+pub fn TableTab.reload(mut t: TableTab) { if !t.held_back("reloading") { t.load_first() } }
+
+/// The view nears the last row.
+pub fn TableTab.load_more(mut t: TableTab) {
+    let job = t.grid.next_page()
+    if move job is .Some(next) { t.effects.push(.LoadPage(next)) }
+}
+
+pub fn TableTab.page_arrived(mut t: TableTab, job: PageJob, move page: db.QueryResult) {
+    if !t.grid.page_arrived(job, page) { return }
+    // The filter bar offers the columns the first page brought.
+    if t.grid.names.len() > 0 { t.filter_bar.columns = t.grid.names.clone() }
+}
+
+pub fn TableTab.page_failed(mut t: TableTab, job: PageJob, why: str) { let _ = t.grid.page_failed(job, why) }
+
+/// Sorts by a column whose header was clicked.
+pub fn TableTab.sort_clicked(mut t: TableTab, col: u64) {
+    if col >= t.grid.names.len() { return }
+    let job = t.grid.sort(col, t.grid.sort_of(col).next())
+    if move job is .Some(first) { t.effects.push(.LoadPage(first)) }
+}
+
+// ----- views -----
+
+pub fn TableTab.set_view(mut t: TableTab, view: TableView) {
+    t.view = view
+    match view {
+        .Structure => t.load_structure()
+        .Definition => if t.definition is .NotLoaded {
+            t.definition = .Loading
+            t.effects.push(.LoadDefinition)
+        }
+        .Diagram => if !t.has_diagram {
+            t.has_diagram = true
+            t.effects.push(.OpenDiagram)
+        }
+        .Data => {}
+    }
+}
+
+/// The views the switch offers.
+pub fn TableTab.views(t: TableTab) -> Vec<TableView> {
+    let out: Vec<TableView> = [.Data, .Structure, .Definition]
+    if t.relation.kind is .Table && t.source.kind.is_sql() { out.push(.Diagram) }
+    out
+}
+
+priv fn TableTab.load_structure(mut t: TableTab) {
+    if !(t.structure is .NotLoaded) { return }
+    t.structure = .Loading
+    t.effects.push(.LoadStructure)
+}
+
+/// The structure is in. `chosen` is `chosen_key` for this table.
+pub fn TableTab.structure_loaded(mut t: TableTab, move structure: db.TableStructure, chosen: Option<Vec<str>>) {
+    if t.relation.kind is .Table { t.set_row_key(find_row_key(t.source.kind, structure, chosen)) }
+    t.structure = .Loaded(structure)
+}
+
+pub fn TableTab.structure_failed(mut t: TableTab, why: str) { t.structure = .Failed(why.clone()) }
+pub fn TableTab.definition_loaded(mut t: TableTab, text: str) { t.definition = .Loaded(text.clone()) }
+pub fn TableTab.definition_failed(mut t: TableTab, why: str) { t.definition = .Failed(why.clone()) }
+
+/// The highlighter for the definition.
+pub fn TableTab.definition_language(t: TableTab) -> str { if t.source.kind.is_sql() { "sql" } else { "json" } }
+
+/// Opens the definition in a query tab, to change and run.
+pub fn TableTab.edit_definition(mut t: TableTab) {
+    let text = match t.definition { .Loaded(text) => text.clone(), _ => return }
+    t.effects.push(.OpenQuery(text))
+}
+
+// ----- how rows are found -----
+
+/// Whether the engine can edit a table that has no key of its own, by a row id or every column,
+/// so the user may choose key columns instead.
+pub fn keyless_edits(kind: db.DriverKind) -> bool {
+    let info = kind.info()
+    info.row_id is .Some(_) || info.edit_by_all_columns
+}
+
+/// How a table's rows are found for edits: by its own key, by columns the user chose for it, by
+/// the engine's row id, or by every column, in that order of preference.
+pub fn find_row_key(kind: db.DriverKind, structure: db.TableStructure, chosen: Option<Vec<str>>) -> Option<db.RowKey> {
+    if structure.row_key() is .Some(key) { return .Some(key.clone()) }
+    if chosen is .Some(columns) && columns.len() > 0 && keyless_edits(kind) { return .Some(.Chosen(columns.clone())) }
+    let info = kind.info()
+    if info.row_id is .Some(id) {
+        // A real column by the id's name would hide it.
+        let hidden = structure.columns.any { c => base.same_ignoring_case(c.name, id) }
+        if !hidden { return .Some(.RowId(id.clone())) }
+    }
+    if info.edit_by_all_columns { .Some(.AllColumns) } else { .None }
+}
+
+/// Uses a way of finding rows. Pages follow it, and a row id has to be loaded with them, so what
+/// is loaded is fetched again when it matters.
+priv fn TableTab.set_row_key(mut t: TableTab, move key: Option<db.RowKey>) {
+    let needs_ids = key is .Some(.RowId(_))
+    t.grid.row_key = key
+    if needs_ids || t.grid.has_more || t.grid.loading { t.load_first() }
+}
+
+/// Makes a column part of the key the user chose for this table, or takes it out; with none left,
+/// the table goes back to its default.
+pub fn TableTab.toggle_key_column(mut t: TableTab, column: str) {
+    let columns = t.chosen_columns()
+    match (columns.find_index { c => c == column }) {
+        .Some(i) => { let _ = columns.try_remove(i) }
+        .None => columns.push(column.clone())
+    }
+    t.choose_key(columns)
+}
+
+priv fn TableTab.chosen_columns(t: TableTab) -> Vec<str> {
+    match t.grid.row_key { .Some(.Chosen(columns)) => columns.clone(), _ => [] }
+}
+
+/// Remembers key columns for this table, or forgets them with none, and finds rows by what that
+/// leaves.
+pub fn TableTab.choose_key(mut t: TableTab, columns: Vec<str>) {
+    if t.held_back("changing the key") { return }
+    t.effects.push(.RememberKey(columns.clone()))
+    let key: Option<db.RowKey> = match t.structure {
+        .Loaded(structure) => find_row_key(t.source.kind, structure, .Some(columns.clone()))
+        _ => return
+    }
+    t.set_row_key(key)
+}
+
+/// The toolbar's say in how rows of a table without a key are found, with a menu of the columns.
+@derive(Eq)
+pub struct KeyPicker {
+    pub label: str
+    pub tooltip: str
+    /// The columns ticked in the menu; with any, the menu also offers `KEY_MENU_CLEAR`.
+    pub chosen: Vec<str>
+}
+
+pub const KEY_MENU_TITLE: str = "Find rows by these columns"
+pub const KEY_MENU_CLEAR: str = "Clear the chosen key"
+
+/// The key picker, for a table that has no key of its own and may be edited.
+pub fn TableTab.key_picker(t: TableTab) -> Option<KeyPicker> {
+    if !(t.relation.kind is .Table) || !(t.view is .Data) || t.source.safety is .ReadOnly || !keyless_edits(t.source.kind) { return .None }
+    let .Some(key) = t.grid.row_key else { return .None }
+    let chosen = t.chosen_columns()
+    match key {
+        .Chosen(columns) => .Some(KeyPicker { label: "Key: ${std.text.join(columns, ", ")}", tooltip: "Rows are found by the columns you chose. A commit that finds more than one row is undone.", chosen })
+        .RowId(id) => .Some(KeyPicker { label: "Rows found by $id", tooltip: "No primary key, so rows are found by the database's own row id and checked against their values. Choose key columns instead if you prefer.", chosen })
+        .AllColumns => .Some(KeyPicker { label: "Rows found by all columns", tooltip: "No primary key, so rows are found by every column that can be compared, and one of identical rows is changed. Rows that can't be told apart are refused; choose key columns to tell them apart.", chosen })
+        .Primary(_) | .Unique { .. } => .None
+    }
+}
+
+/// The unique index rows are found by, for a table without a primary key.
+pub fn TableTab.unique_key(t: TableTab) -> Option<str> {
+    if !(t.view is .Data) { return .None }
+    match t.grid.row_key { .Some(.Unique { index, .. }) => .Some(index.clone()), _ => .None }
+}
+
+pub fn unique_key_tooltip(index: str) -> str { "No primary key; rows are found by the unique index $index" }
+
+/// Why nothing here can be edited, beside a lock.
+pub fn TableTab.read_only_reason(t: TableTab) -> Option<str> {
+    if t.source.safety is .ReadOnly { return .Some("Read-only connection") }
+    if t.relation.kind is .View { return .Some("Views are read-only") }
+    if t.relation.kind is .Table && t.grid.row_key is .None && t.structure is .Loaded(_) { return .Some("Read-only: no key") }
+    .None
+}
+
+/// Whether the toolbar has Filter, Export and the value panel's button.
+pub fn TableTab.shows_row_tools(t: TableTab) -> bool { t.view is .Data && t.relation.kind.has_rows() }
+/// Whether the toolbar has Import CSV and Add row.
+pub fn TableTab.shows_edit_tools(t: TableTab) -> bool { t.view is .Data && t.grid.is_editable() }
+
+// ----- filters -----
+
+/// The Filter button and its shortcut: shows the bar, and hides it when nothing applies.
+pub fn TableTab.toggle_filters(mut t: TableTab) {
+    if t.show_filters && !t.filter_bar.is_active() {
+        t.show_filters = false
+        t.effects.push(.FocusGrid)
+        return
+    }
+    t.show_filters = true
+    t.view = .Data
+    t.filter_bar.open()
+    t.effects.push(.FocusFilter)
+}
+
+/// What `filter_bar` answered to a change.
+pub fn TableTab.on_filter_event(mut t: TableTab, move e: FilterEvent) {
+    match move e {
+        .Close => t.show_filters = false
+        .Apply { filters, condition } => {
+            if t.held_back("filtering") { return }
+            t.grid.filters = filters
+            t.grid.condition = condition
+            t.load_first()
+            t.pin()
+        }
+    }
+}
+
+/// Opens the tab already filtered: a foreign key's target rows.
+pub fn TableTab.show_filtered(mut t: TableTab, filters: Vec<db.Filter>) {
+    t.show_filters = true
+    t.view = .Data
+    let e = t.filter_bar.set_and_apply(filters)
+    t.effects.push(.FocusFilter)
+    t.on_filter_event(e)
+}
+
+/// "Filter by this value", or with `keep` false "Filter out this value".
+pub fn TableTab.filter_cell(mut t: TableTab, row: u64, col: u64, keep: bool) {
+    if !t.grid.has_cell(row, col) { return }
+    let value = t.grid.rows.rows[row].value(col)
+    let op: db.FilterOp = match value { .None => if keep { .IsNull } else { .IsNotNull }, .Some(_) => if keep { .Eq } else { .Ne } }
+    t.show_filters = true
+    t.filter_bar.add(.Some(t.grid.names[col].clone()), op, value ?? "")
+    let e = t.filter_bar.apply()
+    t.effects.push(.FocusFilter)
+    t.on_filter_event(e)
+}
+
+/// The table a cell's foreign key points to, and the filters that find the row it points at.
+pub fn TableTab.reference_at(t: TableTab, row: u64, col: u64) -> Option<RowReference> {
+    if !t.grid.has_cell(row, col) { return .None }
+    let .Loaded(structure) = t.structure else { return .None }
+    let i = structure.foreign_keys.find_index { k => k.columns.contains(t.grid.names[col]) }?
+    let key = structure.foreign_keys[i].clone()
+    let filters: Vec<db.Filter> = []
+    for n in 0..key.columns.len() {
+        // SQLite may leave the referenced column unnamed: the target's primary key, which isn't
+        // known here.
+        if n >= key.ref_columns.len() { break }
+        if key.ref_columns[n] == "" { return .None }
+        let from = t.grid.names.find_index { name => name == key.columns[n] }?
+        let value = t.grid.rows.rows[row].value(from)
+        filters.push(db.Filter { column: key.ref_columns[n].clone(), op: if value is .None { .IsNull } else { .Eq }, value: value ?? "" })
+    }
+    let target = key.target()
+    // A reference to a table in the same schema names it plainly.
+    if target.schema is .None { target.schema = t.relation.schema.clone() }
+    .Some(RowReference { label: target.display_name(), relation: target, filters })
+}
+
+// ----- the value panel -----
+
+/// Whether the value panel is showing: kept open, or open for an edit.
+pub fn TableTab.panel_visible(t: TableTab) -> bool { t.panel_for_edit || t.panel_open }
+
+/// A cell as the value panel shows it.
+pub fn TableTab.panel_cell(t: TableTab, row: u64, col: u64) -> Option<ValueCell> {
+    if !t.grid.has_cell(row, col) { return .None }
+    let name = t.grid.names[col].clone()
+    let data_type: Option<str> = match t.structure {
+        .Loaded(s) => match (s.columns.find_index { c => c.name == name }) { .Some(i) => .Some(s.columns[i].data_type.clone()), .None => .None }
+        _ => .None
+    }
+    let deleted = t.grid.rows.rows[row].deleted
+    .Some(ValueCell {
+        row
+        col
+        column: name
+        data_type
+        value: t.grid.rows.rows[row].value(col)
+        cut: t.grid.rows.rows[row].is_cut(col)
+        loadable: t.grid.row_key is .Some(_)
+        editable: !deleted && t.grid.is_editable()
+        edited: t.grid.rows.rows[row].is_edited(col)
+    })
+}
+
+/// A row as the value panel shows it in Row mode, edits included.
+pub fn TableTab.panel_row(t: TableTab, row: u64, col: u64) -> Option<ValueRow> {
+    if row >= t.grid.rows.len() { return .None }
+    let cells: Vec<ValueCell> = []
+    for i in 0..t.grid.names.len() { cells.push(t.panel_cell(row, i)?) }
+    .Some(ValueRow { row, col, cells, deleted: t.grid.rows.rows[row].deleted })
+}
+
+/// Keeps the value panel on the selected cell, or its row in Row mode. Call it after the grid,
+/// the selection or the settings changed. Rows loaded again aren't the rows anything typed in the
+/// panel was for, so that is dropped.
+pub fn TableTab.sync_panel(mut t: TableTab) {
+    if t.grid.generation != t.panel_generation {
+        t.panel_generation = t.grid.generation
+        t.panel.rows_moved { _ => .None }
+    }
+    if !t.panel_visible() { return }
+    if t.panel.wants_row(t.panel_mode) {
+        let row: Option<ValueRow> = match t.selected { .Some(at) => t.panel_row(at.0, at.1), .None => .None }
+        let _ = t.panel.show_row(row)
+    } else {
+        let cell: Option<ValueCell> = match t.selected { .Some(at) => t.panel_cell(at.0, at.1), .None => .None }
+        t.panel.show(cell)
+    }
+}
+
+/// The value panel's button and shortcut. `focused` is whether its editor has the focus.
+pub fn TableTab.toggle_panel(mut t: TableTab, focused: bool) {
+    let open = !t.panel_visible()
+    if !open && focused { t.effects.push(.FocusGrid) }
+    t.panel_for_edit = false
+    t.save_panel_open(open)
+}
+
+priv fn TableTab.save_panel_open(mut t: TableTab, open: bool) {
+    t.panel_open = open
+    t.effects.push(.SavePanelOpen(open))
+}
+
+/// Opens the value panel on a cell, to edit it when it can be edited and to read it otherwise. A
+/// value cut short shows what there is while the rest loads.
+pub fn TableTab.edit_in_panel(mut t: TableTab, row: u64, col: u64) {
+    t.commit_edit()
+    let .Some(cell) = t.panel_cell(row, col) else { return }
+    if !t.panel_visible() { t.panel_for_edit = true }
+    let fetch = cell.cut && cell.loadable && cell.editable && !t.panel.has_whole(row, col)
+    t.panel.edit(cell)
+    t.effects.push(.FocusPanel)
+    if fetch { t.fetch_whole(row, col, .Panel { focus: true }) }
+}
+
+/// What `panel` asked for.
+pub fn TableTab.on_panel_event(mut t: TableTab, e: ValuePanelEvent) {
+    match e {
+        .Apply(edit) => {
+            if edit.row < t.grid.rows.len() { t.set_value(edit.row, edit.col, edit.value) }
+            t.finish_panel_edit()
+        }
+        .Done => t.finish_panel_edit()
+        .LoadWhole { row, col } => t.fetch_whole(row, col, .Panel { focus: false })
+        .Close => {
+            t.panel_for_edit = false
+            t.save_panel_open(false)
+            t.effects.push(.FocusGrid)
+        }
+        .Select { row, col } => t.selected = .Some((row, col))
+        .Open { row, col } => t.edit_in_panel(row, col)
+        .Resync => t.sync_panel()
+    }
+}
+
+/// Back to the grid from the value panel, which closes again if it was only open for the edit.
+priv fn TableTab.finish_panel_edit(mut t: TableTab) {
+    t.panel_for_edit = false
+    t.effects.push(.FocusGrid)
+}
+
+/// Asks for a cut value whole, by the row's key.
+priv fn TableTab.fetch_whole(mut t: TableTab, row: u64, col: u64, use_for: WholeUse) {
+    if !t.grid.has_cell(row, col) { return }
+    let .Some(key) = t.grid.row_key.clone() else {
+        t.set_error("This value was cut short, and without a key the whole of it can't be found.")
+        return
+    }
+    match (try t.grid.rows.key_of(row, t.grid.names, key)) {
+        .Ok(found) => {
+            let values = found.clone()
+            // The id alone finds it; the other values only guard edits.
+            if key is .RowId(_) { values.truncate(1) }
+            t.effects.push(.FetchWhole(WholeJob { row, col, key: values, column: t.grid.names[col].clone(), use_for, generation: t.grid.generation }))
+        }
+        .Err(e) => t.set_error(e.msg)
+    }
+}
+
+pub fn TableTab.whole_arrived(mut t: TableTab, job: WholeJob, value: Option<str>) {
+    if job.use_for is .Copy { t.effects.push(.Copy(value.clone() ?? "NULL")); return }
+    if job.generation != t.grid.generation { return }
+    if job.use_for is .Panel { focus } {
+        let .Some(cell) = t.panel_cell(job.row, job.col) else { return }
+        if t.panel.show_whole(cell, value.clone(), focus) { t.effects.push(.FocusPanel) }
+    } else {
+        t.open_editor(job.row, job.col, value)
+    }
+}
+
+pub fn TableTab.whole_failed(mut t: TableTab, why: str) { t.set_error(why) }
+
+// ----- editing -----
+
+/// Double-click or Enter on a cell. JSON doesn't fit on one line in a cell; it is edited in the
+/// panel, or read there when it can't be edited. A value cut short is fetched whole first, so the
+/// edit starts from all of it.
+pub fn TableTab.start_edit(mut t: TableTab, row: u64, col: u64) {
+    let .Some(cell) = t.panel_cell(row, col) else { return }
+    if cell.is_json() { t.edit_in_panel(row, col); return }
+    if !cell.editable { return }
+    if cell.cut { t.fetch_whole(row, col, .Edit) } else { t.open_editor(row, col, cell.value) }
+}
+
+priv fn TableTab.open_editor(mut t: TableTab, row: u64, col: u64, value: Option<str>) {
+    t.commit_edit()
+    if !t.grid.has_cell(row, col) { return }
+    t.grid.editing = .Some(CellEdit { row, col, text: value.clone() ?? "", was_null: value is .None })
+    t.effects.push(.FocusCellEditor)
+}
+
+/// The text of the open cell editor changed.
+pub fn TableTab.type_edit(mut t: TableTab, text: str) {
+    let .Some(edit) = t.grid.editing.clone() else { return }
+    t.grid.editing = .Some(CellEdit { text: text.clone(), ..edit })
+}
+
+/// Keeps what was typed in the open cell editor as a pending edit: when it loses the focus.
+pub fn TableTab.commit_edit(mut t: TableTab) {
+    let .Some(edit) = t.grid.take_edit() else { return }
+    t.set_value(edit.row, edit.col, .Some(edit.text.clone()))
+}
+
+/// Enter in the cell editor.
+pub fn TableTab.finish_edit(mut t: TableTab) {
+    t.commit_edit()
+    t.effects.push(.FocusGrid)
+}
+
+/// Escape in the cell editor.
+pub fn TableTab.cancel_edit(mut t: TableTab) {
+    t.grid.editing = .None
+    t.effects.push(.FocusGrid)
+}
+
+/// Tab in the cell editor: keeps the edit and selects the next cell of the row.
+pub fn TableTab.commit_edit_and_move(mut t: TableTab) {
+    let .Some(edit) = t.grid.editing.clone() else { return }
+    t.finish_edit()
+    if edit.col + 1 < t.grid.names.len() { t.selected = .Some((edit.row, edit.col + 1)) }
+}
+
+/// Stores a value as a pending edit, and lights the cell up for a moment.
+pub fn TableTab.set_value(mut t: TableTab, row: u64, col: u64, value: Option<str>) {
+    if !t.grid.has_cell(row, col) { return }
+    t.flashes += 1
+    t.grid.rows.set(row, col, value)
+    t.grid.flash = .Some(CellFlash { row, col, count: t.flashes })
+    t.effects.push(.FlashLater(t.flashes))
+    t.pin()
+}
+
+/// The flash has played, so a cell scrolled away and back doesn't light up again.
+pub fn TableTab.flash_done(mut t: TableTab, count: u64) {
+    if t.grid.flash is .Some(f) && f.count == count { t.grid.flash = .None }
+}
+
+/// Marks a row to be deleted, or brings it back.
+pub fn TableTab.toggle_delete(mut t: TableTab, row: u64) {
+    if row >= t.grid.rows.len() { return }
+    t.grid.editing = .None
+    if t.grid.rows.toggle_delete(row) {
+        // An added row is dropped, not marked, and the rows after it move up.
+        t.panel.rows_moved { r => if r < row { .Some(r) } else if r == row { .None } else { .Some(r - 1) } }
+    }
+    t.pin()
+}
+
+pub fn TableTab.duplicate_row(mut t: TableTab, row: u64) {
+    if row >= t.grid.rows.len() { return }
+    let copy = t.grid.rows.duplicate(row, t.grid.generated_columns())
+    t.effects.push(.ScrollTo(copy))
+    t.pin()
+}
+
+/// Adds a row and starts typing in its first column that isn't generated by the key.
+pub fn TableTab.add_row(mut t: TableTab) {
+    let row = t.grid.rows.add()
+    t.effects.push(.ScrollTo(row))
+    t.pin()
+    let key = t.grid.generated_columns()
+    for col in 0..t.grid.names.len() { if !key.contains(col) { t.start_edit(row, col); return } }
+    if t.grid.names.len() > 0 { t.start_edit(row, 0) }
+}
+
+/// Undoes every pending edit. Anything typed in the panel goes with the rest.
+pub fn TableTab.discard(mut t: TableTab) {
+    t.grid.editing = .None
+    t.grid.error = .None
+    t.grid.rows.discard()
+    t.panel.rows_moved { _ => .None }
+}
+
+/// What a choice in a cell's menu (`grid_menu`) does.
+pub fn TableTab.run_action(mut t: TableTab, action: GridAction, row: u64, col: u64) needs { base.C } {
+    match action {
+        .CopyValue => t.copy_value(row, col)
+        .OpenInPanel => t.edit_in_panel(row, col)
+        .CopyRowTsv => t.effects.push(.Copy(t.grid.row_tsv(row)))
+        .CopyRowCsv => t.copy_row(row, .Csv)
+        .CopyRowJson => t.copy_row(row, .Json)
+        .CopyRowInsert => t.copy_row(row, .Insert)
+        .FilterBy => t.filter_cell(row, col, true)
+        .FilterOut => t.filter_cell(row, col, false)
+        .OpenReference => {
+            let .Some(to) = t.reference_at(row, col) else { return }
+            t.effects.push(.OpenReference { relation: to.relation.clone(), filters: to.filters.clone() })
+        }
+        .Edit => t.start_edit(row, col)
+        .SetNull => t.set_value(row, col, .None)
+        .SetEmpty => t.set_value(row, col, .Some(""))
+        .Duplicate => t.duplicate_row(row)
+        .Delete => t.toggle_delete(row)
+    }
+}
+
+/// Copies a cell's value, fetching it whole if it was cut for display.
+pub fn TableTab.copy_value(mut t: TableTab, row: u64, col: u64) {
+    if t.grid.has_cell(row, col) && t.grid.rows.rows[row].is_cut(col) { t.fetch_whole(row, col, .Copy); return }
+    t.effects.push(.Copy(t.grid.value_text(row, col)))
+}
+
+pub fn TableTab.copy_row(mut t: TableTab, row: u64, format: store.Format) needs { base.C } {
+    let target = store.InsertTarget { kind: t.source.kind, relation: t.relation.clone() }
+    match (try store.to_text(format, t.grid.names, [t.grid.row_values(row)], .Some(target))) {
+        .Ok(text) => t.effects.push(.Copy(text.clone()))
+        .Err(e) => t.set_error(e.msg)
+    }
+}
+
+// ----- committing -----
+
+/// Applies the pending edits in one transaction, then reloads; on a connection that confirms
+/// writes, once the user says so. `panel_text` is what the value panel's editor holds, since
+/// something typed there counts too.
+pub fn TableTab.commit(mut t: TableTab, panel_text: str) {
+    if t.committing { return }
+    t.commit_edit()
+    if t.panel.take_edit(panel_text) is .Some(edit) { t.set_value(edit.row, edit.col, edit.value) }
+    let count = t.change_count()
+    if count > 0 && t.source.safety is .Confirm {
+        t.ask("Commit ${base.plural(count, "change")} to ${t.title()} on ${t.source.name}?", "Commit", .Commit)
+        return
+    }
+    t.apply_pending()
+}
+
+priv fn TableTab.ask(mut t: TableTab, title: str, ok: str, then: TabConfirmed) {
+    let question = Confirmation { title: title.clone(), description: "This connection asks before anything that writes.", ok: ok.clone() }
+    t.effects.push(.Ask { question, then })
+}
+
+/// The user agreed.
+pub fn TableTab.confirmed(mut t: TableTab, what: TabConfirmed) {
+    match what {
+        .Commit => t.apply_pending()
+        .Import => t.insert_rows()
+    }
+}
+
+priv fn TableTab.apply_pending(mut t: TableTab) {
+    if t.change_count() == 0 { return }
+    let .Some(key) = t.grid.row_key.clone() else { t.set_error("This table has no key to find its rows by."); return }
+    match (try t.grid.rows.changes(t.grid.names, key)) {
+        .Ok(changes) => {
+            t.committing = true
+            t.effects.push(.Apply(changes.clone()))
+        }
+        .Err(e) => t.set_error(e.msg)
+    }
+}
+
+pub fn TableTab.commit_done(mut t: TableTab) {
+    t.committing = false
+    t.load_first()
+}
+
+/// Nothing was changed; the edits stay, to be corrected.
+pub fn TableTab.commit_failed(mut t: TableTab, why: str) {
+    t.committing = false
+    t.set_error(why)
+}
+
+// ----- files -----
+
+/// Offers to write every row that meets the filters, in the grid's order, to a file.
+pub fn TableTab.export(mut t: TableTab, format: store.Format) {
+    t.effects.push(.PickExport { name: store.suggested_name(t.relation.name, format), format, request: t.grid.page_request() })
+}
+
+pub fn TableTab.export_started(mut t: TableTab) { t.busy = .Some("Exporting…") }
+
+pub fn TableTab.export_done(mut t: TableTab, rows: u64, path: str) {
+    t.busy = .None
+    t.effects.push(.Notify("Exported ${base.plural(rows, "row")} to $path"))
+}
+
+pub fn TableTab.export_failed(mut t: TableTab, why: str) {
+    t.busy = .None
+    t.set_error("Export failed: $why")
+}
+
+/// Offers to insert a CSV file's rows, whose header names the table's columns.
+pub fn TableTab.import_csv(mut t: TableTab) {
+    if t.held_back("importing") { return }
+    let columns: Vec<str> = match t.structure { .Loaded(s) => [c.name.clone() for c in s.columns], _ => t.grid.names.clone() }
+    t.effects.push(.PickImport { columns })
+}
+
+/// The file is read. On a connection that confirms writes, the user is asked first.
+pub fn TableTab.import_read(mut t: TableTab, move file: store.CsvImport) {
+    let count = file.rows.len()
+    if count == 0 { t.set_error("The CSV file has no rows."); return }
+    t.importing = .Some(file)
+    if t.source.safety is .Confirm {
+        t.ask("Import $count rows into ${t.title()} on ${t.source.name}?", "Import", .Import)
+    } else {
+        t.insert_rows()
+    }
+}
+
+priv fn TableTab.insert_rows(mut t: TableTab) {
+    let waiting = std.mem.take(mut t.importing)
+    if move waiting is .Some(file) {
+        t.busy = .Some("Importing ${file.rows.len()} rows…")
+        t.effects.push(.Import(file))
+    }
+}
+
+/// Rows inserted per transaction.
+pub const IMPORT_BATCH: u64 = 500
+
+/// Inserts a file's rows, a batch per transaction. Runs on the connection's thread.
+pub fn import_rows(mut c: db.Conn, relation: db.Relation, file: store.CsvImport) -> u64 needs { base.C } fails { base.Fault } {
+    let done: u64 = 0
+    while done < file.rows.len() {
+        let batch = file.batch(done, IMPORT_BATCH)
+        if (try c.apply_changes(relation, batch)) is .Err(e) { fail e.context("after $done rows were imported") }
+        done += batch.len()
+    }
+    done
+}
+
+pub fn TableTab.import_done(mut t: TableTab, rows: u64) {
+    t.busy = .None
+    t.effects.push(.Notify("Imported $rows rows"))
+    t.load_first()
+}
+
+pub fn TableTab.import_failed(mut t: TableTab, why: str) {
+    t.busy = .None
+    t.set_error("Import failed: $why")
+}
+
+// ----- what it says -----
+
+pub fn TableTab.is_busy(t: TableTab) -> bool { t.committing || t.busy is .Some(_) || t.grid.loading }
+
+/// What the status bar says about this tab.
+pub fn TableTab.status_line(t: TableTab) -> str {
+    let g = t.grid
+    if t.committing { return "Committing…" }
+    if t.busy is .Some(busy) { return busy.clone() }
+    if g.loading && g.rows.len() == 0 { return "Loading…" }
+    let filtered = if g.filters.len() == 0 && g.condition is .None { "" } else { " (filtered)" }
+    let more = if g.has_more { ", more…" } else { "" }
+    "${base.plural(g.rows.loaded, "row")} loaded$filtered$more · ${format_elapsed(g.elapsed_us)}"
+}
+
+/// The changes the pending bar counts: while it slides away, what it last did.
+pub fn TableTab.pending_count(mut t: TableTab) -> u64 {
+    let n = t.change_count()
+    if n > 0 { t.pending_shown = n }
+    t.pending_shown
+}
+
+pub fn pending_text(changes: u64) -> str { "${base.plural(changes, "pending change")} · commit or discard to close the tab" }
+
+pub fn TableTab.filter_label(t: TableTab) -> str { if t.filter_bar.is_active() { "Filtered" } else { "Filter" } }
+
+// ----- tests -----
+
+priv fn tt_column(name: str, data_type: str, primary_key: bool) -> db.ColumnInfo {
+    db.ColumnInfo { name: name.clone(), data_type: data_type.clone(), nullable: !primary_key, default: .None, primary_key }
+}
+
+priv fn tt_structure(keyed: bool) -> db.TableStructure {
+    db.TableStructure {
+        columns: [tt_column("id", "int", keyed), tt_column("doc", "jsonb", false), tt_column("user_id", "int", false)]
+        foreign_keys: [db.ForeignKey { name: "f", columns: ["user_id"], ref_schema: .None, ref_table: "users", ref_columns: ["uid"] }]
+    }
+}
+
+priv fn tt_rows(cut: bool) -> db.QueryResult {
+    let b = db.RowBuilder.new(1000)
+    b.push("1")
+    b.push("{\"a\":1}")
+    if cut { b.push_partial("7") } else { b.push("7") }
+    let first = b.finish()
+    db.QueryResult { columns: ["id", "doc", "user_id"], rows: [first, db.Row.from([.Some("2"), .None, .None])], elapsed_us: 1500 }
+}
+
+/// What the effects are, by name, so tests can compare them.
+priv fn tt_names(mut t: TableTab) -> Vec<str> {
+    [
+        match e {
+            .LoadPage(_) => "page", .LoadStructure => "structure", .LoadDefinition => "definition", .OpenDiagram => "diagram"
+            .FetchWhole(_) => "whole", .Apply(c) => "apply ${c.len()}", .Ask { question, .. } => question.title.clone()
+            .PickExport { name, .. } => name.clone(), .PickImport { columns } => "import ${columns.len()}", .Import(f) => "insert ${f.rows.len()}"
+            .RememberKey(c) => "key ${std.text.join(c, ",")}", .Copy(s) => "copy $s", .Notify(s) => s.clone(), .FlashLater(n) => "flash $n"
+            .ScrollTo(n) => "scroll $n", .FocusGrid => "grid", .FocusCellEditor => "cell", .FocusPanel => "panel", .FocusFilter => "filter"
+            .SavePanelOpen(open) => "open $open", .Pinned => "pinned", .OpenQuery(s) => "query $s", .OpenReference { relation, .. } => "open ${relation.name}"
+        } for e in t.take_effects()
+    ]
+}
+
+/// Answers the page the tab last asked for.
+priv fn tt_answer(mut t: TableTab, move page: db.QueryResult) {
+    let job = PageJob { generation: t.grid.generation, request: t.grid.page_request() }
+    t.page_arrived(job, page)
+}
+
+priv fn tt_tab(kind: db.DriverKind, safety: store.Safety, keyed: bool, cut: bool) -> TableTab {
+    let source = Source { id: "s", name: "Shop", kind, safety }
+    let relation = db.Relation { schema: .Some("app"), name: "t", kind: .Table }
+    let t = TableTab.new(relation, source, true, 65_536, 8.0)
+    t.structure_loaded(tt_structure(keyed), .None)
+    tt_answer(mut t, tt_rows(cut))
+    let _ = t.take_effects()
+    t
+}

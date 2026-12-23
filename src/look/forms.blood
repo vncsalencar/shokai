@@ -1,0 +1,359 @@
+/// The controls forms are made of: text fields, choices, checkboxes, scrolling and hints. Those that
+/// take text keep a `ui.TextField` in the screen's state; the rest only say what was asked.
+namespace look
+
+/// How a text field looks and what is around its text.
+pub struct Field {
+    /// Shown while the field is empty.
+    pub hint: str = ""
+    pub small: bool = false
+    /// An icon before the text, such as `search`.
+    pub icon: str = ""
+    /// A cross at the end that empties the field.
+    pub clear: bool = false
+    /// The text in the middle.
+    pub centered: bool = false
+}
+
+/// The height of a field, and of the buttons beside it.
+pub fn Look.tall(l: Look, small: bool) -> f32 { l.rem * (if small { 1.5 } else { 2.0 }) }
+
+/// The box around a text field. `inside` is the node that takes the keyboard, which it glows for.
+fn Look.frame<Msg>(l: Look, mut v: ui.View<Msg>, inside: ui.Id, small: bool) -> ui.StyleId {
+    let t = l.t
+    v.style(ui.Style {
+        bg: .Some(tint(t.background)), border: .Some(tint(t.input)), border_w: 1.0, radius: t.radius
+        focus_ink: .Some(tint(t.ring)), focus_for: inside, pad: ui.Insets.xy(if small { 8.0 } else { 10.0 }, 0.0)
+    })
+}
+
+fn Look.line_style<Msg>(l: Look, mut v: ui.View<Msg>, empty: bool, centered: bool) -> ui.StyleId {
+    let t = l.t
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), caret_ink: .Some(tint(t.caret)), pad: ui.Insets.all(0.0), focus_for: ui.Id.none()
+        text_align: if centered { .Some(.Center) } else { .None }
+        ..ink(if empty { t.muted_foreground } else { t.foreground }, l.sm())
+    })
+}
+
+/// A line of text to type in. What is typed goes to `ui.TextField.apply_change`. It has the
+/// keyboard's focus as `key`, then `text`.
+pub fn Look.input<Msg>(l: Look, mut v: ui.View<Msg>, key: str, f: ui.TextField, how: Field, send: |move ui.FieldChange| -> Msg, move enter: Option<Msg> = .None) {
+    let t = l.t
+    let h = l.tall(how.small)
+    let style = l.frame(mut v, v.scope_id().child(key).child("text"), how.small)
+    v.row(key, ui.Box { h: .Fixed(h), gap: if how.small { 4.0 } else { 6.0 }, align: .Center, style }) { mut v =>
+        if how.icon != "" { l.icon(mut v, "icon", how.icon, l.sm(), t.foreground) }
+        let line = l.line_style(mut v, f.value.is_empty(), how.centered)
+        v.text_field("text", how.hint, f, ui.FieldSpec { h: .Fixed(h - 2.0), style: line }, send)
+        if move enter is .Some(m) { v.on_key(.Enter, ui.Mods {}, move m) }
+        if how.clear && !f.value.is_empty() {
+            let all = ui.FieldChange { operation: .Cut, selection: ui.FieldSelection { anchor: 0, caret: f.value.len() }, basis: .Some(f.rev) }
+            l.button(mut v, "clear", Button { icon: "x", kind: .Ghost, tiny: true }, send(move all))
+        }
+    }
+}
+
+/// A line whose text shows as dots until `shown`, which the eye at its end sends `toggle` for.
+pub fn Look.secret<Msg>(l: Look, mut v: ui.View<Msg>, key: str, f: ui.TextField, hint: str, shown: bool, move toggle: Msg, send: |move ui.FieldChange| -> Msg, move enter: Option<Msg> = .None) {
+    let h = l.tall(false)
+    let style = l.frame(mut v, v.scope_id().child(key).child("text"), false)
+    v.row(key, ui.Box { h: .Fixed(h), gap: 6.0, align: .Center, style }) { mut v =>
+        let spec = ui.FieldSpec { h: .Fixed(h - 2.0), style: l.line_style(mut v, f.value.is_empty(), false) }
+        if shown {
+            v.text_field("text", hint, f, spec, send)
+        } else {
+            v.text_field("text", hint, dotted(f), spec, { move change => send(undotted(f, move change)) })
+        }
+        if move enter is .Some(m) { v.on_key(.Enter, ui.Mods {}, move m) }
+        l.button(mut v, "eye", Button { icon: if shown { "eye-off" } else { "eye" }, kind: .Ghost, tiny: true }, move toggle)
+    }
+}
+
+priv const DOT: str = "•"
+
+/// The byte `at` as a place among the dots, one for each character.
+priv fn dot_of(text: str, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(at, text.len()) { if text.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n * DOT.len()
+}
+priv fn undot(text: str, at: u64) -> u64 {
+    let want = at / DOT.len()
+    for i in 0..text.len() {
+        if text.byte(i) & 0xc0 == 0x80 { continue }
+        if want == 0 { return i }
+        want -= 1
+    }
+    text.len()
+}
+priv fn dotted(f: ui.TextField) -> ui.TextField {
+    ui.TextField {
+        value: DOT.repeat(dot_of(f.value, f.value.len()) / DOT.len()), rev: f.rev
+        selection: ui.FieldSelection { anchor: dot_of(f.value, f.selection.anchor), caret: dot_of(f.value, f.selection.caret) }
+    }
+}
+priv fn undotted(f: ui.TextField, move c: ui.FieldChange) -> ui.FieldChange {
+    let s = c.selection
+    ui.FieldChange { selection: ui.FieldSelection { anchor: undot(f.value, s.anchor), caret: undot(f.value, s.caret) }, ..c }
+}
+
+/// What a number field asks for: a change to its text, a step up or down, or, as the keyboard
+/// leaves it, its text made into the number it stands for.
+pub enum Number { Type { change: ui.FieldChange }, Step { up: bool }, Leave }
+
+/// A number with buttons that step it, as the up and down keys do. Its owner keeps the bounds.
+pub fn Look.number<Msg>(l: Look, mut v: ui.View<Msg>, key: str, f: ui.TextField, w: f32, send: |move Number| -> Msg) {
+    let h = l.tall(false)
+    let style = l.frame(mut v, v.scope_id().child(key).child("text"), false)
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 2.0, align: .Center, style, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+        l.button(mut v, "less", Button { icon: "minus", kind: .Ghost, small: true }, send(.Step { up: false }))
+        let spec = ui.FieldSpec { h: .Fixed(h - 2.0), style: l.line_style(mut v, f.value.is_empty(), true) }
+        v.text_field("text", "", f, spec, { move change => send(.Type { change: move change }) })
+        v.on_input { move e => if e.kind is .Blur { .Send(send(.Leave)) } else { .Pass } }
+        v.on_key(.Up, ui.Mods {}, send(.Step { up: true }))
+        v.on_key(.Down, ui.Mods {}, send(.Step { up: false }))
+        l.button(mut v, "more", Button { icon: "plus", kind: .Ghost, small: true }, send(.Step { up: true }))
+    }
+}
+
+/// A box to tick, with its label. The whole row takes the click.
+pub fn Look.checkbox<Msg>(l: Look, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let t = l.t
+    let me = v.scope_id().child(key)
+    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center, style: v.style(ui.Style { focus_for: ui.Id.none() }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.CHECKED } else { 0 }, label)
+        l.tick(mut v, "box", on, me)
+        if label != "" { v.text("label", label, v.style(ink(t.foreground, l.sm()))) }
+    }
+}
+
+/// The box of a checkbox alone, for a row that has its own click.
+pub fn Look.tick<Msg>(l: Look, mut v: ui.View<Msg>, key: str, on: bool, focus: ui.Id = ui.Id.none()) {
+    let t = l.t
+    let style = v.style(ui.Style {
+        bg: .Some(tint(if on { t.primary } else { t.background })), border: .Some(tint(if on { t.primary } else { t.input }))
+        border_w: 1.0, radius: std.f32.min(t.radius, 4.0), focus_for: focus, focus_ink: .Some(tint(t.ring))
+    })
+    v.row(key, ui.Box { w: .Fixed(l.rem), h: .Fixed(l.rem), align: .Center, justify: .Center, style }) { mut v =>
+        if on { l.icon(mut v, "check", "check", l.rem * 0.7, t.primary_foreground) }
+    }
+}
+
+/// One of several choices, with a dot when it is the chosen one.
+pub fn Look.radio<Msg>(l: Look, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let t = l.t
+    let me = v.scope_id().child(key)
+    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center, style: v.style(ui.Style { focus_for: ui.Id.none() }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, label)
+        let ring = v.style(ui.Style { bg: .Some(tint(t.background)), border: .Some(tint(if on { t.primary } else { t.input })), border_w: 1.0, corners: .Capsule, focus_for: me, focus_ink: .Some(tint(t.ring)) })
+        v.row("ring", ui.Box { w: .Fixed(l.rem), h: .Fixed(l.rem), align: .Center, justify: .Center, style: ring }) { mut v =>
+            if on { v.rect("dot", ui.Box { w: .Fixed(l.rem * 0.5), h: .Fixed(l.rem * 0.5), style: v.style(ui.Style { bg: .Some(tint(t.primary)), corners: .Capsule }) }) }
+        }
+        v.text("label", label, v.style(ink(t.foreground, l.sm())))
+    }
+}
+
+/// Turns something on or off at once, where a checkbox says what a later Save will do.
+pub fn Look.switch<Msg>(l: Look, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let t = l.t
+    let rail = v.style(ui.Style { bg: .Some(tint(if on { t.primary } else { t.switch })), corners: .Capsule, pad: ui.Insets.all(2.0), animate: true, focus_for: v.scope_id().child(key), focus_ink: .Some(tint(t.ring)) })
+    v.row(key, ui.Box { w: .Fixed(l.rem * 2.25), h: .Fixed(l.rem * 1.25), align: .Center, justify: if on { .End } else { .Start }, style: rail }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.CHECKED } else { 0 }, label)
+        let thumb = v.style(ui.Style { bg: .Some(tint(t.switch_thumb)), corners: .Capsule, animate: true })
+        v.rect("thumb", ui.Box { w: .Fixed(l.rem), h: .Fixed(l.rem), style: thumb })
+    }
+}
+
+/// A few choices side by side, all in sight.
+pub fn Look.segments<Msg>(l: Look, mut v: ui.View<Msg>, key: str, labels: [str], on: u64, pick: |u64| -> Msg) {
+    let t = l.t
+    let rail = v.style(ui.Style { bg: .Some(tint(t.muted)), radius: t.radius, pad: ui.Insets.all(4.0) })
+    v.row(key, ui.Box { gap: 4.0, style: rail }) { mut v =>
+        for i in 0..labels.len() {
+            let style = v.style(ui.Style {
+                bg: if i == on { .Some(tint(t.secondary_active)) } else { .None }, radius: t.radius
+                focus_for: v.scope_id().index(i), focus_ink: .Some(tint(t.ring))
+                hover_bg: .Some(tint(if i == on { t.secondary_active } else { t.accent }))
+            })
+            v.row_ix(i, ui.Box { h: .Fixed(l.rem * 1.25), align: .Center, justify: .Center, style }) { mut v =>
+                v.on_click(pick(i))
+                v.describe(if i == on { ui.SELECTED } else { ui.SELECTABLE }, labels[i])
+                v.text("label", labels[i], v.style(ink(t.foreground, l.xs())))
+            }
+        }
+    }
+}
+
+/// A dropdown's state: where its button was when it opened, and the choice the keys are at.
+@derive(Copy)
+pub struct Choice { pub open: Option<ui.Rect> = .None, pub lit: u64 = 0 }
+
+pub enum Choosing {
+    /// The button was pressed. The list goes beside it.
+    Open { at: ui.Rect }
+    Light { ix: u64 }
+    Pick { ix: u64 }
+    Close
+}
+
+/// The button of a dropdown, with what is chosen. The list is `choices`, drawn in `over`.
+pub fn Look.select<Msg>(l: Look, mut v: ui.View<Msg>, key: str, chosen: str, hint: str, small: bool, send: |move Choosing| -> Msg) {
+    let t = l.t
+    let style = v.style(ui.Style {
+        bg: .Some(tint(t.background)), border: .Some(tint(t.input)), border_w: 1.0, radius: t.radius
+        focus_for: v.scope_id().child(key), focus_ink: .Some(tint(t.ring)), pad: ui.Insets.xy(if small { 8.0 } else { 10.0 }, 0.0)
+    })
+    v.row(key, ui.Box { h: .Fixed(l.tall(small)), gap: 8.0, align: .Center, justify: .SpaceBetween, style }) { mut v =>
+        v.describe(ui.EXPANDED, chosen)
+        let empty = chosen == ""
+        v.text_box("label", if empty { hint } else { chosen }, .Fill, .Fixed(l.sm() * 1.5), v.style(ink(if empty { t.muted_foreground } else { t.foreground }, l.sm())))
+        l.icon(mut v, "caret", "chevron-down", l.sm(), t.muted_foreground)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } | .Key { key: .Enter, .. } | .Key { key: .Space, .. } | .Key { key: .Down, .. } => .Send(send(.Open { at: e.rect }))
+            _ => .Pass
+        }
+    }
+}
+
+/// The open list of a dropdown. `chosen` has the tick. Draw it in `over`, last.
+pub fn Look.choices<Msg: std.Clone>(l: Look, mut v: ui.View<Msg>, key: str, c: Choice, labels: [str], chosen: Option<u64>, w: f32, send: |move Choosing| -> Msg) {
+    let .Some(at) = c.open else { return }
+    let t = l.t
+    let line = l.rem * 1.375
+    let n = labels.len()
+    let h = std.f32.min(320.0, line * n.to_f32() + 10.0)
+    // Below the button, or above it when there is no room.
+    let below = at.y + at.h + 6.0
+    let y = if below + h > v.vp().h - 8.0 && at.y - 6.0 - h > 8.0 { at.y - 6.0 - h } else { below }
+    l.popup(mut v, key, at.x, y, if w > 0.0 { w } else { at.w }, h, send(.Close)) { mut v =>
+        v.key(.Down, ui.Mods {}, send(.Light { ix: if c.lit + 1 < n { c.lit + 1 } else { 0u64 } }))
+        v.key(.Up, ui.Mods {}, send(.Light { ix: if c.lit > 0 { c.lit - 1 } else if n > 0 { n - 1 } else { 0u64 } }))
+        v.key(.Enter, ui.Mods {}, send(.Pick { ix: c.lit }))
+        v.key(.Space, ui.Mods {}, send(.Pick { ix: c.lit }))
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..n {
+                let style = v.style(ui.Style {
+                    radius: t.radius, pad: ui.Insets.xy(6.0, 0.0), hover_bg: .Some(tint(t.accent))
+                    bg: if i == c.lit { .Some(tint(t.accent)) } else { .None }
+                })
+                v.row_ix(i, ui.Box { h: .Fixed(line), align: .Center, justify: .SpaceBetween, style }) { mut v =>
+                    v.on_click(send(.Pick { ix: i }))
+                    v.describe(if chosen == .Some(i) { ui.SELECTED } else { ui.SELECTABLE }, labels[i])
+                    v.text("label", labels[i], v.style(ink(t.popover_foreground, l.sm())))
+                    if chosen == .Some(i) { l.icon(mut v, "check", "check", 12.0, t.popover_foreground) }
+                }
+            }
+        }
+    }
+}
+
+/// A quiet name above what `body` draws, as in a form.
+@inline
+pub fn Look.labelled<Msg>(l: Look, mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w, gap: 6.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Hug, h: .Fixed(l.xs() * l.line), align: .Center }) { mut v => v.text("text", label, v.style(ink(l.t.muted_foreground, l.xs(), FACE_MEDIUM))) }
+        body(mut v)
+    }
+}
+
+/// A small remark under a control. It wraps.
+pub fn Look.note<Msg>(l: Look, mut v: ui.View<Msg>, key: str, text: str) {
+    v.text_box(key, text, .Fill, .Hug, v.style(ink(l.t.muted_foreground, l.xs())))
+}
+
+/// What came of something, in a box of its colour: an error, a success or a warning. It wraps.
+pub fn Look.notice<Msg>(l: Look, mut v: ui.View<Msg>, key: str, icon: str, c: theme.Color, text: str) {
+    let style = v.style(ui.Style {
+        bg: .Some(tint(l.t.background.under(c.opacity(0.1)))), border: .Some(tint(l.t.background.under(c.opacity(0.35)))), border_w: 1.0, radius: l.t.radius, pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.row(key, ui.Box { gap: 8.0, style }) { mut v =>
+        v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v => l.icon(mut v, "icon", icon, l.rem * 0.875, c) }
+        v.text_box("text", text, .Fill, .Hug, v.style(ink(c, l.sm())))
+    }
+}
+
+/// A turning ring, for something under way.
+pub fn Look.spinner<Msg>(l: Look, mut v: ui.View<Msg>, key: str, size: f32, c: theme.Color) { ui.kit.spinner(mut v, key, size, tint(c)) }
+
+/// Scrolls `body` down, with a bar at the right that shows while the pointer is on it. A drag of
+/// the bar asks for `ui.Cmds.scroll(id, to)`, which is what `drag` is told. The part that scrolls
+/// is `key`, then `scroll`.
+@inline
+pub fn Look.scroll_area<Msg>(l: Look, mut v: ui.View<Msg>, key: str, b: ui.Box, drag: |ui.Id, f32| -> Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, b) { mut v =>
+        let id = v.scope_id().child("scroll")
+        let sight = v.placed("scroll")
+        let whole: Option<ui.Rect> = .None
+        v.scroll("scroll", ui.Box.fill()) { mut v =>
+            whole = v.placed("content")
+            v.col("content", ui.Box {}) { mut v => body(mut v) }
+        }
+        if sight is .Some(s) && whole is .Some(w) { l.scrollbar(mut v, id, s, w, { area, to => drag(area, to) }) }
+    }
+}
+
+/// The bar of something scrolled: `sight` is what shows of `whole`.
+pub fn Look.scrollbar<Msg>(l: Look, mut v: ui.View<Msg>, id: ui.Id, sight: ui.Rect, whole: ui.Rect, drag: |ui.Id, f32| -> Msg) {
+    let most = whole.h - sight.h
+    if most < 1.0 || sight.h < 60.0 { return }
+    let thumb = std.f32.max(48.0, sight.h * sight.h / whole.h)
+    let room = sight.h - thumb - 4.0
+    let top = 2.0 + (sight.y - whole.y) / most * room
+    let t = l.t
+    v.row("bar-place", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.stack("bar", ui.Box { w: .Fixed(16.0), h: .Fill, style: v.style(ui.Style { hover_bg: .Some(ui.Color.clear()) }) }) { mut v =>
+            v.on_drag { e =>
+                // A press beside the thumb brings its middle there.
+                let on = e.start_y - e.rect.y
+                let from = if on >= top && on <= top + thumb { top } else { on - thumb / 2.0 }
+                if e.kind is .End | .Cancel || (e.kind is .Start && from == top) { return .None }
+                .Some(drag(id, std.f32.max(0.0, std.f32.min(most, (from + e.dy - 2.0) / room * most))))
+            }
+            v.col("rail", ui.Box { h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top, right: 4.0, bottom: 0.0 } }) { mut v =>
+                let style = v.style(ui.Style {
+                    bg: .Some(tint(t.scrollbar_thumb.opacity(0.0))), hover_bg: .Some(tint(t.scrollbar_thumb_hover)), pressed_bg: .Some(tint(t.scrollbar_thumb_hover))
+                    inherit_hover: true, corners: .Capsule, transition: .Curve(ui.motion.SETTLE.enter)
+                })
+                v.rect("thumb", ui.Box { w: .Fixed(7.0), h: .Fixed(thumb), style })
+            }
+        }
+    }
+}
+
+/// How long the pointer rests on something before its hint shows.
+priv const REST: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.42, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.6, bounce: 0.0 } }
+
+/// The hint of what is under the pointer, once it has rested there. The app calls it once, last.
+pub fn Look.hint<Msg>(l: Look, mut v: ui.View<Msg>) {
+    let on = v.tipped()
+    // The spring is the clock: the hint comes as it arrives, and at once when it hasn't left yet.
+    let rested = v.spring("hint", if on is .Some(_) { 1.0 } else { 0.0 }, REST)
+    let .Some((text, at)) = on else { return }
+    if rested < 0.98 { return }
+    let t = l.t
+    let size = v.vp()
+    let lines: Vec<str> = []
+    let wide: f32 = 0.0
+    for part in wrap(mut v, text, std.f32.min(480.0, size.w - 28.0), ui.Font.sized(l.sm(), FACE_UI)) { wide = std.f32.max(wide, v.measure_text(part, ui.Font.sized(l.sm(), FACE_UI))); lines.push(part.clone()) }
+    wide += 20.0
+    let tall = l.sm() * 1.4 * lines.len().to_f32() + 6.0
+    let left = std.f32.max(4.0, std.f32.min(at.x + at.w / 2.0 - wide / 2.0, size.w - wide - 4.0))
+    let above = at.y - tall - 8.0
+    let top = if above < 4.0 { at.y + at.h + 8.0 } else { above }
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top } })
+    v.col("hint", ui.Box { h: .Fill, style: place }) { mut v =>
+        let pane = v.style(ui.Style {
+            bg: .Some(tint(t.popover)), border: .Some(tint(t.border)), border_w: 1.0, radius: t.radius, fade_enter: true
+            shadow_blur: 8.0, shadow_dy: 3.0, shadow_alpha: if t.shadow { 0.15 } else { 0.0 }
+        })
+        v.col("pane", ui.Box { w: .Fixed(wide), h: .Fixed(tall), align: .Center, justify: .Center, style: pane }) { mut v =>
+            for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed(l.sm() * 1.4), align: .Center, justify: .Center }) { mut v => v.text("text", lines[i], v.style(ink(t.popover_foreground, l.sm()))) } }
+        }
+    }
+}

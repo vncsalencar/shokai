@@ -1,0 +1,153 @@
+/// The files a workspace's layout is kept in, the same ones the Rust version reads and writes:
+/// `layouts/<key>.json` with the docks and their tabs, and `<key>.state.json` beside it.
+namespace app
+
+/// The sidebar's number among the tabs.
+pub const SIDE: u64 = 1
+priv const VERSION: i64 = 1
+
+/// A tab as the file keeps it: which panel it is, and that panel's own JSON.
+@derive(Eq)
+pub struct Kept { pub name: str, pub info: str }
+
+/// What a layout file says: the docks, and what to make the numbered tabs in them of.
+pub struct Plan { pub dock: Dock, pub tabs: Vec<(u64, Kept)> }
+
+/// What is unfolded in the sidebar, and which connections had their default schema unfolded once.
+@derive(Eq, std.Json)
+pub struct Folds { pub open: Vec<str> = [], pub applied: Vec<str> = [] }
+
+/// What a window keeps besides its docks.
+@derive(Eq, std.Json)
+pub struct Extra {
+    /// The connection new queries go to.
+    pub current: Option<str> = .None
+    pub folds: Folds = Folds {}
+}
+
+// ---- writing
+
+fn number(n: f32) -> str {
+    let text = std.json.Value.from_f64(n.to_f64()).encode()
+    // The Rust version writes its lengths as floats.
+    if text.contains(".") || text.contains("e") { text } else { "$text.0" }
+}
+
+fn leaf(k: Kept) -> str { "{\"panel_name\":${std.json.encode(k.name)},\"children\":[],\"info\":{\"panel\":${k.info}}}" }
+
+fn node_text(n: Node, tabs: Vec<(u64, Kept)>) -> str {
+    if n.split {
+        let kids: Vec<str> = [node_text(k, tabs) for k in n.kids]
+        let sizes: Vec<str> = [number(k.size) for k in n.kids]
+        return "{\"panel_name\":\"StackPanel\",\"children\":[${std.text.join(kids, ",")}],\"info\":{\"stack\":{\"sizes\":[${std.text.join(sizes, ",")}],\"axis\":${if n.down { "1" } else { "0" }}}}}"
+    }
+    let kids: Vec<str> = []
+    for t in n.tabs { for (id, k) in tabs { if id == t { kids.push(leaf(k)) } } }
+    "{\"panel_name\":\"TabPanel\",\"children\":[${std.text.join(kids, ",")}],\"info\":{\"tabs\":{\"active_index\":${n.active}}}}"
+}
+
+/// The docks as JSON. `tabs` has every tab in them but the sidebar.
+pub fn layout_text(d: Dock, tabs: Vec<(u64, Kept)>) -> str {
+    let all = tabs.clone()
+    all.push((SIDE, Kept { name: "sidebar", info: "null" }))
+    "{\"version\":$VERSION,\"center\":${node_text(d.center, all)},\"left_dock\":{\"panel\":${node_text(d.side, all)},\"placement\":\"left\",\"size\":${number(d.side_size)},\"open\":${d.side_open}}}"
+}
+
+// ---- reading
+
+struct Reader { next: u64, nodes: u64 = 3, sided: bool = false, tabs: Vec<(u64, Kept)> = [] }
+
+fn str_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+fn num_at(v: std.json.Value, key: str) -> f64 {
+    let .Some(x) = v.get_view(key) else { return 0.0 }
+    x.as_f64() ?? 0.0
+}
+
+fn Reader.id(mut r: Reader) -> u64 { r.nodes += 1; r.nodes - 1 }
+
+/// Puts the leaves of a group, however deep they are, in it.
+fn Reader.leaves(mut r: Reader, v: std.json.Value, mut n: Node) {
+    let name = str_at(v, "panel_name")
+    if name == "TabPanel" || name == "StackPanel" {
+        if v.get_view("children") is .Some(kids) { for i in 0..kids.len() { if kids.at_view(i) is .Some(k) { r.leaves(k, mut n) } } }
+        return
+    }
+    if name == "sidebar" {
+        if !r.sided { r.sided = true; n.tabs.push(SIDE) }
+        return
+    }
+    let info = "null"
+    if v.get_view("info") is .Some(i) { if i.get_view("panel") is .Some(p) { info = p.encode() } }
+    let id = r.next
+    r.next += 1
+    r.tabs.push((id, Kept { name, info }))
+    n.tabs.push(id)
+}
+
+fn Reader.node(mut r: Reader, v: std.json.Value) -> Node {
+    let info = v.get_view("info")
+    let id = r.id()
+    if str_at(v, "panel_name") != "StackPanel" {
+        let n = Node { id }
+        r.leaves(v, mut n)
+        if info is .Some(i) { if i.get_view("tabs") is .Some(t) { n.active = std.f64.max(0.0, num_at(t, "active_index")).to_u64() } }
+        return n
+    }
+    let n = Node { id, split: true }
+    let sizes: Vec<f32> = []
+    if info is .Some(i) { if i.get_view("stack") is .Some(s) {
+        n.down = num_at(s, "axis") == 1.0
+        if s.get_view("sizes") is .Some(all) { for k in 0..all.len() { if all.at_view(k) is .Some(x) { sizes.push((x.as_f64() ?? 0.0).to_f32()) } } }
+    } }
+    if v.get_view("children") is .Some(kids) {
+        for i in 0..kids.len() {
+            if kids.at_view(i) is .Some(k) {
+                let kid = r.node(k)
+                kid.size = if i < sizes.len() { sizes[i] } else { 0.0 }
+                n.kids.push(move kid)
+            }
+        }
+    }
+    n
+}
+
+/// Reads a layout, numbering its tabs from `next`. None when it is missing something, or is of a
+/// version this one doesn't know.
+pub fn read_layout(text: str, next: u64) -> Option<Plan> {
+    let got = try std.json.decode_value_bytes(text, std.json.MAX_DEPTH)
+    let .Ok(v) = got else { return .None }
+    if num_at(v, "version") != VERSION.to_f64() { return .None }
+    let .Some(middle) = v.get_view("center") else { return .None }
+    let r = Reader { next }
+    let center = r.node(middle)
+    if !center.split {
+        let id = r.id()
+        center = Node { id, split: true, kids: [center] }
+    }
+    let side = Node { id: 2 }
+    let (open, size) = (true, SIDE_WIDTH)
+    if v.get_view("left_dock") is .Some(left) {
+        if left.get_view("panel") is .Some(p) { side = r.node(p) }
+        if left.get_view("open") is .Some(o) { open = o.as_bool() ?? true }
+        let wide = num_at(left, "size").to_f32()
+        if wide > 0.0 { size = wide }
+    }
+    if !r.sided { side.tabs.push(SIDE) }
+    let dock = Dock.from(center, side, r.nodes)
+    dock.side_open = open
+    dock.side_size = size
+    dock.tidy()
+    .Some(Plan { dock, tabs: std.mem.replace(mut r.tabs, []) })
+}
+
+pub fn read_extra(text: str) -> Extra { (try std.json.decode<Extra>(text)).ok() ?? Extra {} }
+pub fn extra_text(e: Extra) -> str { std.json.encode_pretty(e) }
+
+/// The path of a layout's file, without its ending.
+pub fn layout_path(key: str) -> Option<str> needs { base.C, base.Sys } {
+    let .Some(dir) = base.config_dir() else { return .None }
+    .Some("$dir/layouts/$key")
+}

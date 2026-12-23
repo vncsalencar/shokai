@@ -1,0 +1,173 @@
+/// Each engine's facts and SQL dialect.
+namespace db
+
+pub fn DriverKind.info(k: DriverKind) -> DriverInfo {
+    let server = Supports.server()
+    match k {
+        .Postgres => DriverInfo {
+            id: "postgres"
+            label: "PostgreSQL"
+            short: "PG"
+            accent: .Blue
+            default_port: .Some(5432)
+            default_ssl: .Prefer
+            supports: server
+            database_hint: "Database (the user's name when empty)"
+            url_example: "postgres://user:password@host:5432/db"
+            options_help: "search_path=app,public · application_name=… · options=-c statement_timeout=5s · target_session_attrs=read-write · connect_timeout=10 · init=SET …"
+            row_id: .Some("ctid")
+        }
+        .Mysql => DriverInfo {
+            id: "mysql"
+            label: "MySQL"
+            short: "My"
+            accent: .Yellow
+            default_port: .Some(3306)
+            default_ssl: .Prefer
+            supports: server
+            database_hint: "Database (optional: every database is listed)"
+            url_example: "mysql://user:password@host:3306/db"
+            options_help: "connect_timeout=10 · init=SET time_zone = '+00:00'"
+            edit_by_all_columns: true
+        }
+        .SqlServer => DriverInfo {
+            id: "sqlserver"
+            label: "SQL Server"
+            short: "MS"
+            accent: .Magenta
+            default_port: .Some(1433)
+            default_ssl: .Prefer
+            supports: Supports { socket: false, ..server }
+            example_query: "SELECT TOP 100 * FROM …"
+            database_hint: "Database (the login's default when empty)"
+            url_example: "sqlserver://user:password@host:1433/db"
+            options_help: "instance=SQLEXPRESS (found through SQL Browser, UDP 1434) · encrypt=strict (TDS 8) · application_name=… · connect_timeout=10 · init=SET LANGUAGE us_english"
+            edit_by_all_columns: true
+        }
+        .Redis => DriverInfo {
+            id: "redis"
+            label: "Redis"
+            short: "RD"
+            accent: .Red
+            default_port: .Some(6379)
+            // Redis can't negotiate TLS; see `Supports.tls_negotiation`.
+            default_ssl: .Disable
+            sql: false
+            supports: Supports { tls_negotiation: false, ..server }
+            example_query: "GET key, HGETALL key, SCAN 0 MATCH user:*  (one per line)"
+            database_hint: "0"
+            url_example: "redis://:password@host:6379/0"
+            options_help: "connect_timeout=10 · init=CLIENT SETNAME shokai"
+        }
+        .Mongodb => DriverInfo {
+            id: "mongodb"
+            label: "MongoDB"
+            short: "Mg"
+            accent: .Green
+            default_port: .Some(27017)
+            // MongoDB can't negotiate TLS on a plain port.
+            default_ssl: .Disable
+            sql: false
+            supports: Supports { tls_negotiation: false, ..server }
+            example_query: "db.users.find({ age: { $$gt: 30 } }).sort({ name: 1 })"
+            database_hint: "Database (optional: every database is listed)"
+            url_example: "mongodb://user:password@host:27017/db?authSource=admin"
+            options_help: "connect_timeout=10 · authSource=admin · replicaSet=rs0 · directConnection=true · readPreference=secondaryPreferred · srv=true for mongodb+srv:// lookups · any other connection string option"
+        }
+        .Clickhouse => DriverInfo {
+            id: "clickhouse"
+            label: "ClickHouse"
+            short: "CH"
+            accent: .Orange
+            default_port: .Some(8123)
+            // HTTP can't negotiate TLS: HTTPS is a port of its own, 8443.
+            default_ssl: .Disable
+            supports: Supports { socket: false, tls_negotiation: false, ..server }
+            example_query: "SELECT * FROM … LIMIT 100"
+            database_hint: "default (every database is listed)"
+            url_example: "clickhouse://user:password@host:8123/db"
+            options_help: "connect_timeout=10 · init=SET max_threads = 4"
+        }
+        .Duckdb => DriverInfo {
+            id: "duckdb"
+            label: "DuckDB"
+            short: "DK"
+            accent: .Orange
+            default_ssl: .Disable
+            file: true
+            supports: Supports.file()
+            url_example: "/path/to/database.duckdb"
+            options_help: "init=SET threads = 4"
+            row_id: .Some("rowid")
+        }
+        .Sqlite => DriverInfo {
+            id: "sqlite"
+            label: "SQLite"
+            short: "SQ"
+            accent: .Cyan
+            default_ssl: .Disable
+            file: true
+            supports: Supports.file()
+            url_example: "/path/to/database.sqlite"
+            options_help: "init=PRAGMA foreign_keys = ON"
+            row_id: .Some("rowid")
+        }
+    }
+}
+
+pub fn DriverKind.quote_ident(k: DriverKind, ident: str) -> str {
+    match k {
+        .Mysql | .Clickhouse => "`${ident.replace("`", "``")}`"
+        .SqlServer => "[${ident.replace("]", "]]")}]"
+        _ => quote_double(ident)
+    }
+}
+
+/// Quotes a value as a string literal. The server reads it as the type of whatever it is compared
+/// with, so it serves for keys of any type. Used only where a statement can't take parameters.
+pub fn DriverKind.quote_literal(k: DriverKind, value: str) -> str {
+    match k {
+        // An escape string reads the same whatever `standard_conforming_strings` is set to.
+        .Postgres => "E'${value.replace("\\", "\\\\").replace("'", "''")}'"
+        // Hex with a character set introducer: no escaping at all, so `NO_BACKSLASH_ESCAPES` and
+        // friends can't change its meaning.
+        .Mysql => {
+            let bytes: Vec<u8> = []
+            bytes.push_str(value)
+            "_utf8mb4 X'${std.text.to_hex(bytes)}'"
+        }
+        .SqlServer => "N${quote_single(value)}"
+        // Backslashes escape in ClickHouse strings, so they are doubled; quotes are doubled
+        // rather than escaped, which `split_statements` follows.
+        .Clickhouse => quote_single(value.replace("\\", "\\\\"))
+        // As `redis-cli` reads a quoted argument.
+        .Redis => "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        .Mongodb => std.json.Value.Str(value.clone()).encode()
+        .Duckdb | .Sqlite => quote_single(value)
+    }
+}
+
+/// A quoted column as text, for filters that match text in any column.
+pub fn DriverKind.text_expr(k: DriverKind, column: str) -> str {
+    match k {
+        .Postgres => "$column::text"
+        .Mysql => "CAST($column AS CHAR)"
+        .SqlServer => "CAST($column AS NVARCHAR(MAX))"
+        .Clickhouse => "toString($column)"
+        _ => text_cast(column)
+    }
+}
+
+/// `text LIKE pattern`, ignoring case, with `\` escaping `%` and `_`.
+pub fn DriverKind.ilike(k: DriverKind, text: str, pattern: str) -> str {
+    match k {
+        // Backslash is LIKE's escape by default.
+        .Postgres | .Clickhouse => "$text ILIKE $pattern"
+        // So it is here, and a backslash in a literal would need doubling: no ESCAPE clause.
+        .Mysql => "LOWER($text) LIKE LOWER($pattern)"
+        // The usual collations ignore case already, and LOWER would keep LIKE from using an
+        // index for "starts with".
+        .SqlServer => "$text LIKE $pattern ESCAPE '\\'"
+        _ => lower_like(text, pattern)
+    }
+}

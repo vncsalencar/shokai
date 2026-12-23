@@ -1,0 +1,63 @@
+/// A table's columns, indexes and foreign keys as sections of text to lay out, from
+/// `workspace/structure.rs`.
+namespace logic
+
+/// How a cell of the structure looks.
+@derive(Copy, Eq)
+pub enum StructureStyle {
+    /// A name, in the usual text.
+    Name
+    /// A name with the `PK` badge.
+    KeyName
+    /// Muted, in the fixed-width font.
+    Muted
+    /// Nothing there: a dash, in italics.
+    Missing
+}
+
+@derive(Eq)
+pub struct StructureCell { pub text: str, pub style: StructureStyle }
+
+@derive(Eq)
+pub struct StructureSection {
+    /// The heading, with how many rows there are.
+    pub title: str
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<StructureCell>>
+}
+
+priv fn st_name(text: str) -> StructureCell { StructureCell { text: text.clone(), style: .Name } }
+priv fn st_muted(text: str) -> StructureCell { StructureCell { text: text.clone(), style: .Muted } }
+
+pub fn structure_sections(t: db.TableStructure) -> Vec<StructureSection> {
+    let columns: Vec<Vec<StructureCell>> = [
+        [
+            StructureCell { text: c.name.clone(), style: if c.primary_key { .KeyName } else { .Name } },
+            st_muted(c.data_type),
+            st_muted(if c.nullable { "YES" } else { "NO" }),
+            match c.default { .Some(text) => st_muted(text), .None => StructureCell { text: "—", style: .Missing } },
+        ] for c in t.columns
+    ]
+    let indexes: Vec<Vec<StructureCell>> = [
+        [
+            st_name(i.name),
+            st_muted(std.text.join(i.columns, ", ")),
+            st_muted(if i.primary { "PRIMARY KEY" } else if i.unique { "UNIQUE" } else { "INDEX" }),
+        ] for i in t.indexes
+    ]
+    let out = [
+        StructureSection { title: "COLUMNS  ${columns.len()}", headers: ["Name", "Type", "Nullable", "Default"], rows: columns },
+        StructureSection { title: "INDEXES  ${indexes.len()}", headers: ["Name", "Columns", "Kind"], rows: indexes },
+    ].to_vec()
+    if t.foreign_keys.len() > 0 {
+        let keys: Vec<Vec<StructureCell>> = [
+            [
+                st_name(k.name),
+                st_muted(std.text.join(k.columns, ", ")),
+                st_muted("${k.target().display_name()} (${std.text.join(k.ref_columns, ", ")})"),
+            ] for k in t.foreign_keys
+        ]
+        out.push(StructureSection { title: "FOREIGN KEYS  ${keys.len()}", headers: ["Name", "Columns", "References"], rows: keys })
+    }
+    out
+}

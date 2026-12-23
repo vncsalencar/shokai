@@ -1,0 +1,251 @@
+/// The controls the screens are made of, in the app's own colours: `ui.kit` only knows its light
+/// and dark ones.
+namespace look
+
+pub enum Kind { Plain, Primary, Ghost, Danger, Warning }
+
+/// A button with a label, an icon or both. `off` is drawn faded and does nothing.
+pub struct Button {
+    pub label: str = ""
+    pub icon: str = ""
+    pub kind: Kind = .Plain
+    /// Kept pressed, for one that turns something on.
+    pub on: bool = false
+    pub off: bool = false
+    pub small: bool = false
+    /// Smaller still, for a button inside something else.
+    pub tiny: bool = false
+    /// Working on it: a turning ring in the icon's place, and clicks do nothing.
+    pub busy: bool = false
+    /// Shown when the pointer rests on it.
+    pub tip: str = ""
+    /// Fills the width it is given.
+    pub wide: bool = false
+}
+
+pub fn Look.button<Msg>(l: Look, mut v: ui.View<Msg>, key: str, b: Button, move msg: Msg) {
+    let t = l.t
+    let clear = ui.Color.clear()
+    let (bg, hover, press, fg) = match b.kind {
+        .Plain => (tint(t.button), tint(t.button_hover), tint(t.button_active), t.button_foreground)
+        .Primary => (tint(t.primary), tint(t.primary_hover), tint(t.primary_active), t.primary_foreground)
+        .Ghost => (clear, tint(l.faint_accent()), tint(t.button_active), t.secondary_foreground)
+        .Danger => (l.wash(t.button_danger), l.wash(t.button_danger_hover), l.wash(t.button_danger_active), t.button_danger_foreground)
+        .Warning => (l.wash(t.button_warning), l.wash(t.button_warning_hover), l.wash(t.button_warning_active), t.button_warning_foreground)
+    }
+    let held = if b.kind is .Ghost { tint(t.secondary_active) } else { press }
+    let size = if b.tiny { l.xs() } else { l.sm() }
+    let tall = l.rem * (if b.tiny { 1.25 } else if b.small { 1.5 } else { 2.0 })
+    let bare = b.label.is_empty()
+    let still = b.off || b.busy
+    let style = v.style(ui.Style {
+        bg: .Some(if b.on { held } else { bg }), radius: t.radius, focus_for: v.scope_id().child(key), focus_ink: .Some(tint(t.ring)), opacity: if b.off { 0.5 } else if b.busy { 0.8 } else { 1.0 }
+        border: .Some(tint(t.input)), border_w: if b.kind is .Plain { 1.0 } else { 0.0 }
+        hover_bg: if still { .None } else { .Some(if b.on { held } else { hover }) }, pressed_bg: if still { .None } else { .Some(press) }
+        pad: ui.Insets.xy(if bare { 0.0 } else { l.rem * (if b.tiny { 0.25 } else if b.small { 0.5 } else { 0.625 }) + (if b.kind is .Plain && !b.small && !b.tiny { 1.0 } else { 0.0 }) }, 0.0)
+    })
+    let w: ui.Sizing = if b.wide { .Fill } else if bare { .Fixed(tall) } else { .Hug }
+    v.row(key, ui.Box { w, h: .Fixed(tall), gap: l.rem * (if b.tiny || b.small { 0.25 } else { 0.5 }), align: .Center, justify: .Center, style }) { mut v =>
+        if !still { v.on_click(move msg) }
+        v.describe(ui.EXPANDED, if bare { b.tip } else { b.label })
+        v.tip(b.tip)
+        let mark = l.rem * (if b.tiny { 0.75 } else if b.small { 0.875 } else { 1.0 })
+        if b.busy { l.spinner(mut v, "icon", mark, fg) } else if !b.icon.is_empty() { l.icon(mut v, "icon", b.icon, mark, fg) }
+        if !bare { v.text("label", b.label, v.style(ink(fg, size, FACE_UI))) }
+    }
+}
+
+/// What lights up under the pointer where nothing else is drawn: gentler on a dark theme.
+pub fn Look.faint_accent(l: Look) -> theme.Color { if l.t.dark { l.t.accent.opacity(0.5) } else { l.t.accent } }
+
+/// The surface of whatever floats over the page: a menu, a list, a notification.
+pub fn Look.float(l: Look) -> ui.Style {
+    let t = l.t
+    ui.Style {
+        bg: .Some(tint(t.popover)), border: .Some(tint(t.border)), border_w: 1.0, radius: t.radius
+        shadow_blur: 8.0, shadow_dy: 4.0, shadow_alpha: if t.shadow { 0.12 } else { 0.0 }
+    }
+}
+
+/// Draws `body` over everything else with its top left corner at `x`, `y`, moved in as far as it
+/// must be to stay in the window. A press outside it sends `close`, and so does Escape.
+/// Call it last, in a `stack` that also holds the page.
+@inline
+pub fn Look.popup<Msg: std.Clone>(l: Look, mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let size = v.vp()
+    let left = std.f32.max(8.0, std.f32.min(x, size.w - w - 8.0))
+    let top = std.f32.max(8.0, std.f32.min(y, size.h - h - 8.0))
+    let over = v.style(ui.Style { overlay: true })
+    v.stack(key, ui.Box { h: .Fill, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("outside", ui.Box.fill())
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(close.clone()) } else { .Take } }
+        // A popup stands clear of the corner by padding: there is no other way to place one.
+        let place = v.style(ui.Style { pad: ui.Insets { left, top } })
+        v.col("place", ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+            let pane = v.style(ui.Style { pad: ui.Insets.all(4.0), clip_children: true, ..l.float() })
+            v.col("pane", ui.Box { w: .Fixed(w), h: .Fixed(h), style: pane }) { mut v =>
+                v.describe(ui.EXPANDED, "popup")
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// How far down a dialog stands.
+fn dialog_top(h: f32) -> f32 { std.f32.floor(h * 0.1) }
+
+/// The page behind a dialog, dimmed, and the dialog near the top of it. A press outside closes it,
+/// and so do Escape and the cross in its corner.
+@inline
+pub fn Look.dialog<Msg: std.Clone>(l: Look, mut v: ui.View<Msg>, key: str, w: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let t = l.t
+    let size = v.vp()
+    let wide = std.f32.min(w, size.w - 32.0)
+    let top = dialog_top(size.h)
+    let over = v.style(ui.Style { overlay: true, bg: .Some(l.veil(t.overlay)), pad: ui.Insets { top } })
+    v.col(key, ui.Box { h: .Fill, align: .Center, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.stack("in", ui.Box { w: .Fixed(wide) }) { mut v =>
+            let pane = v.style(l.dialog_pane())
+            v.col("pane", ui.Box { w: .Fixed(wide), h: .Hug, gap: 16.0, style: pane }) { mut v =>
+                v.describe(ui.EXPANDED, "dialog")
+                body(mut v)
+            }
+            v.on_input { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Take } else { .Pass } }
+            let corner = v.style(ui.Style { pad: ui.Insets { top: 8.0, right: 8.0 } })
+            v.row("corner", ui.Box { w: .Fixed(wide), h: .Hug, justify: .End, style: corner }) { mut v =>
+                l.button(mut v, "close", Button { icon: "x", kind: .Ghost }, close.clone())
+            }
+        }
+    }
+    v.on_input { move e => if e.kind is .Down { .. } { .Send(close.clone()) } else { .Take } }
+}
+
+fn Look.dialog_pane(l: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(tint(l.t.background)), border: .Some(tint(l.t.border)), border_w: 1.0, radius: l.t.radius_lg, pad: ui.Insets.all(17.0)
+        shadow_blur: 20.0, shadow_dy: 14.0, shadow_alpha: if l.t.shadow { 0.14 } else { 0.0 }, fade_enter: true, enter_dy: -24.0
+    }
+}
+
+/// A question that must be answered: no cross, and a press outside does nothing. Enter agrees.
+pub fn Look.alert<Msg: std.Clone>(l: Look, mut v: ui.View<Msg>, key: str, q: logic.Confirmation, move no: Msg, move yes: Msg) {
+    let t = l.t
+    let size = v.vp()
+    let wide = std.f32.min(448.0, size.w - 32.0)
+    let over = v.style(ui.Style { overlay: true, bg: .Some(l.veil(t.overlay)), pad: ui.Insets { top: dialog_top(size.h) } })
+    v.col(key, ui.Box { h: .Fill, align: .Center, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, no.clone())
+        v.key(.Enter, ui.Mods {}, yes.clone())
+        let pane = v.style(l.dialog_pane())
+        v.col("pane", ui.Box { w: .Fixed(wide), h: .Hug, gap: 16.0, style: pane }) { mut v =>
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("title", q.title, v.style(ink(t.foreground, l.base(), FACE_BOLD)))
+                l.lines(mut v, "text", q.description, wide - 34.0, t.muted_foreground, l.sm(), FACE_UI)
+            }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                l.button(mut v, "no", Button { label: "Cancel" }, no.clone())
+                l.button(mut v, "yes", Button { label: q.ok.clone(), kind: .Danger }, yes.clone())
+            }
+        }
+    }
+    v.on_input { move e => .Take }
+}
+
+/// The height of a line of running text, by its size.
+pub const LINE: f32 = 1.618
+
+/// Text that takes as many lines as it needs in the width given.
+pub fn Look.lines<Msg>(l: Look, mut v: ui.View<Msg>, key: str, text: str, w: f32, c: theme.Color, size: f32, face: u8) {
+    let font = ui.Font.sized(size, face)
+    let high = size * LINE
+    let style = v.style(ink(c, size, face))
+    v.col(key, ui.Box { h: .Hug }) { mut v =>
+        let n: u64 = 0
+        for part in wrap(mut v, text, w, font) {
+            v.row_ix(n, ui.Box { h: .Fixed(high), align: .Center }) { mut v => v.text("line", part, style) }
+            n += 1
+        }
+    }
+}
+
+/// Breaks text at spaces so that no line is wider than `w`; a word that is goes on a line alone,
+/// and is broken where it must be.
+pub fn wrap<Msg>(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(text) {
+        let now = ""
+        for word in line.split(" ") {
+            let next = if now.is_empty() { word.clone() } else { "$now $word" }
+            if v.measure_text(next, font) <= w { now = next; continue }
+            if !now.is_empty() { out.push(now) }
+            now = word.clone()
+            while v.measure_text(now, font) > w && now.len() > 1 {
+                let cut = now.len() - 1
+                while cut > 1 && (!now.is_char_boundary(cut) || v.measure_text(now[0..cut].clone(), font) > w) { cut -= 1 }
+                if !now.is_char_boundary(cut) { break }
+                out.push(now[0..cut].clone())
+                now = now[cut..now.len()].clone()
+            }
+        }
+        out.push(now)
+    }
+    out
+}
+
+/// One line of a menu or a list of choices, 26 points high at the usual text size.
+pub fn Look.choice<Msg>(l: Look, mut v: ui.View<Msg>, ix: u64, label: str, hint: str, on: bool, move msg: Msg) {
+    let t = l.t
+    let style = v.style(ui.Style {
+        radius: t.radius, pad: ui.Insets.xy(8.0, 0.0)
+        bg: if on { .Some(tint(t.accent)) } else { .None }
+        hover_bg: .Some(tint(t.accent))
+    })
+    v.row_ix(ix, ui.Box { h: .Fixed(l.sm() * 1.86), align: .Center, justify: .SpaceBetween, style }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, v.style(ink(t.popover_foreground, l.sm())))
+        if !hint.is_empty() { v.text("hint", hint, v.style(ink(t.muted_foreground, l.xs()))) }
+    }
+}
+
+/// A line of text to type in, 2 rem high. The whole of the change goes to `ui.TextField.apply_change`.
+pub fn Look.field<Msg>(l: Look, mut v: ui.View<Msg>, key: str, label: str, f: ui.TextField, send: |move ui.FieldChange| -> Msg) {
+    l.field_in(mut v, key, label, f, l.rem * 2.0, send)
+}
+
+/// An empty field shows its label in the same place, but quieter.
+fn field_ink(t: theme.Theme, f: ui.TextField) -> theme.Color { if f.value.is_empty() { t.muted_foreground } else { t.foreground } }
+
+/// The same with a height of its own: 1.5 rem in toolbars.
+pub fn Look.field_in<Msg>(l: Look, mut v: ui.View<Msg>, key: str, label: str, f: ui.TextField, h: f32, send: |move ui.FieldChange| -> Msg) {
+    let t = l.t
+    let style = v.style(ui.Style {
+        bg: .Some(tint(t.background)), border: .Some(tint(t.input)), border_w: 1.0, radius: t.radius
+        focus_ink: .Some(tint(t.ring)), caret_ink: .Some(tint(t.caret)), pad: ui.Insets.xy(9.0, 0.0), ..ink(field_ink(t, f), l.sm())
+    })
+    v.text_field(key, label, f, ui.FieldSpec { h: .Fixed(h), style }, send)
+}
+
+/// A line of text to type in with nothing drawn around it, for a container that has the frame.
+pub fn Look.bare_field<Msg>(l: Look, mut v: ui.View<Msg>, key: str, label: str, f: ui.TextField, h: f32, send: |move ui.FieldChange| -> Msg) {
+    // Left out, the kit fills it with a dark ground of its own.
+    let none: Option<ui.Color> = .Some(ui.Color.clear())
+    let style = v.style(ui.Style { bg: none, hover_bg: none, pressed_bg: none, caret_ink: .Some(tint(l.t.caret)), ..ink(field_ink(l.t, f), l.sm()) })
+    v.text_field(key, label, f, ui.FieldSpec { h: .Fixed(h), style }, send)
+}
+
+/// An error above what it is about.
+pub fn Look.banner<Msg>(l: Look, mut v: ui.View<Msg>, key: str, text: str) {
+    let t = l.t
+    let style = v.style(ui.Style { bg: .Some(l.wash(t.danger.opacity(0.12))), fade_enter: true, enter_dy: 4.0 })
+    let line = v.style(ui.Style { bg: .Some(l.wash(t.danger.opacity(0.4))) })
+    v.col(key, ui.Box { style }) { mut v =>
+        let wide = if v.placed("words") is .Some(at) { at.w } else { v.vp().w }
+        v.row("words", ui.Box { gap: l.rem * 0.5, pad: ui.Insets.xy(l.rem * 0.75, l.rem * 0.5) }) { mut v =>
+            v.col("mark", ui.Box { w: .Hug, h: .Fixed(l.sm() * LINE), justify: .Center }) { mut v => l.icon(mut v, "icon", "circle-alert", l.sm(), t.danger) }
+            l.lines(mut v, "text", text, wide - l.rem * 2.0 - l.sm(), t.danger, l.sm(), FACE_CODE)
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}

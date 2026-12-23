@@ -1,0 +1,408 @@
+/// Reads the program's arguments. Order matters in what is reported, so this follows clap step by
+/// step: a value is only looked at when the next argument shows that no more of it follows.
+namespace cmd
+
+/// An argument as it was given: its values, in order.
+struct Given { id: str, values: Vec<str> = [] }
+
+/// The arguments of a command that was understood.
+pub struct Matches {
+    /// The commands leading to it: `["connection", "add"]`, none for the app.
+    pub path: Vec<str> = []
+    /// As they came. A name that starts with `@` is a group, there with the first of its members.
+    given: Vec<Given> = []
+}
+
+pub fn Matches.has(m: Matches, id: str) -> bool { m.given.any { g => g.id == id } }
+
+pub fn Matches.all(m: Matches, id: str) -> Vec<str> {
+    match (m.given.find { g => g.id == id }) { .Some(g) => g.values.clone(), .None => [] }
+}
+
+pub fn Matches.one(m: Matches, id: str) -> Option<str> { let all = m.all(id); if all.len() > 0 { .Some(all[0].clone()) } else { .None } }
+
+/// A value that must have been given, or that has a default.
+pub fn Matches.need(m: Matches, id: str) -> str { m.one(id) ?? "" }
+
+pub fn Matches.count(m: Matches, id: str) -> u64 { (try whole(m.need(id))).ok() ?? 0 }
+
+/// What reading them came to. A `Page` is text to print instead of running anything: help or a
+/// version on standard output, or what was wrong on standard error.
+pub enum Parsed { Run(Matches), Page { text: str, status: u8 } }
+
+/// Why reading stops.
+struct Stop { text: str, status: u8 }
+
+/// An error, with what may have been meant and how the command is used.
+fn wrong(message: str, tip: str, usage: str) -> Stop {
+    let text = "${BOLD}\u{1b}[31merror:$RESET $message"
+    if tip != "" { text.push("\n\n  ${good("tip:")} $tip") }
+    if usage != "" { text.push("\n\n$usage") }
+    text.push("\n\nFor more information, try '${bold("--help")}'.\n")
+    Stop { text, status: 2 }
+}
+
+struct Pending { id: str, values: Vec<str> = [] }
+
+/// Where the reading of one command's arguments has got to.
+struct Reader {
+    cmd: Cmd
+    path: str
+    width: u64
+    given: Vec<Given> = []
+    /// An argument whose values are still being collected.
+    pending: Option<Pending> = .None
+}
+
+/// Rust's reading of a whole number: digits, with a plus sign at most.
+fn whole(text: str) -> u64 fails { base.Fault } {
+    if text == "" { fail base.Fault { msg: "cannot parse integer from empty string" } }
+    let digits = base.after(text, "+") ?? text
+    if digits == "" { fail base.Fault { msg: "invalid digit found in string" } }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b: u8 = digits.byte(i)
+        if b < '0' || b > '9' { fail base.Fault { msg: "invalid digit found in string" } }
+        let d = (b - '0').to_u64()
+        if n > (18_446_744_073_709_551_615 - d) / 10 {
+            // A bad digit further on is what gets reported.
+            for k in i..digits.len() { if digits.byte(k) < '0' || digits.byte(k) > '9' { fail base.Fault { msg: "invalid digit found in string" } } }
+            fail base.Fault { msg: "number too large to fit in target type" }
+        }
+        n = n * 10 + d
+    }
+    n
+}
+
+fn port(text: str) -> u16 fails { base.Fault } {
+    let digits = base.after(text, "-")
+    let n = whole(digits ?? text)?
+    if n > 9_223_372_036_854_775_807 {
+        fail base.Fault { msg: if digits is .Some(_) { "number too small to fit in target type" } else { "number too large to fit in target type" } }
+    }
+    if n > 65_535 || (digits is .Some(_) && n > 0) {
+        fail base.Fault { msg: "${if digits is .Some(_) { "-" } else { "" }}$n is not in 0..=65535" }
+    }
+    n.to_u16()
+}
+
+pub fn engine(name: str) -> db.DriverKind fails { base.Fault } {
+    let id = std.text.ascii_lower_str(name)
+    let known = match id {
+        "pg" | "postgresql" => "postgres"
+        "mssql" | "sql-server" => "sqlserver"
+        "mongo" => "mongodb"
+        "mariadb" => "mysql"
+        "valkey" => "redis"
+        other => other
+    }
+    match db.DriverKind.from_id(known) {
+        .Some(k) => k
+        .None => fail base.Fault { msg: "expected one of: ${std.text.join([k.info().id.clone() for k in db.DRIVERS], ", ")}" }
+    }
+}
+
+pub fn tls(name: str) -> db.SslMode fails { base.Fault } {
+    match db.SslMode.from_name(name) {
+        .Some(m) => m
+        .None => fail base.Fault { msg: "expected disable, prefer, require, verify-ca or verify-full" }
+    }
+}
+
+fn Reader.usage(r: Reader, used: Vec<str>) -> str { usage_line(r.cmd, r.path, used) }
+
+fn Reader.ids(r: Reader) -> Vec<str> { [g.id.clone() for g in r.given] }
+
+/// Checks a value that was given for an argument.
+fn check(a: Arg, value: str) fails { Stop } {
+    let problem = match a.takes {
+        .Choice(list) => {
+            if (list.any { c => c.name == value }) { return }
+            let names: Vec<str> = [c.name.clone() for c in list]
+            let like = similar(value, names)
+            let tip = if like.len() == 0 { "" } else { "a similar value exists: '${good(like[like.len() - 1])}'" }
+            let message = if value == "" { no_value(a) } else { "invalid value '${bad(value)}' for '${bold(a.name())}'${values_of(a)}" }
+            fail wrong(message, tip, "")
+        }
+        .Count => (try whole(value)).err()
+        .File => { if value == "" { fail wrong(no_value(a), "", "") }; return }
+        .Port => (try port(value)).err()
+        .Engine => (try engine(value)).err()
+        .Tls => (try tls(value)).err()
+        _ => return
+    }
+    if problem is .Some(e) { fail wrong("invalid value '${bad(value)}' for '${bold(a.name())}': ${e.msg}", "", "") }
+}
+
+fn values_of(a: Arg) -> str {
+    match a.takes {
+        .Choice(list) => "\n  [possible values: ${std.text.join([good(c.name) for c in list], ", ")}]"
+        _ => ""
+    }
+}
+
+fn no_value(a: Arg) -> str { "a value is required for '${bad(a.name())}' but none was supplied${values_of(a)}" }
+
+/// Takes in an argument that is complete.
+fn Reader.take(mut r: Reader, a: Arg, values: Vec<str>) fails { Stop } {
+    r.settle()?
+    if a.takes_value() && values.len() == 0 { fail wrong(no_value(a), "", "") }
+    match a.takes {
+        .Help => fail Stop { text: "", status: 0 }
+        .Version => fail Stop { text: "shokai $VERSION\n", status: 0 }
+        _ => {}
+    }
+    let at = r.given.find_index { g => g.id == a.id }
+    if at is .Some(_) && !a.many {
+        fail wrong("the argument '${bad(a.name())}' cannot be used multiple times", "", r.usage([]))
+    }
+    r.start(a)
+    for v in values { check(a, v)? }
+    match (r.given.find_index { g => g.id == a.id }) {
+        .Some(i) => for v in values { r.given[i].values.push(v.clone()) }
+        .None => {}
+    }
+}
+
+/// Notes that an argument, and with it its group, was given.
+fn Reader.start(mut r: Reader, a: Arg) {
+    if !(r.given.any { g => g.id == a.id }) { r.given.push(Given { id: a.id.clone() }) }
+    let group = "@${a.group}"
+    if a.group != "" && !(r.given.any { g => g.id == group }) { r.given.push(Given { id: group }) }
+}
+
+/// Ends the argument whose values were being collected.
+fn Reader.settle(mut r: Reader) fails { Stop } {
+    let .Some(p) = r.pending.clone() else { return }
+    r.pending = .None
+    if r.cmd.arg(p.id) is .Some(a) { r.take(a, p.values)? }
+}
+
+fn Reader.unknown(mut r: Reader, name: str, dashed: bool) -> Stop {
+    let tip = if dashed && r.cmd.positionals().len() > 0 { "to pass '${bad(name)}' as a value, use '${good("-- $name")}'" } else { "" }
+    wrong("unexpected argument '${bad(name)}' found", tip, r.usage([]))
+}
+
+/// A long option that isn't one: maybe a misspelling, or one that belongs after a command that
+/// comes later.
+fn Reader.unknown_long(mut r: Reader, name: str, rest: Vec<str>) -> Stop {
+    let shown = "--$name"
+    let like = similar(name, [a.long.clone() for a in r.cmd.args if a.is_option()])
+    let tip = ""
+    if like.len() > 0 {
+        let meant = like[like.len() - 1].clone()
+        if (r.cmd.args.find { a => a.long == meant }) is .Some(a) { r.start(a) }
+        tip = "a similar argument exists: '${good("--$meant")}'"
+    } else {
+        let nearest = rest.len()
+        for s in r.cmd.subs {
+            let there = similar(name, [a.long.clone() for a in s.args if a.is_option()])
+            let at = rest.find_index { w => w == s.name } ?? rest.len()
+            if there.len() > 0 && at < nearest {
+                nearest = at
+                tip = "'${good("${s.name} --${there[there.len() - 1]}")}' exists"
+            }
+        }
+        if tip == "" && r.cmd.positionals().len() > 0 { tip = "to pass '${bad(shown)}' as a value, use '${good("-- $shown")}'" }
+    }
+    wrong("unexpected argument '${bad(shown)}' found", tip, r.usage([id.clone() for id in r.ids() if !id.starts_with("@")]))
+}
+
+/// A word past the last argument by position.
+fn Reader.stray(mut r: Reader, word: str, valid: bool, trailing: bool) -> Stop {
+    let exclusive = r.cmd.arg("target") is .Some(_)
+    if trailing && !(exclusive && valid) && r.cmd.sub(word) is .Some(_) {
+        return wrong("unexpected argument '${bad(word)}' found", "subcommand '${good(word)}' exists; to use it, remove the '${bad("--")}' before it", r.usage([]))
+    }
+    if r.cmd.subs.len() > 0 {
+        if exclusive && valid { return r.clash(word) }
+        let names: Vec<str> = []
+        for s in r.cmd.subs { names.push(s.name.clone()); if s.alias != "" { names.push(s.alias.clone()) } }
+        let like = [good(n) for n in similar(word, names)]
+        let tip = if like.len() == 0 { "" } else if like.len() == 1 { "a similar subcommand exists: '${like[0]}'" } else { "some similar subcommands exist: '${std.text.join(like, "', '")}'" }
+        return wrong("unrecognized subcommand '${bad(word)}'", tip, r.usage([]))
+    }
+    r.unknown(word, !trailing && word.starts_with("-") && word.len() > 1)
+}
+
+/// A command after a target for the app.
+fn Reader.clash(r: Reader, word: str) -> Stop {
+    let prior: Vec<str> = []
+    for id in r.ids() { if r.cmd.arg(id) is .Some(a) { prior.push(bad(a.name())) } }
+    let what = if prior.len() == 1 { " '${prior[0]}'" } else { ":\n  ${std.text.join(prior, "\n  ")}" }
+    wrong("the subcommand '${bad(word)}' cannot be used with$what", "", r.usage([]))
+}
+
+fn Reader.page(r: Reader, long: bool) -> Stop { Stop { text: help_page(r.cmd, r.path, long, r.width), status: 0 } }
+
+/// What an argument with dashes came to.
+enum Dashed { Done, Waits, Value }
+
+fn Reader.long(mut r: Reader, word: str, next: Option<Arg>, rest: Vec<str>, mut valid: bool) -> Dashed fails { Stop } {
+    let cut = base.cut(word, "=")
+    let name = match cut { .Some(c) => base.tail(c.0, 2), .None => base.tail(word, 2) }
+    let .Some(a) = r.cmd.args.find { x => x.long == name && name != "" } else {
+        if next is .Some(n) && n.hyphen { return .Value }
+        let _ = try r.settle()
+        fail r.unknown_long(name, rest)
+    }
+    valid = true
+    if a.takes_value() {
+        if cut is .Some(c) { r.take(a, [c.1.clone()])?; return .Done }
+        r.settle()?
+        r.pending = .Some(Pending { id: a.id.clone() })
+        return .Waits
+    }
+    if cut is .Some(c) {
+        let used: Vec<str> = [id.clone() for id in r.ids() if !(r.cmd.arg(id) is .Some(x) && x.required)]
+        used.push(a.id.clone())
+        let _ = try r.settle()
+        fail wrong("unexpected value '${bad(c.1)}' for '${bold(a.name())}' found; no more were expected", "", r.usage(used))
+    }
+    if a.takes is .Help { r.settle()?; fail r.page(true) }
+    r.take(a, [])?
+    .Done
+}
+
+fn Reader.short(mut r: Reader, word: str, next: Option<Arg>, mut valid: bool) -> Dashed fails { Stop } {
+    let letters: Vec<str> = []
+    for c in word.chars() { let s = ""; s.push_char(c); letters.push(s) }
+    let i: u64 = 1
+    if next is .Some(n) && n.hyphen {
+        while i < letters.len() {
+            if !(r.cmd.args.any { a => a.short == letters[i] }) { return .Value }
+            i += 1
+        }
+    }
+    i = 1
+    while i < letters.len() {
+        let .Some(a) = r.cmd.args.find { x => x.short == letters[i] } else {
+            let _ = try r.settle()
+            fail r.unknown("-${letters[i]}", true)
+        }
+        valid = true
+        i += 1
+        if a.takes is .Help { r.settle()?; fail r.page(false) }
+        if !a.takes_value() { r.take(a, [])?; continue }
+        let attached = ""
+        for k in i..letters.len() { attached.push(letters[k]) }
+        if attached == "" {
+            r.settle()?
+            r.pending = .Some(Pending { id: a.id.clone() })
+            return .Waits
+        }
+        r.take(a, [base.after(attached, "=") ?? attached])?
+        return .Done
+    }
+    .Done
+}
+
+/// Reads the arguments of one command, from `at` on, and those of the command they lead to.
+fn read(c: Cmd, path: Vec<str>, words: Vec<str>, at: u64, width: u64) -> Matches fails { Stop } {
+    let name = whole_path(path)
+    let r = Reader { cmd: c.clone(), path: name, width }
+    let positionals = c.positionals()
+    let exclusive = c.arg("target") is .Some(_)
+    let place: u64 = 0
+    let valid = false
+    let trailing = false
+    // Set while the next word is a value: of an option, or of an argument that takes all.
+    let waits = false
+    let inside = false
+    let i = at
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if !trailing {
+            if !waits && !inside && !(exclusive && valid) && c.sub(word) is .Some(s) {
+                if s.name == "help" { fail help_for(c, path, words, i, width) }
+                let deeper = path.clone()
+                deeper.push(s.name.clone())
+                return read(s, deeper, words, i, width)?
+            }
+            let next: Option<Arg> = if place < positionals.len() { .Some(positionals[place].clone()) } else { .None }
+            let dashed: Dashed = .Value
+            if word == "--" {
+                trailing = true
+                continue
+            } else if word.starts_with("--") {
+                dashed = r.long(word, next, [w.clone() for w in words[i..]], mut valid)?
+            } else if word.starts_with("-") && word.len() > 1 {
+                dashed = r.short(word, next, mut valid)?
+            }
+            match dashed {
+                .Done => { waits = false; inside = false; continue }
+                .Waits => { waits = true; inside = false; continue }
+                .Value => {}
+            }
+            if waits {
+                if r.pending is .Some(p) { r.pending = .Some(Pending { id: p.id.clone(), values: [word] }) }
+                waits = false
+                continue
+            }
+        }
+        if place >= positionals.len() {
+            let _ = try r.settle()
+            fail r.stray(word, valid, trailing)
+        }
+        let a = positionals[place].clone()
+        let so_far: Vec<str> = []
+        if r.pending is .Some(p) && p.id == a.id && a.many { so_far = p.values.clone() } else { r.settle()? }
+        so_far.push(word)
+        r.pending = .Some(Pending { id: a.id.clone(), values: so_far })
+        inside = a.many
+        if !a.many { place += 1 }
+        valid = true
+    }
+    r.settle()?
+    r.validate()?
+    for a in c.args {
+        if a.default != "" && !(r.given.any { g => g.id == a.id }) { r.given.push(Given { id: a.id.clone(), values: [a.default.clone()] }) }
+    }
+    Matches { path: path.clone(), given: r.given }
+}
+
+/// The page `help a b` asks for.
+fn help_for(c: Cmd, path: Vec<str>, words: Vec<str>, at: u64, width: u64) -> Stop {
+    let here = Reader { cmd: c.clone(), path: whole_path(path), width }
+    for i in at..words.len() {
+        let .Some(s) = here.cmd.sub(words[i]) else {
+            let stop = wrong("unrecognized subcommand '${bad(words[i])}'", "", here.usage([]))
+            // `help` itself has no `--help` to point to.
+            if here.cmd.name == "help" && base.cut(stop.text, "\n\nFor more") is .Some(c) { return Stop { text: "${c.0}\n", status: 2 } }
+            return stop
+        }
+        here = Reader { path: "${here.path} ${s.name}", cmd: s, width }
+    }
+    here.page(true)
+}
+
+/// Checks the arguments of a command together.
+fn Reader.validate(r: Reader) fails { Stop } {
+    let c = r.cmd.clone()
+    let ids: Vec<str> = [id.clone() for id in r.ids() if !id.starts_with("@")]
+    if c.subs.len() > 0 && !(c.arg("target") is .Some(_)) { fail Stop { text: r.page(false).text, status: 2 } }
+    for id in ids {
+        let .Some(a) = c.arg(id) else { continue }
+        for other in ids {
+            let .Some(b) = c.arg(other) else { continue }
+            if a.conflicts != b.id && b.conflicts != a.id { continue }
+            fail wrong("the argument '${bad(a.name())}' cannot be used with '${bad(b.name())}'", "", r.usage([x.clone() for x in ids if x != b.id]))
+        }
+    }
+    let missing: Vec<Arg> = [a.clone() for a in c.args if a.required && !ids.contains(a.id)]
+    if missing.len() == 0 { return }
+    let used = ids.clone()
+    for a in missing { used.push(a.id.clone()) }
+    fail wrong("the following required arguments were not provided:\n  ${std.text.join([good(a.name()) for a in missing], "\n  ")}", "", r.usage(used))
+}
+
+/// Understands the words after the program's name. Pages are laid out for `width` columns.
+pub fn parse(words: Vec<str>, width: u64) -> Parsed {
+    match (try read(commands(), [], words, 0, width)) {
+        .Ok(m) => .Run(m.clone())
+        .Err(stop) => .Page { text: stop.text.clone(), status: stop.status }
+    }
+}
+
+fn whole_path(path: Vec<str>) -> str { if path.len() == 0 { "shokai" } else { "shokai ${std.text.join(path, " ")}" } }

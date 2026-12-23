@@ -1,0 +1,120 @@
+/// The `:` command line of `modal.blood`, with the commands worth having in a SQL editor. From
+/// `run_command` and `substitute` in `workspace/modal.rs`.
+namespace logic
+
+/// Runs a line without its `:`. Anything it doesn't know is reported.
+priv fn md_run_command(mut m: Editor, line: str) {
+    if line == "" { return }
+    if base.parse_u64(base.after(line, "+") ?? line.clone()) is .Some(row) {
+        let at = first_non_blank(m.text, line_start_of_row(m.text, if row > 0 { row - 1 } else { 0 }))
+        return md_jump(mut m, at)
+    }
+    let end: u64 = 0
+    while end < line.len() && !md_space(char_at(line, end)) { end = next_char(line, end) }
+    let name = base.part(line, 0, end)
+    match name {
+        "w" | "write" | "update" => {
+            m.out.actions.push(.Save)
+            m.message = .Some("Saved")
+        }
+        "q" | "q!" | "quit" | "close" | "bd" => m.out.actions.push(.CloseTab)
+        "wq" | "x" | "xit" | "wq!" => {
+            m.out.actions.push(.Save)
+            m.out.actions.push(.CloseTab)
+        }
+        "run" | "r" | "go" => m.out.actions.push(.RunQuery)
+        "new" | "tabnew" | "enew" => m.out.actions.push(.NewQueryTab)
+        "nb" | "notebook" => m.out.actions.push(.OpenNotebook)
+        "keys" | "help" | "h" | "pref" | "preferences" => m.out.actions.push(.OpenPreferences)
+        "noh" | "nohlsearch" => m.last_search = .None
+        _ => {
+            if name.starts_with("s") || name.starts_with("%s") || name.contains(",") {
+                md_substitute(mut m, line)
+            } else {
+                m.message = .Some("Not a command: $name")
+            }
+        }
+    }
+}
+
+/// The lines a substitution covers, from 0, by what is before its `s`.
+priv fn md_rows(m: Editor, range: str) -> (u64, u64) {
+    if range == "" {
+        let row = row_of(m.text, m.cursor())
+        return (row, row)
+    }
+    let last = row_of(m.text, m.text.len())
+    if last > 0 && m.text.ends_with("\n") { last -= 1 }
+    if range == "%" { return (0, last) }
+    let parts = range.split(",")
+    let a = base.parse_u64(parts[0].trim()) ?? 1
+    let b = if parts.len() > 1 { base.parse_u64(parts[1].trim()) ?? a } else { a }
+    (if a > 0 { a - 1 } else { 0 }, md_min(if b > 0 { b - 1 } else { 0 }, last))
+}
+
+/// `:s/old/new/`, `:%s/old/new/g`, `:3,7s/old/new/`. Literal text, not a pattern; `g` for every
+/// match on a line, `i` to ignore case.
+priv fn md_substitute(mut m: Editor, line: str) {
+    let .Some((range, rest)) = base.cut(line, "s") else {
+        m.message = .Some("Not a command: $line")
+        return
+    }
+    let first = char_at(rest, 0)
+    if first == NO_CHAR || std.text.is_alphanumeric(std.text.Char(first)) {
+        m.message = .Some("Use :s/old/new/ or :%s/old/new/g")
+        return
+    }
+    let parts = std.text.splitn(base.tail(rest, md_len(first)), std.text.from_scalar(first), 3)
+    let old = parts[0].clone()
+    let new = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let flags = if parts.len() > 2 { parts[2].clone() } else { "" }
+    if old == "" {
+        m.message = .Some("Nothing to replace")
+        return
+    }
+    let (top, bottom) = md_rows(m, range)
+    let from = line_start_of_row(m.text, top)
+    let to = line_end(m.text, line_start_of_row(m.text, bottom))
+    if to < from { to = line_end(m.text, from) }
+    let out = ""
+    let count: u64 = 0
+    // The line of the first replacement, in the new text.
+    let changed: Option<u64> = .None
+    let at = from
+    loop {
+        let end = md_min(line_end(m.text, at), to)
+        let start = out.len()
+        count += md_replace_in_line(m.text[at..end], old, new, flags.contains("g"), flags.contains("i"), mut out)
+        if changed is .None && out[start..] != m.text[at..end] { changed = .Some(from + start) }
+        if end >= to { break }
+        out.push("\n")
+        at = end + 1
+    }
+    if count == 0 {
+        m.message = .Some("Pattern not found: $old")
+        return
+    }
+    md_splice(mut m, Span { from, to }, out)
+    let cursor = first_non_blank(m.text, line_start(m.text, changed ?? from))
+    md_move_to(mut m, cursor)
+    m.message = .Some("$count substitution${if count == 1 { "" } else { "s" }}")
+}
+
+/// Adds a line to `out` with `old` replaced by `new`, once or everywhere, and says how many times.
+priv fn md_replace_in_line(line: str, old: str, new: str, every: bool, fold: bool, mut out: str) -> u64 {
+    let needle = if fold { std.text.lower(old) } else { old.clone() }
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let hit = if fold { md_find_fold(line, needle, at) } else { std.text.find_sub_in(line, at, line.len(), needle) }
+        let .Some(i) = hit else { break }
+        out.push(line[at..i])
+        out.push(new)
+        count += 1
+        at = i
+        for _ in 0..std.text.char_count(needle) { at = next_char(line, at) }
+        if !every { break }
+    }
+    out.push(line[at..])
+    count
+}

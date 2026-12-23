@@ -1,0 +1,195 @@
+/// Tables and the foreign keys between them, drawn. What they are, where they go and what the
+/// mouse does to them is `logic.Diagram`'s; this loads the structures, and `paint.blood` draws.
+/// It is a tab of its own, for a database or a schema, and a table tab's view of what is around it.
+namespace chart
+
+/// What the user did, and the size of the canvas they saw then.
+pub struct Msg { pub what: What, pub w: f32, pub h: f32 }
+
+pub enum What {
+    Press { x: f32, y: f32, clicks: u32 }
+    Drag { x: f32, y: f32 }
+    Release
+    /// The pointer came over a table's header, or left it.
+    Hover { on: bool }
+    Scroll { dx: f32, dy: f32, zoom: bool, x: f32, y: f32 }
+    Fit
+    Zoom { by: f32 }
+    Indexes
+    Arrange
+    Mermaid
+    Reload
+}
+
+pub struct State {
+    /// The connection it is on, by its id.
+    pub on: str
+    pub scope: logic.DiagramScope
+    pub d: logic.Diagram
+    /// The connection's name, for the title.
+    priv name: str = ""
+    /// The ticket of the list of tables, while it is waited for.
+    priv listing: Option<u64> = .None
+    /// The tables being read, and what has come for each: a table that can't be read stays empty.
+    priv tables: Vec<db.Relation> = []
+    priv got: Vec<Option<db.TableStructure>> = []
+    /// The structures on their way: a ticket, and the table's place in `tables`.
+    priv asked: Vec<(u64, u64)> = []
+    priv clicks: u32 = 0
+    priv on_header: bool = false
+}
+
+pub fn State.title(s: State) -> str { s.d.heading(s.name) }
+/// A Lucide name.
+pub fn State.icon(s: State) -> str { "workflow" }
+/// Whether it is waiting for the server, which its tab shows. A diagram says so itself.
+pub fn State.busy(s: State) -> bool { false }
+/// Whether closing it would lose something, and what to ask first.
+pub fn State.unsaved(s: State) -> Option<logic.Confirmation> { .None }
+/// The left and right halves of the status bar.
+pub fn State.status(s: State, cx: look.Ctx) -> (str, str) {
+    (s.title(), "Drag to move around · ${zoom_hint()} to zoom · double-click a table to open it")
+}
+
+fn zoom_hint() -> str { if std.os.target() is .MacOs { "⌘ scroll" } else { "Ctrl scroll" } }
+
+/// Menus and lists that stand over the whole window.
+pub fn over(mut v: ui.View<Msg>, s: State, cx: look.Ctx) {}
+
+pub fn State.open(on: str, scope: logic.DiagramScope, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> State needs { base.C, base.Sys } {
+    let s = State { on: on.clone(), scope: scope.clone(), d: logic.Diagram.new(scope.clone()) }
+    s.load(false, mut cx)
+    s
+}
+
+pub fn State.info(s: State) -> str { std.json.encode(s.d.info(s.on)) }
+
+pub fn State.restore(on: str, info: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Option<State> needs { base.C, base.Sys } {
+    let .Some(saved) = (try std.json.decode<logic.DiagramInfo>(info)).ok() else { return .None }
+    let scope: logic.DiagramScope = match saved.schema { .Some(name) => .Schema(name.clone()), .None => .Database }
+    .Some(State.open(on, scope, mut cx, mut cmds))
+}
+
+/// Reads the connection's tables, unless another diagram already did and `afresh` is false.
+fn State.load(mut s: State, afresh: bool, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    s.call_off(mut cx)
+    let .Some(i) = cx.link(s.on) else {
+        s.d.state = .Failed("the connection is closed")
+        return
+    }
+    s.name = cx.links[i].source.name.clone()
+    let engine = cx.links[i].credentials.params.kind
+    if !engine.is_sql() {
+        s.d.state = .Failed("${engine.info().label} has no foreign keys to draw")
+        return
+    }
+    if !afresh {
+        if cx.links[i].structures is .Some(ready) {
+            let (_, left_out) = logic.diagram_tables(cx.links[i].relations)
+            s.d.left_out = left_out
+            s.d.build(ready, logic.diagram_places_load(s.on, s.scope))
+            return
+        }
+    }
+    s.d.state = .Loading { done: 0, total: 0 }
+    s.listing = .Some(cx.desk.ask_shared(cx.links[i].conn, cx.links[i].credentials, .Relations))
+}
+
+/// Drops what is on its way.
+fn State.call_off(mut s: State, mut cx: look.Ctx) {
+    if cx.link(s.on) is .Some(i) {
+        let conn = cx.links[i].conn
+        if s.listing is .Some(ticket) { cx.desk.call_off(conn, ticket) }
+        for a in s.asked { cx.desk.call_off(conn, a.0) }
+    }
+    s.listing = .None
+    s.asked = []
+}
+
+/// Something asked for has arrived, for this tab or another.
+pub fn State.hear(mut s: State, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Reply(r) = a else { return }
+    if s.listing == .Some(r.ticket) {
+        s.listing = .None
+        match r.outcome {
+            .Relations(all) => s.read(all, mut cx)
+            .Failed(why) => s.d.state = .Failed(why.clone())
+            _ => {}
+        }
+        return
+    }
+    let .Some(i) = s.asked.find_index { t => t.0 == r.ticket } else { return }
+    if r.outcome is .Structure(found) { s.got[s.asked[i].1] = .Some(found.clone()) }
+    if !r.last { return }
+    let _ = try s.asked.remove(i)
+    let total = s.tables.len()
+    if s.asked.is_empty() { s.finish(mut cx) } else { s.d.state = .Loading { done: total - s.asked.len(), total } }
+}
+
+/// The list is in: asks for each table's structure. The connection's pool does a few at a time.
+fn State.read(mut s: State, all: Vec<db.Relation>, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let .Some(i) = cx.link(s.on) else { return }
+    let (tables, left_out) = logic.diagram_tables(all)
+    s.d.left_out = left_out
+    s.got = []
+    for n in 0..tables.len() {
+        s.got.push(.None)
+        s.asked.push((cx.desk.ask_shared(cx.links[i].conn, cx.links[i].credentials, .Structure(tables[n].clone())), n))
+    }
+    s.tables = tables
+    if s.asked.is_empty() { s.finish(mut cx) } else { s.d.state = .Loading { done: 0, total: s.asked.len() } }
+}
+
+/// Everything has come: draws it, and leaves it for the connection's next diagram.
+fn State.finish(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let loaded: Vec<logic.DiagramTable> = []
+    for n in 0..s.tables.len() {
+        if s.got[n] is .Some(found) { loaded.push(logic.DiagramTable { relation: s.tables[n].clone(), structure: found.clone() }) }
+    }
+    s.tables = []
+    s.got = []
+    s.d.build(loaded, logic.diagram_places_load(s.on, s.scope))
+    if cx.link(s.on) is .Some(i) { cx.links[i].structures = .Some(loaded) }
+}
+
+pub fn State.on(mut s: State, move msg: Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    // Until something is done to it, a diagram is drawn fitted to the canvas, whatever its size.
+    let _ = s.d.fit_when_ready(msg.w, msg.h)
+    match msg.what {
+        .Press { x, y, clicks } => { s.clicks = clicks; s.d.press(x, y) }
+        .Drag { x, y } => { let _ = s.d.drag_to(x, y) }
+        .Release => {
+            let moved = s.d.drag is .Some(drag) && drag.moved
+            let done = s.d.release(if moved { 1 } else { s.clicks.to_u64() })
+            if done.save { logic.diagram_places_save(s.on, s.scope, s.d.places()) }
+            if done.open is .Some(relation) { cx.wish(.OpenTable { on: s.on.clone(), relation: relation.clone(), filters: [], preview: false }) }
+        }
+        .Hover { on } => s.on_header = on
+        // The wheel's down is the canvas's up.
+        .Scroll { dx, dy, zoom, x, y } => s.d.scroll(0.0 - dx, 0.0 - dy, zoom, x, y)
+        .Fit => s.d.needs_fit = true
+        .Zoom { by } => s.d.zoom_by(by, msg.w / 2.0, msg.h / 2.0)
+        .Indexes => {
+            s.d.show_indexes = !s.d.show_indexes
+            // Taller or shorter tables need new room.
+            s.d.place(logic.diagram_places_load(s.on, s.scope))
+        }
+        .Arrange => { s.d.arrange(); logic.diagram_places_save(s.on, s.scope, []) }
+        .Mermaid => { cx.wish(.Copy { text: s.d.mermaid() }); cx.say(.Success, "Copied the diagram as Mermaid.") }
+        .Reload => s.load(true, mut cx)
+    }
+}
+
+/// The tab came to the front: the focus goes to what it is for.
+pub fn State.focus(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    cmds.focus(cx.here.child("chart").child("canvas"))
+}
+
+/// The settings changed, or the connection's tables were read again. One that couldn't be loaded
+/// tries again, since the connection may be back.
+pub fn State.refresh(mut s: State, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.d.state is .Failed(_) && cx.link(s.on) is .Some(i) && !cx.links[i].relations.is_empty() { s.load(false, mut cx) }
+}
+
+/// The tab is going: calls off what it asked for and writes what is pending.
+pub fn State.close(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } { s.call_off(mut cx) }

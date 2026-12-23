@@ -1,0 +1,617 @@
+/// Vim and Helix keys for the SQL editors: a modal layer over whatever widget holds the text. In
+/// normal mode the widget is read-only and every key comes here; insert mode hands the keys back
+/// to it. This is a state machine over plain data, from `workspace/modal.rs`; drawing the block
+/// cursor, the badge and the field under the editor is left to the screens.
+///
+/// How a screen uses it: `press` each key first, apply `Outcome.edits` to the widget in order, then
+/// its selection, and pass the key on to the widget when it wasn't `handled`. Whatever the widget
+/// changes by itself comes back through `Editor.edited`, `Editor.selected` or `Editor.undone`.
+///
+/// Every key becomes an `MdCmd`, and every change is recorded as the commands that made it, which
+/// is what `.` replays.
+namespace logic
+
+/// Which keys the SQL editors take.
+@derive(Copy, Eq)
+pub enum EditorKeys { Standard, Vim, Helix }
+
+/// As the settings file spells it; anything else is plain typing.
+pub fn EditorKeys.from_id(id: str) -> EditorKeys {
+    match id {
+        "vim" => .Vim
+        "helix" => .Helix
+        _ => .Standard
+    }
+}
+
+pub fn EditorKeys.id(k: EditorKeys) -> str {
+    match k {
+        .Standard => "standard"
+        .Vim => "vim"
+        .Helix => "helix"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum EditMode {
+    Normal
+    Insert
+    /// Vim's character-wise visual mode, or Helix's select (extend) mode.
+    Visual
+    /// Vim's line-wise visual mode, or Helix's line selection.
+    VisualLine
+}
+
+@derive(Copy, Eq)
+pub enum CursorShape { Bar, Block }
+
+/// The field under the editor: a search, or a `:` command line.
+@derive(Copy, Eq)
+pub enum EditorPrompt { Search { forward: bool }, Command }
+
+/// The sign in front of the field.
+pub fn EditorPrompt.sign(p: EditorPrompt) -> str {
+    match p {
+        .Search { forward } => if forward { "/" } else { "?" }
+        .Command => ":"
+    }
+}
+
+/// One change of the text: the bytes `from..to`, as they are after the edits before it, become
+/// `text`, and the caret goes after it.
+@derive(Eq)
+pub struct TextEdit { pub from: u64, pub to: u64, pub text: str }
+
+/// What a key or a `:` command asks of the rest of the app.
+@derive(Copy, Eq)
+pub enum EditorAction {
+    Save
+    CloseTab
+    RunQuery
+    NewQueryTab
+    OpenNotebook
+    OpenPreferences
+}
+
+@derive(Copy, Eq)
+pub enum UndoStep { Undo, Redo }
+
+/// What a key did.
+@derive(Eq)
+pub struct Outcome {
+    /// Whether the key was taken here. When not, the widget handles it as it usually would,
+    /// though without changing the text while `Editor.readonly` says so.
+    pub handled: bool = true
+    /// To apply to the widget's text, in order.
+    pub edits: Vec<TextEdit> = []
+    /// The widget's own history is to step; tell the result to `Editor.undone`. There are never
+    /// edits after it.
+    pub undo: Option<UndoStep> = .None
+    pub actions: Vec<EditorAction> = []
+}
+
+@derive(Copy, Eq)
+priv enum MdOp { Delete, Yank, Change, Upper, Lower, Toggle, Indent, Outdent }
+
+@derive(Copy, Eq)
+priv enum MdInsert { Before, After, LineStart, LineEnd, OpenBelow, OpenAbove }
+
+/// What a command is waiting for.
+@derive(Copy, Eq)
+priv enum MdPending {
+    None
+    /// An operator wants a motion, a text object or itself again.
+    Operator { op: MdOp }
+    /// `g` was pressed, after an operator or not.
+    Go { op: Option<MdOp> }
+    /// Helix's `m` was pressed.
+    Match
+    /// A text object wants its kind: `iw`, `a(`.
+    Object { op: Option<MdOp>, inner: bool }
+    /// `f`, `t` and friends want their character.
+    Find { kind: FindKind, op: Option<MdOp> }
+    /// `r` wants the replacement.
+    Replace
+}
+
+/// One key's worth of meaning.
+@derive(Eq)
+priv enum MdCmd {
+    Escape
+    Insert { kind: MdInsert }
+    Move { motion: Motion }
+    Count { n: u64 }
+    Digit { d: u64 }
+    Operator { op: MdOp }
+    OperatorToEnd { op: MdOp }
+    Char { c: u32 }
+    Go
+    Match
+    FindPrefix { kind: FindKind }
+    RepeatFind { reverse: bool }
+    DeleteChar { back: bool }
+    ReplacePrefix
+    Join
+    Paste { before: bool }
+    Undo { redo: bool }
+    Visual { linewise: bool }
+    Collapse
+    SelectAll
+    Search { forward: bool }
+    SearchWord { forward: bool }
+    CommandLine
+    /// Text typed in insert mode, as captured when it ended.
+    Typed { text: str }
+    Repeat
+}
+
+/// The modal state of one editor, and the text and selection it works on.
+pub struct Editor {
+    pub keys: EditorKeys
+    pub mode: EditMode = .Insert
+    pub text: str = ""
+    /// The widget's selection, and its caret: at one end of it.
+    pub selection: Span = Span { from: 0, to: 0 }
+    pub caret: u64 = 0
+    /// What was last deleted or yanked, and whether it was whole lines.
+    pub register: str = ""
+    pub register_linewise: bool = false
+    /// The field under the editor, while it is open. The screen shows it with the focus and
+    /// answers with `Editor.confirm` or `Editor.cancel`.
+    pub prompt: Option<EditorPrompt> = .None
+    /// Feedback from the last command, part of `Editor.label` until the next key.
+    pub message: Option<str> = .None
+    /// What `n` looks for, and which way.
+    pub last_search: Option<(str, bool)> = .None
+    priv pending: MdPending = .None
+    priv count: Option<u64> = .None
+    /// Where a visual selection started.
+    priv anchor: Option<u64> = .None
+    /// The character the cursor is on while there is a selection, and the selection it belongs to.
+    /// The caret sits at one end of the selection, which isn't always that character.
+    priv head: Option<(u64, Span)> = .None
+    /// The column `j` and `k` try to keep, in characters.
+    priv column: Option<u64> = .None
+    priv last_find: Option<(FindKind, u32)> = .None
+    /// Where insert mode began, so the typing can be recorded.
+    priv insert_start: Option<u64> = .None
+    /// The change being recorded, and the last complete one.
+    priv recording: Option<Vec<MdCmd>> = .None
+    priv last_change: Vec<MdCmd> = []
+    priv replaying: bool = false
+    /// What the key being handled has done so far.
+    priv out: Outcome = Outcome {}
+}
+
+/// An editor over a text, with the cursor at its start: in normal mode with Vim or Helix keys, and
+/// always typing with standard ones.
+pub fn Editor.new(keys: EditorKeys, text: str) -> Editor {
+    let m = Editor { keys, text: text.clone() }
+    m.set_keys(keys)
+    m
+}
+
+/// Follows the preference: switching keys on puts the editor in normal mode, switching them off
+/// hands it back whole.
+pub fn Editor.set_keys(mut m: Editor, keys: EditorKeys) {
+    m.keys = keys
+    m.pending = .None
+    m.count = .None
+    m.anchor = .None
+    m.prompt = .None
+    md_set_mode(mut m, if keys is .Standard { .Insert } else { .Normal })
+}
+
+/// Another text altogether, with the cursor at its start.
+pub fn Editor.set_text(mut m: Editor, text: str) {
+    m.text = text.clone()
+    m.insert_start = if m.mode is .Insert { .Some(0) } else { .None }
+    md_move_to(mut m, 0)
+}
+
+/// The widget changed its text itself, by typing, completion or pasting: `from..to` became `text`
+/// and the caret is after it.
+pub fn Editor.edited(mut m: Editor, from: u64, to: u64, text: str) { md_replace(mut m, from, to, text) }
+
+/// The widget's selection changed, with the mouse say. `anchor` is where it began and `caret` where
+/// the caret is.
+pub fn Editor.selected(mut m: Editor, anchor: u64, caret: u64) {
+    m.selection = Span { from: md_min(anchor, caret), to: md_max(anchor, caret) }
+    m.caret = caret
+}
+
+/// The widget undid or redid what `Outcome.undo` asked for: its text now, and where its selection
+/// starts. The cursor to show is in the editor afterwards.
+pub fn Editor.undone(mut m: Editor, text: str, at: u64) {
+    m.text = text.clone()
+    let start = md_onto_line(m.text, md_min(at, m.text.len()))
+    md_move_to(mut m, start)
+    if m.selecting() { md_set_mode(mut m, .Normal) }
+}
+
+pub fn Editor.selecting(m: Editor) -> bool { m.mode is .Visual | .VisualLine }
+
+/// Whether the widget must leave the text alone.
+pub fn Editor.readonly(m: Editor) -> bool { !(m.keys is .Standard) && !(m.mode is .Insert) }
+
+/// A bar while typing. The block of the other modes covers the character at `Editor.cursor`, and
+/// isn't drawn while the field under the editor has the focus.
+pub fn Editor.shape(m: Editor) -> CursorShape { if m.readonly() { .Block } else { .Bar } }
+
+/// The character the cursor is on: the block in normal mode, the moving end of a selection.
+pub fn Editor.cursor(m: Editor) -> u64 {
+    if m.head is .Some((head, span)) && span == m.selection { return head }
+    // A selection made some other way, with the mouse say: the caret sits after its last
+    // character.
+    if !m.selection.is_empty() && m.caret == m.selection.to { return prev_char(m.text, m.selection.to) }
+    m.caret
+}
+
+/// What the badge in the corner says: the mode, with the count and the keys waiting for more.
+pub fn Editor.label(m: Editor) -> Option<str> {
+    if m.keys is .Standard { return .None }
+    let label = match m.mode {
+        .Normal => "NORMAL"
+        .Insert => "INSERT"
+        .Visual => if m.keys is .Vim { "VISUAL" } else { "SELECT" }
+        .VisualLine => if m.keys is .Vim { "V-LINE" } else { "SELECT" }
+    }
+    if m.count is .Some(n) { label = "$n $label" }
+    match m.pending {
+        .None => {}
+        .Operator { op } => label.push(md_op_label(op))
+        .Go { .. } => label.push(" g")
+        .Match => label.push(" m")
+        .Object { op, inner } => return .Some("$label${md_opt_op_label(op)} ${if inner { "i" } else { "a" }}")
+        .Find { kind, op } => {
+            let key = match kind {
+                .Forward => "f"
+                .Back => "F"
+                .TillForward => "t"
+                .TillBack => "T"
+            }
+            return .Some("$label${md_opt_op_label(op)} $key")
+        }
+        .Replace => label.push(" r")
+    }
+    if m.message is .Some(message) { return .Some("$message  ·  $label") }
+    .Some(label)
+}
+
+priv fn md_op_label(op: MdOp) -> str {
+    match op {
+        .Delete => " d"
+        .Yank => " y"
+        .Change => " c"
+        .Upper => " gU"
+        .Lower => " gu"
+        .Toggle => " g~"
+        .Indent => " >"
+        .Outdent => " <"
+    }
+}
+
+priv fn md_opt_op_label(op: Option<MdOp>) -> str { match op { .Some(o) => md_op_label(o), .None => "" } }
+
+/// Handles a key. While `Editor.prompt` is open the field has the keys, all but Escape.
+pub fn Editor.press(mut m: Editor, key: Key) -> Outcome {
+    if m.keys is .Standard { return Outcome { handled: false } }
+    if m.prompt is .Some(_) {
+        if key.is_plain("escape") { return m.cancel() }
+        return Outcome { handled: false }
+    }
+    let cmd = md_command(m, key)
+    if cmd is .Some(c) {
+        md_exec(mut m, c)
+        return md_take_outcome(mut m)
+    }
+    // A key that would type, or change the text some other way, does nothing here.
+    Outcome { handled: m.readonly() && key.types() }
+}
+
+/// The field under the editor was confirmed with this in it. The editor gets the focus back.
+pub fn Editor.confirm(mut m: Editor, entered: str) -> Outcome {
+    let .Some(prompt) = m.prompt else { return Outcome {} }
+    m.prompt = .None
+    match prompt {
+        .Search { forward } => if entered != "" {
+            m.last_search = .Some((entered.clone(), forward))
+            md_motion(mut m, .SearchNext)
+        }
+        .Command => md_run_command(mut m, entered.trim())
+    }
+    md_take_outcome(mut m)
+}
+
+/// The field under the editor was left. The editor gets the focus back.
+pub fn Editor.cancel(mut m: Editor) -> Outcome {
+    m.prompt = .None
+    Outcome {}
+}
+
+priv fn md_take_outcome(mut m: Editor) -> Outcome { std.mem.replace(mut m.out, Outcome {}) }
+
+// ----- the text and the selection -----
+
+priv fn md_replace(mut m: Editor, from: u64, to: u64, text: str) {
+    let next = std.text.with_capacity(m.text.len() - (to - from) + text.len())
+    next.push(m.text[..from])
+    next.push(text)
+    next.push(m.text[to..])
+    m.text = next
+    let at = from + text.len()
+    m.selection = Span { from: at, to: at }
+    m.caret = at
+}
+
+/// Replaces a span with text, leaving the cursor after it.
+priv fn md_splice(mut m: Editor, s: Span, text: str) {
+    md_replace(mut m, s.from, s.to, text)
+    m.out.edits.push(TextEdit { from: s.from, to: s.to, text: text.clone() })
+}
+
+priv fn md_move_to(mut m: Editor, at: u64) {
+    m.head = .None
+    m.selection = Span { from: at, to: at }
+    m.caret = at
+}
+
+/// Selects a span with the cursor on `head`, one of its characters. The caret is always at the end;
+/// `head` says where the cursor really is.
+priv fn md_select(mut m: Editor, s: Span, head: u64) {
+    m.selection = s
+    m.caret = s.to
+    m.head = .Some((head, s))
+}
+
+priv fn md_set_mode(mut m: Editor, mode: EditMode) {
+    m.mode = mode
+    if !m.selecting() { m.anchor = .None }
+}
+
+priv fn md_take_count(mut m: Editor) -> u64 {
+    let n = m.count ?? 1
+    m.count = .None
+    if n == 0 { 1 } else { n }
+}
+
+// ----- recording for `.` -----
+
+/// Starts recording a change, remembering any count typed before it.
+priv fn md_begin_change(mut m: Editor, move first: MdCmd) {
+    if m.replaying { return }
+    let steps: Vec<MdCmd> = []
+    if m.count is .Some(n) { steps.push(.Count { n }) }
+    steps.push(first)
+    m.recording = .Some(steps)
+}
+
+priv fn md_record(mut m: Editor, cmd: MdCmd) {
+    if m.replaying { return }
+    if m.recording is .Some(steps) {
+        let more = steps.clone()
+        more.push(cmd.clone())
+        m.recording = .Some(more)
+    }
+}
+
+/// A change is complete when the editor is back in normal mode with nothing pending.
+priv fn md_after(mut m: Editor) {
+    if m.replaying || !(m.mode is .Normal) || !(m.pending is .None) { return }
+    if m.recording is .Some(steps) {
+        m.last_change = steps.clone()
+        m.recording = .None
+    }
+}
+
+priv fn md_repeat(mut m: Editor) {
+    // A recorded change can hold a `.` pressed halfway through it; replaying that would never end.
+    if m.last_change.len() == 0 || m.replaying { return }
+    let steps = m.last_change.clone()
+    let count = m.count
+    m.count = .None
+    m.replaying = true
+    for i in 0..steps.len() {
+        if i == 0 && count is .Some(_) {
+            // A count typed before `.` replaces the recorded one.
+            m.count = count
+            if steps[0] is .Count { .. } { continue }
+        }
+        md_exec(mut m, steps[i])
+    }
+    m.replaying = false
+    if !(m.mode is .Normal) { md_enter_normal(mut m) }
+}
+
+// ----- the command interpreter -----
+
+priv fn md_pending_op(m: Editor) -> Option<MdOp> { if m.pending is .Operator { op } { .Some(op) } else { .None } }
+
+priv fn md_exec(mut m: Editor, cmd: MdCmd) {
+    md_record(mut m, cmd)
+    m.message = .None
+    md_run(mut m, cmd)
+    md_after(mut m)
+}
+
+priv fn md_run(mut m: Editor, cmd: MdCmd) {
+    match cmd {
+        .Escape => {
+            if !(m.pending is .None) || m.count is .Some(_) {
+                m.pending = .None
+                m.count = .None
+            } else {
+                md_enter_normal(mut m)
+            }
+        }
+        .CommandLine => md_open_prompt(mut m, .Command)
+        .Count { n } => m.count = .Some(n)
+        .Digit { d } => {
+            if d == 0 && m.count is .None {
+                md_motion(mut m, .LineStart)
+            } else {
+                m.count = .Some(md_digit(m.count ?? 0, d))
+            }
+        }
+        .Insert { kind } => md_insert_key(mut m, kind)
+        .Move { motion } => md_motion(mut m, motion)
+        .Operator { op } => md_operator(mut m, op)
+        .OperatorToEnd { op } => {
+            md_begin_change(mut m, .OperatorToEnd { op })
+            m.pending = .Operator { op }
+            md_motion(mut m, .LineEnd)
+        }
+        .Char { c } => md_char(mut m, c)
+        .Go => m.pending = .Go { op: md_pending_op(m) }
+        .Match => {
+            if m.pending is .Match {
+                m.pending = .None
+                md_motion(mut m, .MatchBracket)
+            } else {
+                m.pending = .Match
+            }
+        }
+        .FindPrefix { kind } => m.pending = .Find { kind, op: md_pending_op(m) }
+        .RepeatFind { reverse } => if m.last_find is .Some((kind, c)) {
+            md_motion(mut m, .Find { kind: if reverse { kind.reversed() } else { kind }, c })
+        }
+        .DeleteChar { back } => {
+            if m.keys is .Helix {
+                md_select_line(mut m)
+            } else {
+                md_begin_change(mut m, .DeleteChar { back })
+                md_delete_char(mut m, back)
+            }
+        }
+        .ReplacePrefix => {
+            md_begin_change(mut m, .ReplacePrefix)
+            m.pending = .Replace
+        }
+        .Join => {
+            md_begin_change(mut m, .Join)
+            md_join(mut m)
+        }
+        .Paste { before } => {
+            md_begin_change(mut m, .Paste { before })
+            md_paste(mut m, before)
+        }
+        .Undo { redo } => {
+            m.pending = .None
+            m.count = .None
+            m.out.undo = .Some(if redo { .Redo } else { .Undo })
+        }
+        .Visual { linewise } => md_visual(mut m, linewise)
+        .Collapse => {
+            let cursor = m.cursor()
+            md_move_to(mut m, cursor)
+            m.anchor = .None
+            m.pending = .None
+            m.count = .None
+            if !(m.mode is .Insert) { md_set_mode(mut m, .Normal) }
+        }
+        .SelectAll => {
+            m.anchor = .Some(0)
+            let end = m.text.len()
+            let head = prev_char(m.text, end)
+            md_select(mut m, Span { from: 0, to: end }, head)
+        }
+        .Search { forward } => md_open_prompt(mut m, .Search { forward })
+        .SearchWord { forward } => md_search_word(mut m, forward)
+        // Only meaningful on replay: type what was typed.
+        .Typed { text } => if m.replaying {
+            let at = m.cursor()
+            md_splice(mut m, Span { from: at, to: at }, text)
+        }
+        .Repeat => md_repeat(mut m)
+    }
+}
+
+/// One more digit of a count, which stops growing before it overflows.
+priv fn md_digit(n: u64, d: u64) -> u64 { if n > 1_000_000_000_000 { n } else { n * 10 + d } }
+
+priv fn md_open_prompt(mut m: Editor, prompt: EditorPrompt) {
+    m.prompt = .Some(prompt)
+    m.pending = .None
+}
+
+// ----- modes -----
+
+priv fn md_enter_normal(mut m: Editor) {
+    m.pending = .None
+    m.count = .None
+    let cursor = m.cursor()
+    if m.mode is .Insert {
+        // What was typed goes into the recording, then the cursor steps back one as Vim's does.
+        let start = m.insert_start
+        m.insert_start = .None
+        if start is .Some(from) && !m.replaying && cursor >= from && m.recording is .Some(steps) {
+            // The Escape was already recorded; the typing goes before it.
+            let more = steps.clone()
+            let escape = (try more.pop()).ok()
+            more.push(.Typed { text: base.part(m.text, from, cursor) })
+            if escape is .Some(e) { more.push(e.clone()) }
+            m.recording = .Some(more)
+        }
+        if m.keys is .Vim { cursor = prev_char_in_line(m.text, cursor) }
+    }
+    md_move_to(mut m, cursor)
+    md_set_mode(mut m, .Normal)
+}
+
+priv fn md_enter_insert(mut m: Editor, at: u64) {
+    m.pending = .None
+    m.count = .None
+    md_move_to(mut m, at)
+    m.insert_start = .Some(at)
+    md_set_mode(mut m, .Insert)
+}
+
+priv fn md_insert_key(mut m: Editor, kind: MdInsert) {
+    let visual = m.keys is .Vim && m.selecting()
+    if visual && kind is .OpenBelow { return md_swap_anchor(mut m) }
+    if kind is .Before | .After && (visual || !(m.pending is .None)) {
+        // `i` and `a` after an operator or in visual mode begin a text object.
+        let op = md_pending_op(m)
+        if op is .Some(_) || m.selecting() {
+            m.pending = .Object { op, inner: kind is .Before }
+            return
+        }
+    }
+    md_begin_change(mut m, .Insert { kind })
+    md_insert(mut m, kind)
+}
+
+priv fn md_insert(mut m: Editor, kind: MdInsert) {
+    let cursor = m.cursor()
+    let s = m.selection
+    // Helix inserts at either end of the selection.
+    let around = m.keys is .Helix && !s.is_empty()
+    // Vim's `I` and `A` in visual mode: before or after the selection, its whole lines in line-wise
+    // mode.
+    let visual = m.keys is .Vim && m.selecting()
+    let lines = visual && m.mode is .VisualLine
+    let at = match kind {
+        .LineStart => {
+            if visual && !lines { s.from } else { first_non_blank(m.text, line_start(m.text, if lines { s.from } else { cursor })) }
+        }
+        .LineEnd => {
+            if visual && !lines { s.to } else { line_end(m.text, if lines { md_max(prev_char(m.text, s.to), s.from) } else { cursor }) }
+        }
+        .Before => if around { s.from } else { cursor }
+        .After => if around { s.to } else { next_char_in_line(m.text, cursor) }
+        .OpenBelow | .OpenAbove => {
+            let start = line_start(m.text, cursor)
+            let indent = base.part(m.text, start, md_indent_end(m.text, start))
+            if kind is .OpenBelow {
+                let end = line_end(m.text, cursor)
+                md_splice(mut m, Span { from: end, to: end }, "\n$indent")
+                end + 1 + indent.len()
+            } else {
+                md_splice(mut m, Span { from: start, to: start }, "$indent\n")
+                start + indent.len()
+            }
+        }
+    }
+    md_enter_insert(mut m, at)
+}
+

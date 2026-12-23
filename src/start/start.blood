@@ -1,0 +1,385 @@
+/// The connections screen: the saved projects and connections on the left, and the form for one on
+/// the right.
+namespace start
+
+/// The text fields, by their place in `State.fields`.
+const SEARCH: u64 = 0
+const URL: u64 = 1
+const NAME: u64 = 2
+const HOST: u64 = 3
+const PORT: u64 = 4
+const USER: u64 = 5
+const PASSWORD: u64 = 6
+const DATABASE: u64 = 7
+const PATH: u64 = 8
+const SOCKET: u64 = 9
+const CA: u64 = 10
+const CERT: u64 = 11
+const KEY: u64 = 12
+const SSH_HOST: u64 = 13
+const SSH_PORT: u64 = 14
+const SSH_USER: u64 = 15
+const SSH_KEY: u64 = 16
+const SSH_SECRET: u64 = 17
+const PROJECT: u64 = 18
+const FIELDS: u64 = 19
+
+pub enum Msg {
+    Typed { at: u64, change: ui.FieldChange }
+    /// Typing paused: a URL in the field fills the form, unless something was typed since.
+    Paused { at: u64, count: u64 }
+    /// Enter in the URL box.
+    Fill
+    /// Ctrl+V with no field to take it.
+    PasteUrl
+    Options { act: code.Act }
+    /// Shows a password, or hides it again.
+    Reveal { ssh: bool }
+    Driver { what: look.Choosing }
+    Tag { tag: store.Tag }
+    Ssl { ix: u64 }
+    Safety { ix: u64 }
+    Ssh
+    Keep
+    Advanced
+    /// Picks a file for a field.
+    Browse { at: u64 }
+    Test
+    Save
+    Connect
+    Duplicate
+    Delete
+    New
+    NewProject
+    /// A press on a row of the list: the second in a row opens it.
+    Press { row: Pick, clicks: u32 }
+    /// The arrow keys, and Enter, in the list.
+    Walk { down: bool }
+    Open
+    Member { id: str }
+    SaveProject
+    OpenProject
+    DeleteProject
+    Preferences
+    Scroll { key: ui.Id, to: f32 }
+    /// Every second, while the screen that asked is still the one on show.
+    Tick { life: u64 }
+}
+
+/// What it asks of the app.
+pub enum Go {
+    Stay
+    /// The connection answered: open a workspace with it. `credentials` are those that worked, with
+    /// the passwords in them, so the credential store isn't asked again.
+    Connection { saved: store.Saved, credentials: work.Credentials }
+    Project { project: store.Project }
+}
+
+/// What the form is about.
+@derive(Eq)
+pub enum Pick { New, Saved { id: str }, NewProject, Project { id: str } }
+
+/// What testing the form came to.
+enum Tested { Not, Passed { text: str }, Failed { why: str } }
+
+/// A connection being opened. `saved` is false for one from the command line.
+struct Opening { conn: u64, ticket: u64, saved: Option<store.Saved> }
+
+/// Something asked of the app, with the number its answer carries.
+enum Asked { File { at: u64 }, Url, Options, Delete { id: str }, DeleteProject { id: str } }
+
+fn blank() -> Vec<ui.TextField> { [ui.TextField {} for _ in 0..FIELDS] }
+
+pub struct State {
+    pub go: Go = .Stay
+    /// The number `Go.Connection` was opened on. It is still open: go on with it, or close it.
+    pub conn: u64 = 0
+    kept: store.Store = store.Store.none()
+    /// When the file was last seen to change.
+    seen: i64 = 0
+    /// Which screen this is, for its `Tick`.
+    life: u64 = 0
+    pick: Pick = .New
+    fields: Vec<ui.TextField> = blank()
+    options: code.Editor = code.Editor.new("")
+    password_shown: bool = false
+    secret_shown: bool = false
+    kind: db.DriverKind = .Postgres
+    drivers: look.Choice = look.Choice {}
+    ssl: db.SslMode = .Prefer
+    tag: store.Tag = .None
+    safety: store.Safety = .ByTag
+    ssh: bool = false
+    /// Whether the passwords go in the credential store.
+    keep: bool = true
+    advanced: bool = false
+    /// Goes up with every key in a field a URL can go in.
+    typed: u64 = 0
+    /// The name the last URL chose, which the next may replace, but never one the user typed.
+    auto_name: Option<str> = .None
+    /// The project's connections, in the order they were ticked.
+    members: Vec<str> = []
+    /// The connection and ticket of a test under way.
+    testing: Option<(u64, u64)> = .None
+    tested: Tested = .Not
+    opening: Option<Opening> = .None
+    /// The number the credential store's work is done on, in order, and the saves to hear of.
+    vault: u64 = 0
+    keeping: Vec<u64> = []
+    asked: Vec<(u64, Asked)> = []
+    /// Why the last thing asked for didn't work.
+    error: Option<str> = .None
+    /// Something worth knowing that stopped nothing.
+    notice: Option<str> = .None
+}
+
+/// `initial` is a URL or a file from the command line, to connect to at once. It isn't saved.
+pub fn State.open(initial: Option<str>, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> State needs { base.C, base.Sys } {
+    let s = State { kept: store.Store.load(), life: cx.number(), vault: cx.number() }
+    s.notice = s.kept.warning.clone()
+    s.seen = s.kept.modified()
+    match initial {
+        .Some(target) => {
+            s.new_connection()
+            match (try db.ConnectParams.parse(target)) {
+                .Ok(p) => { s.fill(p); s.connect(p, .None, mut cx) }
+                .Err(e) => s.error = .Some(e.msg.clone())
+            }
+        }
+        .None => s.first()
+    }
+    cmds.focus(list_at())
+    cmds.after(std.time.millis(1000), .Tick { life: s.life })
+    s
+}
+
+/// The node of this screen in the window.
+fn here() -> ui.Id { ui.key("root").child("page").child("start").child("screen").child("body") }
+fn list_at() -> ui.Id { here().child("list") }
+
+pub fn State.on(mut s: State, move msg: Msg, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match move msg {
+        .Typed { at, change } => s.type_in(at, change, mut cmds)
+        .Paused { at, count } => if count == s.typed { s.paused(at) }
+        .Fill => { let text = s.trimmed(URL); if text != "" { s.fill_url(text) } }
+        .PasteUrl => s.ask(.Url, mut cx) { ask => .Paste { ask } }
+        .Options { act } => match s.options.act(act) {
+            .Nothing => {}
+            .Copy { text } => cx.wish(.Copy { text })
+            .Find { .. } => {}
+            .Paste => s.ask(.Options, mut cx) { ask => .Paste { ask } }
+        }
+        .Reveal { ssh } => if ssh { s.secret_shown = !s.secret_shown } else { s.password_shown = !s.password_shown }
+        .Driver { what } => match what {
+            .Open { at } => s.drivers = look.Choice { open: .Some(at), lit: driver_ix(s.kind) }
+            .Light { ix } => s.drivers.lit = ix
+            .Pick { ix } => { s.drivers = look.Choice {}; if ix < db.DRIVERS.len() { s.set_driver(db.DRIVERS[ix]) } }
+            .Close => s.drivers = look.Choice {}
+        }
+        .Tag { tag } => s.tag = tag
+        .Ssl { ix } => s.ssl = db.SSL_MODES[ix]
+        .Safety { ix } => s.safety = store.SAFETIES[ix]
+        .Ssh => { s.ssh = !s.ssh; s.hush() }
+        .Keep => s.keep = !s.keep
+        .Advanced => s.advanced = !s.advanced
+        .Browse { at } => {
+            let title = if at == PATH { "Open" } else { "Choose" }
+            s.ask(.File { at }, mut cx) { ask => .PickFile { ask, dialog: ui.FileDialog { title: title.clone() } } }
+        }
+        .Test => s.test(mut cx)
+        .Save => { let _ = s.save(mut cx) }
+        .Connect => s.save_and_connect(mut cx)
+        .Duplicate => s.duplicate(mut cx)
+        .Delete => if s.saved() is .Some(c) {
+            let question = logic.Confirmation { title: "Delete “${c.name}”?", description: "This removes the saved connection and its saved password.", ok: "Delete" }
+            s.ask(.Delete { id: c.id.clone() }, mut cx) { ask => .Ask { ask, question: question.clone() } }
+        }
+        .New => s.new_connection()
+        .NewProject => { s.new_project(); cmds.focus(project_name_at()) }
+        .Press { row, clicks } => {
+            cmds.focus(list_at())
+            s.select(row)
+            if clicks == 2 { s.open_picked(mut cx) }
+        }
+        .Walk { down } => s.walk(down)
+        .Open => s.open_picked(mut cx)
+        .Member { id } => match (s.members.find_index { m => m == id }) {
+            .Some(i) => { let _ = try s.members.remove(i) }
+            .None => s.members.push(id)
+        }
+        .SaveProject => { let _ = s.save_project() }
+        .OpenProject => s.open_project(mut cx)
+        .DeleteProject => if s.project() is .Some(p) {
+            let question = logic.Confirmation { title: "Delete “${p.name}”?", description: "This removes the project and its saved tabs. Its connections stay saved.", ok: "Delete" }
+            s.ask(.DeleteProject { id: p.id.clone() }, mut cx) { ask => .Ask { ask, question: question.clone() } }
+        }
+        .Preferences => cx.wish(.ShowPreferences)
+        .Scroll { key, to } => cmds.scroll(key, to)
+        .Tick { life } => if life == s.life {
+            s.watch()
+            cmds.after(std.time.millis(1000), .Tick { life })
+        }
+    }
+}
+
+/// Asks the app for something, remembering what for.
+fn State.ask(mut s: State, move what: Asked, mut cx: look.Ctx, wish: |u64| -> look.Wish) {
+    let ask = cx.number()
+    s.asked.push((ask, what))
+    cx.wish(wish(ask))
+}
+
+fn State.asked_for(mut s: State, ask: u64) -> Option<Asked> {
+    let .Some(i) = s.asked.find_index({ a => a.0 == ask }) else { return .None }
+    match (try s.asked.remove(i)) { .Ok((_, what)) => .Some(what), .Err(_) => .None }
+}
+
+pub fn State.hear(mut s: State, a: look.Answer, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    match a {
+        .Reply(r) => s.reply(r, mut cx)
+        .Pasted { ask, text } => match s.asked_for(ask) {
+            .Some(.Url) => {
+                let url = text.trim().clone()
+                if text == "" { return }
+                if looks_like_url(url) { s.fill_url(url) } else { s.error = .Some("The clipboard doesn't hold a connection URL.") }
+            }
+            .Some(.Options) => s.options.insert(text)
+            _ => {}
+        }
+        .Files { ask, paths } => if s.asked_for(ask) is .Some(.File { at }) && paths.len() > 0 {
+            s.fields[at].set(paths[0])
+            if at == PATH && s.trimmed(NAME) == "" { s.fields[NAME].set(base.file_stem(paths[0])) }
+            s.hush()
+        }
+        .Agreed { ask, yes } => match s.asked_for(ask) {
+            .Some(.Delete { id }) => if yes { s.delete(id, mut cx) }
+            .Some(.DeleteProject { id }) => if yes {
+                match (try s.kept.remove_project(id)) {
+                    .Ok(_) => { s.new_project(); cmds.focus(project_name_at()) }
+                    .Err(e) => s.error = .Some("Couldn't delete: ${e.msg}")
+                }
+            }
+            _ => {}
+        }
+        .Named { .. } | .Do { .. } => {}
+    }
+}
+
+/// Takes in what the command line, the MCP server or another window saved. The form is left alone,
+/// unless what it is about is gone.
+fn State.watch(mut s: State) needs { base.C, base.Sys } {
+    let now = s.kept.modified()
+    if now == s.seen { return }
+    s.seen = now
+    s.kept.refresh()
+    let gone = match s.pick {
+        .Saved { id } => s.kept.get(id) is .None
+        .Project { id } => s.kept.project(id) is .None
+        .New | .NewProject => false
+    }
+    if gone { s.first() }
+}
+
+/// Selects the first connection, or starts a new one when there is none.
+fn State.first(mut s: State) {
+    let all = s.kept.sorted()
+    if all.is_empty() { s.new_connection() } else { s.select(.Saved { id: all[0].id.clone() }) }
+}
+
+fn State.saved(s: State) -> Option<store.Saved> { match s.pick { .Saved { id } => s.kept.get(id), _ => .None } }
+fn State.project(s: State) -> Option<store.Project> { match s.pick { .Project { id } => s.kept.project(id), _ => .None } }
+
+/// Clears what the last test or attempt came to.
+fn State.hush(mut s: State) { s.error = .None; s.tested = .Not }
+
+// ---- the list
+
+/// The projects that match the search, by their name or one of their connections'.
+fn State.projects_shown(s: State) -> Vec<store.Project> {
+    let want = std.text.lower(s.fields[SEARCH].value)
+    [p.clone() for p in s.kept.sorted_projects() if std.text.lower(p.name).contains(want) || s.kept.members(p).any({ c => std.text.lower(c.name).contains(want) })]
+}
+
+fn State.connections_shown(s: State) -> Vec<store.Saved> {
+    let want = std.text.lower(s.fields[SEARCH].value)
+    [c.clone() for c in s.kept.sorted() if std.text.lower(c.name).contains(want) || std.text.lower(c.summary()).contains(want)]
+}
+
+fn State.walk(mut s: State, down: bool) {
+    let rows: Vec<Pick> = [Pick.Project { id: p.id.clone() } for p in s.projects_shown()]
+    for c in s.connections_shown() { rows.push(.Saved { id: c.id.clone() }) }
+    if rows.is_empty() { return }
+    let next = match (rows.find_index { r => r == s.pick }) {
+        .None => 0u64
+        .Some(i) => if down { std.num.min(i + 1, rows.len() - 1) } else if i > 0 { i - 1 } else { 0u64 }
+    }
+    s.select(rows[next])
+}
+
+fn State.select(mut s: State, row: Pick) {
+    match row {
+        .New => s.new_connection()
+        .NewProject => s.new_project()
+        .Saved { id } => {
+            let .Some(c) = s.kept.get(id) else { return }
+            s.pick = row.clone()
+            s.tag = c.tag
+            s.safety = c.safety
+            s.keep = c.save_password
+            s.fields[NAME].set(c.name)
+            // The passwords stay where they are until they're needed, so looking through the list
+            // never asks to unlock anything.
+            s.fill(c.connect_params())
+            s.hush()
+        }
+        .Project { id } => {
+            let .Some(p) = s.kept.project(id) else { return }
+            s.pick = row.clone()
+            s.fields[PROJECT].set(p.name)
+            s.members = [c.id.clone() for c in s.kept.members(p)]
+            s.hush()
+        }
+    }
+}
+
+fn State.open_picked(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    match s.pick {
+        .Saved { .. } => s.save_and_connect(mut cx)
+        .Project { .. } => s.open_project(mut cx)
+        _ => {}
+    }
+}
+
+// ---- projects
+
+fn project_name_at() -> ui.Id { here().child("project").child("fields").child("scroll").child("content").child("middle").child("column").child("name").child("field").child("text") }
+
+fn State.new_project(mut s: State) {
+    s.pick = .NewProject
+    s.fields[PROJECT].set("")
+    s.members = []
+    s.hush()
+}
+
+fn State.save_project(mut s: State) -> Option<store.Project> needs { base.C, base.Sys } {
+    let name = s.trimmed(PROJECT)
+    if name == "" { s.error = .Some("Give the project a name."); return .None }
+    if s.members.is_empty() { s.error = .Some("Pick at least one connection for the project."); return .None }
+    let old = s.project() ?? store.Project { id: store.new_id(), name: "" }
+    let p = store.Project { name, connections: s.members.clone(), ..old }
+    if (try s.kept.put_project(p)) is .Err(e) { s.error = .Some("Couldn't save: ${e.msg}"); return .None }
+    s.pick = .Project { id: p.id.clone() }
+    s.error = .None
+    .Some(p)
+}
+
+fn State.open_project(mut s: State, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    if s.save_project() is .Some(project) { s.leave(.Project { project: project.clone() }, mut cx) }
+}
+
+/// Hands over to the app. What the credential store still has to do is done first.
+fn State.leave(mut s: State, move go: Go, mut cx: look.Ctx) {
+    s.go = move go
+    s.life = 0
+    cx.desk.close(s.vault)
+}

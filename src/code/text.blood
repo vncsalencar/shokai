@@ -1,0 +1,537 @@
+/// A code editor's text: the caret and selection, edits with undo, and the rows it folds and wraps
+/// into. Offsets are bytes. `view.blood` draws it; nothing here knows of `ui`.
+namespace code
+
+/// One replaced stretch, so that highlighters and modal keys can follow the text.
+@derive(Eq, Show)
+pub struct Change { pub at: u64, pub removed: str, pub inserted: str }
+
+/// What undo puts back. `join` says it goes together with the step before it.
+struct Step { change: Change, anchor: u64, caret: u64, join: bool, more: Vec<Cursor> = [] }
+
+/// A caret beside the main one, and what it has selected.
+@derive(Copy, Eq, Show)
+pub struct Cursor { pub anchor: u64, pub caret: u64, goal: Option<u64> = .None }
+
+/// The kind of edit just made: more of the same joins its undo step.
+@derive(Copy, Eq)
+enum Run { None, Typing, Back, Delete }
+
+/// A drawn row: the bytes `from..to` of line `line`. A wrapped line has more than one.
+@derive(Copy, Eq, Show)
+pub struct Row { pub line: u64, pub from: u64, pub to: u64 }
+
+/// Lines `first + 1` to `last` hidden under `first`.
+@derive(Copy, Eq, Show)
+pub struct Fold { pub first: u64, pub last: u64 }
+
+pub struct Editor {
+    pub text: str = ""
+    pub anchor: u64 = 0u64
+    pub caret: u64 = 0u64
+    /// The other carets, when there are several, in no order. See `cursors.blood`.
+    pub more: Vec<Cursor> = []
+    /// What the user can't change; code still can.
+    pub read_only: bool = false
+    pub wrap: bool = false
+    pub indent: u64 = 2u64
+    /// The brackets and quotes that close themselves, each opener before its closer: `()[]`.
+    pub pairs: str = ""
+    /// Whether the caret is in a comment or a string, where brackets are only text. The owner, who
+    /// has the colours, sets it before each act.
+    pub literal: bool = false
+    /// As tall as its text, so that it needn't scroll past the end.
+    pub snug: bool = false
+    /// How a line comment starts, for Ctrl+/.
+    pub comment: str = "--"
+    /// The input method's unfinished text, drawn at the caret.
+    pub preedit: str = ""
+    pub focused: bool = false
+    /// Every change since the owner last took them: `std.mem.take(mut e.changes)`.
+    pub changes: Vec<Change> = []
+    /// Goes up with every change of the text.
+    pub rev: u64 = 0u64
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    /// The view keeps the caret in sight until the wheel moves it away.
+    pub follow: bool = true
+    pub dragging: bool = false
+    /// What of the view the pointer is over, which shows the folds and the scrollbar.
+    pub over: Over = .Away
+    /// Where on the scrollbar's thumb it is held.
+    grab: Option<f32> = .None
+    /// The corner a selection by columns began at, as a row and a cell.
+    block: Option<(u64, u64)> = .None
+    starts: Vec<u64> = []
+    rows: Vec<Row> = []
+    /// The columns `rows` was wrapped for; 0 for no wrap.
+    wrapped: u64 = 0u64
+    folds: Vec<Fold> = []
+    /// The column vertical moves aim for, in cells.
+    goal: Option<u64> = .None
+    /// Where a drag by words or lines began.
+    grip_from: u64 = 0u64
+    grip_to: u64 = 0u64
+    clicks: u32 = 1u32
+    undos: Vec<Step> = []
+    redos: Vec<Step> = []
+    run: Run = .None
+}
+
+@derive(Copy, Eq)
+pub enum Over { Away, Numbers, Text, Bar }
+
+pub fn Editor.new(text: str) -> Editor {
+    let e = Editor {}
+    e.set_text(text)
+    e
+}
+
+/// Another text altogether: no history, caret at the start.
+pub fn Editor.set_text(mut e: Editor, text: str) {
+    e.text = text.clone()
+    e.anchor = 0u64
+    e.caret = 0u64
+    e.undos.clear()
+    e.redos.clear()
+    e.folds.clear()
+    e.changes.clear()
+    e.run = .None
+    e.more = []
+    e.scroll_x = 0.0
+    e.scroll_y = 0.0
+    e.reindex()
+}
+
+priv fn Editor.reindex(mut e: Editor) {
+    e.rev += 1u64
+    e.starts.clear()
+    e.starts.push(0u64)
+    let at = 0u64
+    let n = e.text.len()
+    while at < n {
+        let end = std.text.find_byte_in(e.text, at, n, '\n')
+        if end >= n { break }
+        e.starts.push(end + 1u64)
+        at = end + 1u64
+    }
+    e.lay_rows(e.wrapped)
+}
+
+pub fn Editor.line_count(e: Editor) -> u64 { e.starts.len() }
+pub fn Editor.line_from(e: Editor, line: u64) -> u64 { e.starts[line] }
+/// The end of the line, before its newline.
+pub fn Editor.line_to(e: Editor, line: u64) -> u64 {
+    if line + 1u64 < e.starts.len() { e.starts[line + 1u64] - 1u64 } else { e.text.len() }
+}
+
+/// The last item of `xs` whose key is not past `at`.
+priv fn last_at(n: u64, at: u64, key: |u64| -> u64) -> u64 {
+    let lo = 0u64
+    let hi = n
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if key(mid) <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Editor.line_at(e: Editor, at: u64) -> u64 { last_at(e.starts.len(), at, { i => e.starts[i] }) }
+pub fn Editor.row_count(e: Editor) -> u64 { e.rows.len() }
+pub fn Editor.row(e: Editor, ix: u64) -> Row { e.rows[ix] }
+pub fn Editor.row_at(e: Editor, at: u64) -> u64 { last_at(e.rows.len(), at, { i => e.rows[i].from }) }
+
+/// How many cells of the fixed-width grid a character fills after `col` of them.
+priv fn cells(c: std.text.Char, col: u64) -> u64 {
+    if c == 9 { return 4u64 - col % 4u64 }
+    if c >= 32 && c < 127 { return 1u64 }
+    std.text.char_width(c)
+}
+
+/// The cell column of byte `at` in a row that starts at `from`.
+pub fn Editor.column(e: Editor, from: u64, at: u64) -> u64 {
+    let col = 0u64
+    let i = from
+    while i < at {
+        let d = std.text.decode_char(e.text, i)
+        col += cells(d.c, col)
+        i += d.len
+    }
+    col
+}
+
+/// The byte whose cell is at or after `want`, no further than `to`.
+pub fn Editor.byte_at(e: Editor, from: u64, to: u64, want: u64) -> u64 {
+    let col = 0u64
+    let i = from
+    while i < to && col < want {
+        let d = std.text.decode_char(e.text, i)
+        let w = cells(d.c, col)
+        if col + w > want { break }
+        col += w
+        i += d.len
+    }
+    // Marks that sit on the character before belong to it.
+    while i < to && i > from {
+        let d = std.text.decode_char(e.text, i)
+        if cells(d.c, col) > 0u64 { break }
+        i += d.len
+    }
+    i
+}
+
+/// Folds and wraps the lines into rows, `cols` cells wide; 0 for no wrap.
+pub fn Editor.lay_rows(mut e: Editor, cols: u64) {
+    e.wrapped = cols
+    e.rows.clear()
+    let fold = 0u64
+    let line = 0u64
+    while line < e.starts.len() {
+        let from = e.starts[line]
+        let to = e.line_to(line)
+        if cols == 0u64 || to - from <= cols && std.text.is_ascii(e.text[from..to]) && !e.text[from..to].contains("\t") {
+            e.rows.push(Row { line, from, to })
+        } else {
+            let at = from
+            loop {
+                let end = e.byte_at(at, to, cols)
+                if end >= to { e.rows.push(Row { line, from: at, to }); break }
+                if end == at { end = at + std.text.decode_char(e.text, at).len }
+                let cut = end
+                while cut > at && std.text.byte(e.text, cut - 1u64) != ' ' { cut -= 1u64 }
+                if cut > at { end = cut }
+                e.rows.push(Row { line, from: at, to: end })
+                at = end
+            }
+        }
+        while fold < e.folds.len() && e.folds[fold].last <= line { fold += 1u64 }
+        line = if fold < e.folds.len() && e.folds[fold].first == line { e.folds[fold].last + 1u64 } else { line + 1u64 }
+    }
+}
+
+/// Hides lines `first + 1` to `last`, or shows them when `first` is folded already.
+pub fn Editor.toggle_fold(mut e: Editor, first: u64, last: u64) {
+    match (e.folds.find_index { f => f.first == first }) {
+        .Some(i) => { let _ = try e.folds.remove(i) }
+        .None => {
+            if last <= first || last >= e.starts.len() { return }
+            e.folds.retain { f => f.last < first || f.first > last }
+            e.folds.push(Fold { first, last })
+            e.folds.sort_by_key { f => f.first }
+            e.more = []
+            let line = e.line_at(e.caret)
+            if line > first && line <= last { let at = e.line_to(first); e.select(at, at) }
+        }
+    }
+    e.lay_rows(e.wrapped)
+}
+
+pub fn Editor.is_folded(e: Editor, line: u64) -> bool { e.folds.any { f => f.first == line } }
+
+/// The selection's bytes, in order.
+pub fn Editor.range(e: Editor) -> (u64, u64) {
+    if e.anchor < e.caret { (e.anchor, e.caret) } else { (e.caret, e.anchor) }
+}
+
+pub fn Editor.selected(e: Editor) -> str {
+    let (a, b) = e.range()
+    e.text[a..b].clone()
+}
+
+priv fn Editor.near(e: Editor, at: u64) -> u64 {
+    std.text.floor_char_boundary(e.text, if at > e.text.len() { e.text.len() } else { at })
+}
+
+/// Selects from `anchor` to `caret` and brings the caret into sight, opening the fold it is in.
+pub fn Editor.select(mut e: Editor, anchor: u64, caret: u64) {
+    e.anchor = e.near(anchor)
+    e.caret = e.near(caret)
+    e.goal = .None
+    e.run = .None
+    e.follow = true
+    let line = e.line_at(e.caret)
+    if e.folds.any({ f => line > f.first && line <= f.last }) {
+        e.folds.retain { f => line <= f.first || line > f.last }
+        e.lay_rows(e.wrapped)
+    }
+}
+
+/// Replaces the bytes `from..to`; the caret goes after the new text. One undo step, or a part of
+/// the last one with `join`.
+pub fn Editor.replace(mut e: Editor, from: u64, to: u64, with: str, join: bool = false) {
+    if from == to && with.is_empty() { return }
+    let removed = e.text[from..to].clone()
+    let step = Step {
+        change: Change { at: from, removed: removed.clone(), inserted: with.clone() }
+        anchor: e.anchor, caret: e.caret, join, more: e.more.clone()
+    }
+    e.put(from, to, with)
+    e.changes.push(Change { at: from, removed: move removed, inserted: with.clone() })
+    e.undos.push(move step)
+    e.redos.clear()
+    e.anchor = from + with.len()
+    e.caret = e.anchor
+    e.goal = .None
+    e.follow = true
+}
+
+/// Changes the text and what counts its lines, and nothing else.
+priv fn Editor.put(mut e: Editor, from: u64, to: u64, with: str) {
+    let first = e.line_at(from)
+    let gone = e.line_at(to) - first
+    let next = "${e.text[0u64..from]}$with${e.text[to..e.text.len()]}"
+    e.text = move next
+    let came = std.text.count(with, "\n")
+    if gone != came || gone > 0u64 {
+        e.folds.retain { f => f.last < first || f.first > first + gone }
+        for i in 0u64..e.folds.len() {
+            if e.folds[i].first > first {
+                e.folds[i] = Fold { first: e.folds[i].first + came - gone, last: e.folds[i].last + came - gone }
+            }
+        }
+    }
+    e.reindex()
+}
+
+pub fn Editor.undo(mut e: Editor) -> bool {
+    let any = false
+    loop {
+        let .Some(s) = (try e.undos.pop()).ok() else { break }
+        any = true
+        let c = s.change
+        e.put(c.at, c.at + c.inserted.len(), c.removed)
+        e.changes.push(Change { at: c.at, removed: c.inserted.clone(), inserted: c.removed.clone() })
+        let (anchor, caret, join, more) = (s.anchor, s.caret, s.join, s.more.clone())
+        e.redos.push(move s)
+        e.select(anchor, caret)
+        e.more = move more
+        if !join { break }
+    }
+    any
+}
+
+pub fn Editor.redo(mut e: Editor) -> bool {
+    let any = false
+    loop {
+        let .Some(s) = (try e.redos.pop()).ok() else { break }
+        any = true
+        let c = s.change
+        e.put(c.at, c.at + c.removed.len(), c.inserted)
+        e.changes.push(c.clone())
+        let end = c.at + c.inserted.len()
+        e.undos.push(move s)
+        e.more = []
+        e.select(end, end)
+        let more = !e.redos.is_empty() && e.redos[e.redos.len() - 1u64].join
+        if !more { break }
+    }
+    any
+}
+
+/// Puts `with` in place of the selection, as pasting does.
+pub fn Editor.insert(mut e: Editor, with: str) {
+    let (a, b) = e.range()
+    e.replace(a, b, with)
+    e.run = .None
+}
+
+/// Typed text. All that is typed before the caret goes elsewhere is one undo step.
+pub fn Editor.type_text(mut e: Editor, with: str) {
+    let (a, b) = e.range()
+    e.replace(a, b, with, e.run == .Typing && a == b)
+    e.run = .Typing
+}
+
+/// The character after `at`, with the marks that sit on it.
+pub fn Editor.next(e: Editor, at: u64) -> u64 {
+    if at >= e.text.len() { return at }
+    let i = at + std.text.decode_char(e.text, at).len
+    while i < e.text.len() && e.sits(i) { i += std.text.decode_char(e.text, i).len }
+    i
+}
+
+pub fn Editor.prev(e: Editor, at: u64) -> u64 {
+    let i = at
+    while i > 0u64 {
+        i = e.near(i - 1u64)
+        if !e.sits(i) { break }
+    }
+    i
+}
+
+/// Whether the character at `at` is drawn over the one before it.
+priv fn Editor.sits(e: Editor, at: u64) -> bool {
+    let c = std.text.decode_char(e.text, at).c
+    c >= 128 && cells(c, 0u64) == 0u64
+}
+
+/// 0 for space, 1 for a word's characters, 2 for the rest.
+pub fn Editor.kind(e: Editor, at: u64) -> u8 {
+    let c = std.text.decode_char(e.text, at).c
+    if c == 32 || c == 9 || c == 10 { 0u8 } else if c == 95 || std.text.is_alphanumeric(c) { 1u8 } else { 2u8 }
+}
+
+/// The end of the word after `at`.
+pub fn Editor.word_right(e: Editor, at: u64) -> u64 {
+    let n = e.text.len()
+    let i = at
+    while i < n && e.kind(i) == 0u8 { i = e.next(i) }
+    if i < n {
+        let k = e.kind(i)
+        while i < n && e.kind(i) == k { i = e.next(i) }
+    }
+    i
+}
+
+/// The start of the word before `at`.
+pub fn Editor.word_left(e: Editor, at: u64) -> u64 {
+    let i = at
+    while i > 0u64 && e.kind(e.prev(i)) == 0u8 { i = e.prev(i) }
+    if i > 0u64 {
+        let k = e.kind(e.prev(i))
+        while i > 0u64 && e.kind(e.prev(i)) == k { i = e.prev(i) }
+    }
+    i
+}
+
+/// The word, run of spaces or run of signs around `at`.
+pub fn Editor.word(e: Editor, at: u64) -> (u64, u64) {
+    let line = e.line_at(at)
+    let (from, to) = (e.line_from(line), e.line_to(line))
+    if from == to { return (from, to) }
+    let i = if at >= to { e.prev(to) } else { at }
+    let k = e.kind(i)
+    let (a, b) = (i, i)
+    while a > from && e.kind(e.prev(a)) == k { a = e.prev(a) }
+    while b < to && e.kind(b) == k { b = e.next(b) }
+    (a, b)
+}
+
+/// Moves the caret, dragging the selection along with `extend`.
+pub fn Editor.go(mut e: Editor, to: u64, extend: bool) {
+    let anchor = if extend { e.anchor } else { to }
+    e.select(anchor, to)
+}
+
+/// Up or down by rows, holding the column.
+pub fn Editor.go_rows(mut e: Editor, by: i64, extend: bool) {
+    let (a, b) = e.range()
+    // From a selection, up starts at its top and down at its bottom.
+    if a < b && !extend { e.caret = if by < 0i64 { a } else { b } }
+    let ix = e.row_at(e.caret)
+    let r = e.rows[ix]
+    let goal = e.goal ?? e.column(r.from, e.caret)
+    let to = ix.to_i64() + by
+    let at = if to < 0i64 { 0u64 } else if to.to_u64() >= e.rows.len() { e.text.len() } else {
+        let n = e.rows[to.to_u64()]
+        let b = e.byte_at(n.from, n.to, goal)
+        // The end of a wrapped row is the start of the next one.
+        if b == n.to && to.to_u64() + 1u64 < e.rows.len() && e.rows[to.to_u64() + 1u64].from == b && b > n.from { e.prev(b) } else { b }
+    }
+    e.go(at, extend)
+    e.goal = .Some(goal)
+}
+
+/// The first line of the selection and the last one it has text on.
+pub fn Editor.lines(e: Editor) -> (u64, u64) {
+    let (a, b) = e.range()
+    let first = e.line_at(a)
+    let last = e.line_at(b)
+    (first, if last > first && b == e.starts[last] { last - 1u64 } else { last })
+}
+
+/// Changes each selected line through `change` as one undo step, and selects them all.
+priv fn Editor.each_line(mut e: Editor, change: |str, mut str| -> ()) {
+    let (first, last) = e.lines()
+    let (from, to) = (e.line_from(first), e.line_to(last))
+    let out: str = ""
+    for l in first..last + 1u64 {
+        if l > first { out.push("\n") }
+        let line = e.text[e.line_from(l)..e.line_to(l)].clone()
+        change(line, mut out)
+    }
+    let single = e.anchor == e.caret
+    let back = e.line_to(last) - e.caret
+    let size = out.len()
+    // Only what differs is replaced, so that other carets on the line stay where they are.
+    let same = 0u64
+    while same < size && same < to - from && std.text.byte(out, same) == std.text.byte(e.text, from + same) { same += 1u64 }
+    let end = 0u64
+    while end < size - same && end < to - from - same && std.text.byte(out, size - 1u64 - end) == std.text.byte(e.text, to - 1u64 - end) { end += 1u64 }
+    let new = out[same..size - end].clone()
+    e.replace(from + same, to - end, new)
+    if single { let at = if back > size { from } else { from + size - back }; e.select(at, at) } else { e.select(from, from + size) }
+}
+
+pub fn Editor.shift_lines(mut e: Editor, out: bool) {
+    let pad = std.text.repeat(" ", e.indent)
+    let most = e.indent
+    e.each_line { l, mut to =>
+        let n = 0u64
+        while out && n < most && n < l.len() && std.text.byte(l, n) == ' ' { n += 1u64 }
+        if n < most { n = 0u64 }
+        if !out && !l.is_empty() { to.push(pad) }
+        to.push(l[n..l.len()])
+    }
+}
+
+/// Comments the selected lines out, or back in when they all are.
+pub fn Editor.toggle_comment(mut e: Editor) {
+    let mark = e.comment.clone()
+    let (first, last) = e.lines()
+    let all = true
+    for l in first..last + 1u64 {
+        let t = std.text.trim(e.text[e.line_from(l)..e.line_to(l)])
+        if !t.is_empty() && !t.starts_with(mark) { all = false }
+    }
+    e.each_line { l, mut to =>
+        let n = 0u64
+        while n < l.len() && std.text.byte(l, n) == ' ' { n += 1u64 }
+        to.push(l[0u64..n])
+        if n < l.len() && all {
+            n += mark.len()
+            if n < l.len() && std.text.byte(l, n) == ' ' { n += 1u64 }
+        } else if n < l.len() {
+            to.push(mark)
+            to.push(" ")
+        }
+        to.push(l[n..l.len()])
+    }
+}
+
+/// Moves the selected lines past their neighbour.
+pub fn Editor.move_lines(mut e: Editor, down: bool) {
+    let (first, last) = e.lines()
+    if (if down { last + 1u64 >= e.starts.len() } else { first == 0u64 }) { return }
+    let (a, c) = (e.anchor - e.line_from(first), e.caret - e.line_from(first))
+    let body = e.text[e.line_from(first)..e.line_to(last)].clone()
+    let other = if down { last + 1u64 } else { first - 1u64 }
+    let with = e.text[e.line_from(other)..e.line_to(other)].clone()
+    if down {
+        e.replace(e.line_from(first), e.line_to(other), "$with\n$body")
+        let at = e.line_from(first + 1u64)
+        e.select(at + a, at + c)
+    } else {
+        e.replace(e.line_from(other), e.line_to(last), "$body\n$with")
+        let at = e.line_from(other)
+        e.select(at + a, at + c)
+    }
+}
+
+/// Every place `needle` is, whatever its case unless `exact`; no more than `most`.
+pub fn Editor.find(e: Editor, needle: str, exact: bool = false, most: u64 = 10000u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if needle.is_empty() { return out }
+    let at = 0u64
+    while out.len() < most {
+        let hit = if exact { (try std.text.find_from(e.text, needle, at)).ok() } else { (try std.text.find_fold_from(e.text, needle, at)).ok() }
+        let .Some(i) = hit else { break }
+        let end = i + needle.len()
+        // A folded match may be longer or shorter than the needle where case changes a letter's size.
+        end = e.near(end)
+        if end <= i { break }
+        out.push((i, end))
+        at = end
+    }
+    out
+}

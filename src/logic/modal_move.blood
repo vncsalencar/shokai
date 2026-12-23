@@ -1,0 +1,188 @@
+/// How the keys of `modal.blood` move the cursor, extend a selection and complete a command that
+/// waits for a character: motions, `g`, `m`, `f`, `r` and text objects.
+namespace logic
+
+/// `count` steps of a motion from `at`, however large the count.
+priv fn md_steps(m: Editor, motion: Motion, at: u64, count: u64, column: u64) -> u64 {
+    if motion is .SearchNext | .SearchPrev {
+        let .Some((needle, forward)) = m.last_search else { return at }
+        return md_search_times(m.text, at, needle, forward == (motion is .SearchNext), count)
+    }
+    // Brackets lead back and forth between two places.
+    let left = if motion is .MatchBracket && count > 4 { 3 + (count - 3) % 2 } else { count }
+    let i = at
+    while left > 0 {
+        let next = motion.step(m.text, i, column)
+        if next == i { break }
+        i = next
+        left -= 1
+    }
+    i
+}
+
+/// Moves, extends a selection, or completes a pending operator with the range the motion covers.
+priv fn md_motion(mut m: Editor, motion: Motion) {
+    if motion is .Find { kind, c } { m.last_find = .Some((kind, c)) }
+    if m.keys is .Helix && m.mode is .Normal && m.pending is .None {
+        if md_helix_selection(mut m, motion) is .Some(step) {
+            m.anchor = .Some(if step.head == step.span.from { prev_char(m.text, step.span.to) } else { step.span.from })
+            md_select(mut m, step.span, step.head)
+            m.column = .None
+            return
+        }
+    }
+    let count = md_take_count(mut m)
+    let cursor = m.cursor()
+    let column = m.column ?? 0
+    if motion is .Up | .Down {
+        if m.column is .None { column = std.text.char_count(m.text[line_start(m.text, cursor)..cursor]) }
+        m.column = .Some(column)
+    } else {
+        m.column = .None
+    }
+    let target = md_steps(m, motion, cursor, count, column)
+
+    if m.pending is .Operator { op } {
+        m.pending = .None
+        // A character or bracket that isn't there is no reason to change the one under the cursor.
+        if target == cursor && (!motion.inclusive() || motion is .MatchBracket | .Find { .. }) { return }
+        let s = Span { from: md_min(target, cursor), to: md_max(target, cursor) }
+        if motion.inclusive() { s.to = next_char(m.text, s.to) }
+        if motion.linewise() { s = line_span(m.text, s.from, s.to) }
+        // `cw` behaves like `ce`: the trailing space stays.
+        if op is .Change && motion is .WordForward | .BigWordForward { s.to = md_trim_end(m.text, s.from, s.to) }
+        return md_operate(mut m, op, s, motion.linewise())
+    }
+    md_arrive(mut m, cursor, target)
+}
+
+/// The byte before a span's end, but not before its start.
+priv fn md_last(s: Span) -> u64 { if s.to > s.from { s.to - 1 } else { s.from } }
+
+/// Moves to `target`, or extends the selection there in a visual mode.
+priv fn md_arrive(mut m: Editor, cursor: u64, target: u64) {
+    if !m.selecting() { return md_move_to(mut m, target) }
+    let anchor = m.anchor ?? cursor
+    m.anchor = .Some(anchor)
+    let s = if m.mode is .Visual { md_visual_span(m.text, anchor, target) } else { line_span(m.text, anchor, target) }
+    md_select(mut m, s, target)
+}
+
+/// What a Helix motion selects in normal mode: the words it moves over, the text up to a found
+/// character, a search match. `None` for the motions that only move.
+priv fn md_helix_selection(mut m: Editor, motion: Motion) -> Option<HelixStep> {
+    let head = m.cursor()
+    if motion is .SearchNext | .SearchPrev {
+        let count = md_take_count(mut m)
+        let .Some((needle, _)) = m.last_search else { return .None }
+        let start = md_steps(m, motion, head, count, 0)
+        let end = std.text.floor_char_boundary(m.text, md_min(start + needle.len(), m.text.len()))
+        if start == head || end == start { return .None }
+        return .Some(HelixStep { span: Span { from: start, to: end }, head: prev_char(m.text, end) })
+    }
+    if !motion.selects_in_helix() { return .None }
+    let left = md_take_count(mut m)
+    let found: Option<HelixStep> = .None
+    while left > 0 {
+        let .Some(step) = helix_step(m.text, head, motion) else { break }
+        if found is .Some(before) && before == step { break }
+        found = .Some(step)
+        head = step.head
+        left -= 1
+    }
+    found
+}
+
+/// `gg`: the top, or line N with a count, feeding any pending operator.
+priv fn md_go_top(mut m: Editor) {
+    let row = m.count ?? 1
+    m.count = .None
+    let target = line_start_of_row(m.text, if row > 0 { row - 1 } else { 0 })
+    let at = first_non_blank(m.text, target)
+    md_jump(mut m, at)
+}
+
+/// A key after `g`.
+priv fn md_after_go(mut m: Editor, op: Option<MdOp>, c: u32) {
+    m.pending = if op is .Some(o) { .Operator { op: o } } else { .None }
+    if c >= 128 { return }
+    let vim = m.keys is .Vim
+    match c.to_u8() {
+        'g' => md_go_top(mut m)
+        'u' if vim => md_operator(mut m, .Lower)
+        'U' if vim => md_operator(mut m, .Upper)
+        '~' if vim => md_operator(mut m, .Toggle)
+        'e' => md_motion(mut m, if vim { .WordBack } else { .DocEnd })
+        'l' if !vim => md_motion(mut m, .LineEnd)
+        'h' if !vim => md_motion(mut m, .LineStart)
+        's' if !vim => md_motion(mut m, .FirstNonBlank)
+        _ => {}
+    }
+}
+
+/// A jump: moves, or extends the selection in a visual mode, or feeds an operator with whole lines.
+priv fn md_jump(mut m: Editor, target: u64) {
+    let cursor = m.cursor()
+    if m.pending is .Operator { op } {
+        m.pending = .None
+        let s = line_span(m.text, cursor, target)
+        return md_operate(mut m, op, s, true)
+    }
+    md_arrive(mut m, cursor, target)
+}
+
+// ----- characters that complete a command -----
+
+priv fn md_char(mut m: Editor, c: u32) {
+    let pending = m.pending
+    match pending {
+        .Go { op } => md_after_go(mut m, op, c)
+        .Match => {
+            m.pending = .None
+            if c == 109 { md_motion(mut m, .MatchBracket) }
+            if c == 105 { m.pending = .Object { op: .None, inner: true } }
+            if c == 97 { m.pending = .Object { op: .None, inner: false } }
+        }
+        .Object { op, inner } => {
+            m.pending = .None
+            let .Some(object) = TextObject.from_char(c) else { return }
+            let .Some(s) = object_span(m.text, m.cursor(), object, inner) else { return }
+            if op is .Some(o) { return md_operate(mut m, o, s, object is .Paragraph) }
+            // Visual mode, or Helix: select it.
+            if s.is_empty() { return }
+            m.anchor = .Some(s.from)
+            let head = prev_char(m.text, s.to)
+            md_select(mut m, s, head)
+        }
+        .Find { kind, op } => {
+            m.pending = if op is .Some(o) { .Operator { op: o } } else { .None }
+            md_motion(mut m, .Find { kind, c })
+        }
+        .Replace => {
+            m.pending = .None
+            md_replace_chars(mut m, std.text.from_scalar(c))
+        }
+        _ => {}
+    }
+}
+
+/// `r`: every character of the selection but its newlines, or `count` from the cursor.
+priv fn md_replace_chars(mut m: Editor, with: str) {
+    if m.selecting() {
+        let s = m.selection
+        let changed = ""
+        for c in m.text[s.from..s.to].chars() { if c == '\n' { changed.push("\n") } else { changed.push(with) } }
+        md_splice(mut m, s, changed)
+        md_move_to(mut m, s.from)
+        return md_set_mode(mut m, .Normal)
+    }
+    let count = md_take_count(mut m)
+    let cursor = m.cursor()
+    let end = md_steps(m, .Right, cursor, count, 0)
+    if end == cursor { return }
+    let chars = std.text.char_count(m.text[cursor..end])
+    md_splice(mut m, Span { from: cursor, to: end }, with.repeat(chars))
+    let at = prev_char_in_line(m.text, cursor + with.len() * chars)
+    md_move_to(mut m, at)
+}
+

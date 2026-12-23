@@ -1,0 +1,474 @@
+/// SQL Server's column types, and how their values read as text.
+namespace db
+
+/// A column's type, as the server describes it before the rows.
+@derive(Copy)
+struct MsType {
+    kind: u8 = 0
+    /// The most bytes a value has; 0xffff for the `max` types, which come in chunks.
+    size: u64 = 0
+    /// Digits after the point, of a decimal or of a second.
+    scale: u8 = 0
+    /// The collation: a locale with flags, and an older sort order, which wins when set.
+    info: u32 = 0
+    sort: u8 = 0
+}
+
+/// What is kept of a value that may be long, and how long it is.
+struct MsLong { kept: Vec<u8>, total: u64 }
+
+const MS_NULL: u8 = 0x1f
+const MS_TEXT: u8 = 0x23
+const MS_GUID: u8 = 0x24
+const MS_IMAGE: u8 = 0x22
+const MS_NTEXT: u8 = 0x63
+const MS_VARIANT: u8 = 0x62
+const MS_BIGVARCHAR: u8 = 0xa7
+const MS_BIGCHAR: u8 = 0xaf
+const MS_NVARCHAR: u8 = 0xe7
+const MS_NCHAR: u8 = 0xef
+const MS_UDT: u8 = 0xf0
+const MS_XML: u8 = 0xf1
+const MS_CHUNKED: u64 = 0xffff
+
+fn ms_unknown(kind: u8) -> base.Fault {
+    base.Fault { msg: "the server sent a value of a type Shokai doesn't know (0x${std.text.fmt_hex_u64(kind.to_u64(), 2)})" }
+}
+
+/// Reads a type from the description of a column.
+fn Tds.read_type(mut t: Tds) -> MsType needs { base.C } fails { base.Fault } {
+    let kind = t.u8()?
+    let ty = MsType { kind }
+    match kind {
+        0x1f => {}
+        0x30 | 0x32 => ty.size = 1
+        0x34 => ty.size = 2
+        0x38 | 0x3a | 0x3b | 0x7a => ty.size = 4
+        0x3c | 0x3d | 0x3e | 0x7f => ty.size = 8
+        0x24 | 0x26 | 0x68 | 0x6d | 0x6e | 0x6f => ty.size = t.le(1)?
+        0x6a | 0x6c => {
+            ty.size = t.le(1)?
+            let precision = t.u8()?
+            ty.scale = t.u8()?
+            if precision > 38 || ty.scale > precision { fail base.Fault { msg: "the server sent a decimal of $precision digits, ${ty.scale} after the point" } }
+        }
+        0x28 => ty.size = 3
+        0x29 | 0x2a | 0x2b => ty.scale = t.u8()?
+        0xa5 | 0xad => ty.size = t.le(2)?
+        0xa7 | 0xaf | 0xe7 | 0xef => {
+            ty.size = t.le(2)?
+            ty.info = t.le(4)?.to_u32()
+            ty.sort = t.u8()?
+        }
+        0x22 | 0x62 => ty.size = t.le(4)?
+        0x23 | 0x63 => {
+            ty.size = t.le(4)?
+            ty.info = t.le(4)?.to_u32()
+            ty.sort = t.u8()?
+        }
+        0xf1 => {
+            ty.size = MS_CHUNKED
+            // The schema it follows: a database, an owner and a name.
+            if t.u8()? != 0 {
+                for _ in 0..2 { let _ = t.short_text()? }
+                let _ = t.long_text()?
+            }
+        }
+        0xf0 => {
+            // Values come in chunks however short the type says they are.
+            ty.size = MS_CHUNKED
+            t.skip(2)?
+            for _ in 0..3 { let _ = t.short_text()? }
+            let _ = t.long_text()?
+        }
+        _ => fail ms_unknown(kind)
+    }
+    ty
+}
+
+/// Reads one value of a row, onto the row being built.
+fn Tds.read_value(mut t: Tds, ty: MsType, mut b: RowBuilder) needs { base.C } fails { base.Fault } {
+    match ty.kind {
+        0x1f => b.push_null()
+        0x30 | 0x32 | 0x34 | 0x38 | 0x3a | 0x3b | 0x3c | 0x3d | 0x3e | 0x7a | 0x7f => b.push(t.scalar(ty, ty.size)?)
+        0x22 | 0x23 | 0x63 => {
+            let pointer = t.le(1)?
+            if pointer == 0 { b.push_null(); return }
+            // The pointer, and a timestamp.
+            t.skip(pointer + 8)?
+            let total = t.le(4)?
+            ms_push_long(ty, t.keep(ty, total)?, t.cell, mut b)?
+        }
+        0xa5 | 0xa7 | 0xad | 0xaf | 0xe7 | 0xef | 0xf0 | 0xf1 => {
+            if ty.size == MS_CHUNKED {
+                match t.chunks(ty)? { .Some(long) => ms_push_long(ty, long, t.cell, mut b)?, .None => b.push_null() }
+                return
+            }
+            let len = t.le(2)?
+            if len == 0xffff { b.push_null(); return }
+            ms_push_long(ty, t.keep(ty, len)?, t.cell, mut b)?
+        }
+        0x62 => t.variant(mut b)?
+        _ => {
+            let len = t.le(1)?
+            if len == 0 { b.push_null() } else { b.push(t.scalar(ty, len)?) }
+        }
+    }
+}
+
+/// How much of a long value is worth keeping: enough to be cut at the limit, and nothing of one
+/// that only shows its size.
+fn Tds.worth(t: Tds, ty: MsType) -> u64 {
+    match ty.kind {
+        0x23 | 0xa7 | 0xaf => t.cell + 4
+        0x63 | 0xe7 | 0xef | 0xf1 => t.cell * 2 + 2
+        _ => 0
+    }
+}
+
+fn Tds.keep(mut t: Tds, ty: MsType, total: u64) -> MsLong needs { base.C } fails { base.Fault } {
+    let worth = t.worth(ty)
+    let long = MsLong { kept: [], total }
+    t.read_into(mut long.kept, if total < worth { total } else { worth }, total)?
+    long
+}
+
+/// A value of the `max` types: its length, or a stand-in when the server doesn't know it yet,
+/// then chunks until an empty one.
+fn Tds.chunks(mut t: Tds, ty: MsType) -> Option<MsLong> needs { base.C } fails { base.Fault } {
+    if t.le(8)? == std.u64.MAX { return .None }
+    let worth = t.worth(ty)
+    let long = MsLong { kept: [], total: 0 }
+    loop {
+        let size = t.le(4)?
+        if size == 0 { return .Some(long) }
+        let room = worth - long.kept.len()
+        t.read_into(mut long.kept, if size < room { size } else { room }, size)?
+        long.total += size
+    }
+}
+
+fn ms_push_long(ty: MsType, long: MsLong, cell: u64, mut b: RowBuilder) needs { base.C } fails { base.Fault } {
+    let whole = long.kept.len() == long.total
+    let text = match ty.kind {
+        0x23 | 0xa7 | 0xaf => ms_page_text(ty, long.kept, whole)?
+        0x63 | 0xe7 | 0xef | 0xf1 => {
+            if long.total % 2 != 0 { fail base.Fault { msg: "the server sent half a character" } }
+            ms_utf16(long.kept)
+        }
+        _ => "BLOB (${long.total} bytes)"
+    }
+    // XML starts with a mark of its byte order, which is no part of it.
+    if ty.kind == MS_XML && text.starts_with("\u{feff}") { text = base.tail(text, 3) }
+    if whole || !(ty.kind is 0x23 | 0xa7 | 0xaf | 0x63 | 0xe7 | 0xef | 0xf1) { b.push(text) } else { b.push_partial(text) }
+}
+
+/// UTF-16 as the server sends it. Half of a pair on its own becomes a replacement character.
+fn ms_utf16(bytes: [u8]) -> str {
+    let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        units.push(bytes[i].to_u16() | bytes[i + 1].to_u16() << 8)
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// Text in the code page of its collation. The end of a text cut short may be half a character.
+fn ms_page_text(ty: MsType, bytes: Vec<u8>, whole: bool) -> str needs { base.C } fails { base.Fault } {
+    if std.bytes.is_ascii(bytes) { return std.text.from_utf8_lossy(bytes) }
+    // Collations named `…_UTF8`.
+    if ty.info & 0x0400_0000 != 0 { return std.text.from_utf8_lossy(bytes) }
+    let page = ms_page(ty)
+    if page == 0 {
+        fail base.Fault { msg: "text in a collation Shokai can't read (locale 0x${std.text.fmt_hex_u64((ty.info & 0xffff).to_u64(), 4)}, sort order ${ty.sort})" }
+    }
+    if page == 1200 { return ms_utf16(bytes) }
+    let out = Vec.zeroed_u8(bytes.len() * 3)
+    let spare: u64 = if whole { 0 } else { 3 }
+    for cut in 0..spare + 1 {
+        if cut > bytes.len() { break }
+        let n = base.C.decode_page(page, bytes.view_range(0, bytes.len() - cut), mut out.slice_mut(0, out.len()))
+        if n >= 0 { return std.text.from_utf8_lossy(out.view_range(0, n.to_u64())) }
+    }
+    fail base.Fault { msg: "the server sent text that isn't valid in code page $page" }
+}
+
+/// The code page of a collation, or 0 for one without.
+fn ms_page(ty: MsType) -> i32 {
+    if ty.sort != 0 { ms_sort_page(ty.sort) } else { ms_locale_page(ty.info & 0xffff) }
+}
+
+/// The code pages of SQL Server's own sort orders, as Microsoft's JDBC driver lists them.
+fn ms_sort_page(sort: u8) -> i32 {
+    match sort {
+        30 | 31 | 32 | 33 | 34 | 35 => 437
+        40 | 41 | 42 | 43 | 44 | 45 | 49 | 55 | 56 | 57 | 58 | 59 | 60 | 61 => 850
+        50 | 51 | 52 | 53 | 54 | 71 | 72 | 73 | 74 | 75 | 183 | 184 | 185 | 186 | 210 | 211 | 212
+        | 213 | 214 | 215 | 216 | 217 => 1252
+        80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 96 | 97
+        | 98 => 1250
+        104 | 105 | 106 | 107 | 108 => 1251
+        112 | 113 | 114 | 120 | 121 | 122 | 124 => 1253
+        128 | 129 | 130 => 1254
+        136 | 137 | 138 => 1255
+        144 | 145 | 146 => 1256
+        152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 => 1257
+        192 | 193 | 200 => 932
+        194 | 195 => 949
+        196 | 197 | 202 | 201 => 950
+        198 | 199 | 203 => 936
+        204 | 205 | 206 => 874
+        _ => 0
+    }
+}
+
+/// The code pages of Windows locales. 1200 stands for those without one, whose text is UTF-16.
+fn ms_locale_page(locale: u32) -> i32 {
+    match locale {
+        0x0401 | 0x0420 | 0x0429 | 0x0480 | 0x048c | 0x0801 | 0x0c01 | 0x1001 | 0x1401 | 0x1801
+        | 0x1c01 | 0x2001 | 0x2401 | 0x2801 | 0x2c01 | 0x3001 | 0x3401 | 0x3801 | 0x3c01 | 0x4001 => 1256
+        0x0402 | 0x0419 | 0x0422 | 0x0423 | 0x0428 | 0x042f | 0x043f | 0x0440 | 0x0444 | 0x0450
+        | 0x046d | 0x0485 | 0x082c | 0x0843 | 0x0850 | 0x0c1a | 0x1c1a | 0x201a => 1251
+        0x0403 | 0x0406 | 0x0407 | 0x0409 | 0x040a | 0x040b | 0x040c | 0x040f | 0x0410 | 0x0413
+        | 0x0414 | 0x0416 | 0x0417 | 0x041d | 0x0421 | 0x042b | 0x042d | 0x042e | 0x0432 | 0x0434
+        | 0x0435 | 0x0436 | 0x0437 | 0x0438 | 0x043b | 0x043e | 0x0441 | 0x0452 | 0x0456 | 0x045d
+        | 0x045e | 0x0462 | 0x0464 | 0x0468 | 0x046a | 0x046b | 0x046c | 0x046e | 0x046f | 0x0470
+        | 0x0478 | 0x047a | 0x047c | 0x047e | 0x0482 | 0x0483 | 0x0484 | 0x0486 | 0x0487 | 0x0488
+        | 0x0807 | 0x0809 | 0x080a | 0x080c | 0x0810 | 0x0813 | 0x0814 | 0x0816 | 0x081d | 0x082e
+        | 0x083b | 0x083c | 0x083e | 0x085d | 0x085f | 0x086b | 0x0c07 | 0x0c09 | 0x0c0a | 0x0c0c
+        | 0x0c3b | 0x0c6b | 0x1007 | 0x1009 | 0x100a | 0x100c | 0x103b | 0x1407 | 0x1409 | 0x140a
+        | 0x140c | 0x143b | 0x1809 | 0x180a | 0x180c | 0x183b | 0x1c09 | 0x1c0a | 0x1c3b | 0x2009
+        | 0x200a | 0x203b | 0x2409 | 0x240a | 0x243b | 0x2809 | 0x280a | 0x2c09 | 0x2c0a | 0x3009
+        | 0x300a | 0x3409 | 0x340a | 0x380a | 0x3c0a | 0x4009 | 0x400a | 0x4409 | 0x440a | 0x4809
+        | 0x480a | 0x4c0a | 0x500a | 0x540a => 1252
+        0x0405 | 0x040e | 0x0415 | 0x0418 | 0x041a | 0x041b | 0x041c | 0x0424 | 0x0442 | 0x081a
+        | 0x101a | 0x141a | 0x181a => 1250
+        0x0408 => 1253
+        0x040d => 1255
+        0x0404 | 0x0c04 | 0x1404 => 950
+        0x0411 => 932
+        0x0412 => 949
+        0x0804 | 0x1004 => 936
+        0x041e => 874
+        0x041f | 0x042c | 0x0443 => 1254
+        0x0425 | 0x0426 | 0x0427 | 0x0827 => 1257
+        0x042a => 1258
+        0x0439 | 0x043a | 0x0445 | 0x0446 | 0x0447 | 0x0448 | 0x0449 | 0x044a | 0x044b | 0x044c
+        | 0x044d | 0x044e | 0x044f | 0x0451 | 0x0453 | 0x0454 | 0x0457 | 0x045a | 0x045b | 0x0461
+        | 0x0463 | 0x0465 | 0x0481 | 0x0845 => 1200
+        _ => 0
+    }
+}
+
+/// A value inside a `sql_variant`, which carries its own type.
+fn Tds.variant(mut t: Tds, mut b: RowBuilder) needs { base.C } fails { base.Fault } {
+    let total = t.le(4)?
+    if total == 0 { b.push_null(); return }
+    let ty = MsType { kind: t.u8()? }
+    let props = t.le(1)?
+    if total < props + 2 { fail base.Fault { msg: "the server sent a sql_variant that is too short" } }
+    let len = total - props - 2
+    // What the type says of itself; the rest of it is a length nobody needs.
+    let used: u64 = 0
+    match ty.kind {
+        0x6a | 0x6c => {
+            t.skip(1)?
+            ty.scale = t.u8()?
+            used = 2
+        }
+        0x29 | 0x2a | 0x2b => {
+            ty.scale = t.u8()?
+            used = 1
+        }
+        0xa7 | 0xaf | 0xe7 | 0xef => {
+            ty.info = t.le(4)?.to_u32()
+            ty.sort = t.u8()?
+            used = 5
+        }
+        _ => {}
+    }
+    if used > props { fail base.Fault { msg: "the server sent a sql_variant that is too short" } }
+    t.skip(props - used)?
+    match ty.kind {
+        0xa5 | 0xad | 0xa7 | 0xaf | 0xe7 | 0xef => ms_push_long(ty, t.keep(ty, len)?, t.cell, mut b)?
+        // Money shows as the plain number here.
+        0x3c | 0x7a => b.push(ms_float(ms_money(t.signed(if len == 8 { 8 } else { 4 }, len == 8)?).1))
+        _ => b.push(t.scalar(ty, len)?)
+    }
+}
+
+/// `len` bytes as a number with a sign, the least significant first; money of eight bytes has
+/// its halves the other way round.
+fn Tds.signed(mut t: Tds, len: u64, halves: bool) -> i64 needs { base.C } fails { base.Fault } {
+    let v = t.le(len)?
+    if halves { v = v << 32 | v >> 32 }
+    let mask: u64 = if len == 8 { std.u64.MAX } else { (1u64 << len * 8) - 1 }
+    if v >> len * 8 - 1 == 0 { v.to_i64() } else { 0 - (v ^ mask).to_i64() - 1 }
+}
+
+/// A value of a type that isn't text or bytes.
+fn Tds.scalar(mut t: Tds, ty: MsType, len: u64) -> str needs { base.C } fails { base.Fault } {
+    match ty.kind {
+        // A `tinyint` has no sign.
+        0x30 | 0x34 | 0x38 | 0x7f | 0x26 => if len == 1 { "${t.u8()?}" } else { "${t.signed(len, false)?}" }
+        0x32 | 0x68 => if t.u8()? != 0 { "1" } else { "0" }
+        0x3b | 0x3e | 0x6d => {
+            if len == 4 { ms_float32(std.f32.from_bits(t.le(4)?.to_u32())) } else { ms_float(std.f64.from_bits(t.le(8)?)) }
+        }
+        0x3c | 0x7a | 0x6e => ms_money(t.signed(len, len == 8)?).0
+        0x3a | 0x3d | 0x6f => {
+            if len == 4 {
+                let days = t.le(2)?
+                "${ms_date(days.to_i64() - 25_567)} ${ms_clock(t.le(2)? * 60, 0)}"
+            } else {
+                // Days from 1900, and three-hundredths of a second, which SQL Server shows
+                // rounded to milliseconds.
+                let days = t.signed(4, false)?
+                "${ms_date(days - 25_567)} ${ms_clock((t.le(4)? * 10 + 1) / 3, 3)}"
+            }
+        }
+        0x24 => {
+            if len != 16 { fail base.Fault { msg: "the server sent a uniqueidentifier of $len bytes" } }
+            let first = t.le(4)?
+            let second = t.le(2)?
+            let third = t.le(2)?
+            let last = std.text.ascii_upper_str(std.text.to_hex(t.bytes(8)?))
+            "${std.text.fmt_hex_u64_upper(first, 8)}-${std.text.fmt_hex_u64_upper(second, 4)}-${std.text.fmt_hex_u64_upper(third, 4)}-${base.part(last, 0, 4)}-${base.tail(last, 4)}"
+        }
+        0x6a | 0x6c => {
+            let positive = t.u8()? != 0
+            ms_decimal(positive, t.bytes(len - 1)?, ty.scale.to_u64())
+        }
+        0x28 => ms_date(t.le(3)?.to_i64() - 719_162)
+        0x29 => ms_clock(t.le(len)?, ty.scale)
+        0x2a => {
+            let units = t.le(len - 3)?
+            "${ms_date(t.le(3)?.to_i64() - 719_162)} ${ms_clock(units, ty.scale)}"
+        }
+        0x2b => {
+            // The date and time are UTC; shown in the value's own offset.
+            let units = t.le(len - 5)?
+            let days = t.le(3)?.to_i64() - 719_162
+            ms_offset_time(days, units, t.signed(2, false)?, ty.scale)
+        }
+        _ => fail ms_unknown(ty.kind)
+    }
+}
+
+fn ms_power(scale: u8) -> u64 {
+    let n: u64 = 1
+    for _ in 0..scale.to_u64() { n = n * 10 }
+    n
+}
+
+fn ms_pad(v: u64, width: u64) -> str {
+    let s = "$v"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// Money is a whole number of ten-thousandths: as text with all four places, and as a float.
+fn ms_money(v: i64) -> (str, f64) {
+    let size: u64 = if v < 0 { (0 - (v + 1)).to_u64() + 1 } else { v.to_u64() }
+    ("${if v < 0 { "-" } else { "" }}${size / 10_000}.${ms_pad(size % 10_000, 4)}", v.to_f64() / 10_000.0)
+}
+
+/// A decimal from its digits as a number of up to 16 bytes, the least significant first.
+fn ms_decimal(positive: bool, bytes: Vec<u8>, scale: u64) -> str {
+    let digits = ""
+    let left = bytes.clone()
+    // Long division by a thousand million, nine digits at a time.
+    loop {
+        let rest: u64 = 0
+        let zero = true
+        for i in 0..left.len() {
+            let at = left.len() - 1 - i
+            let v = rest << 8 | left[at].to_u64()
+            left[at] = (v / 1_000_000_000).to_u8()
+            rest = v % 1_000_000_000
+            if left[at] != 0 { zero = false }
+        }
+        digits = "${if zero { "$rest" } else { ms_pad(rest, 9) }}$digits"
+        if zero { break }
+    }
+    let sign = if positive || digits == "0" { "" } else { "-" }
+    if scale == 0 { return "$sign$digits" }
+    while digits.len() <= scale { digits = "0$digits" }
+    let point = digits.len() - scale
+    "$sign${base.part(digits, 0, point)}.${base.tail(digits, point)}"
+}
+
+/// A float, in exponent form when plain digits would run long.
+fn ms_float(v: f64) -> str {
+    let s = ""
+    s.push_f64_shortest_compact(v)
+    if ms_is_long(v) { s } else { plain_number(s) }
+}
+
+fn ms_float32(v: f32) -> str {
+    if ms_is_long(v.to_f64()) { return ms_float(v.to_f64()) }
+    let s = ""
+    s.push_f32_shortest(v)
+    plain_number(s)
+}
+
+fn ms_is_long(v: f64) -> bool {
+    let size = if v < 0.0 { 0.0 - v } else { v }
+    size != 0.0 && (size < 0.00001 || size >= 1.0e16)
+}
+
+/// A number written without an exponent, or a `.0` that says nothing.
+pub fn plain_number(text: str) -> str {
+    let (number, power) = base.cut(text, "e") ?? (text.clone(), "0")
+    let (whole, fraction) = base.cut(number, ".") ?? (number.clone(), "")
+    if fraction == "0" { fraction = "" }
+    let sign = if whole.starts_with("-") { "-" } else { "" }
+    if sign != "" { whole = base.tail(whole, 1) }
+    let shift = base.parse_i64(base.after(power, "+") ?? power) ?? 0
+    while shift > 0 {
+        whole.push(if fraction == "" { "0" } else { base.part(fraction, 0, 1) })
+        if fraction != "" { fraction = base.tail(fraction, 1) }
+        shift -= 1
+    }
+    while shift < 0 {
+        fraction = "${base.tail(whole, whole.len() - 1)}$fraction"
+        whole = if whole.len() > 1 { base.part(whole, 0, whole.len() - 1) } else { "0" }
+        shift += 1
+    }
+    while whole.len() > 1 && whole.starts_with("0") { whole = base.tail(whole, 1) }
+    if fraction == "" { "$sign$whole" } else { "$sign$whole.$fraction" }
+}
+
+/// `YYYY-MM-DD` for days since 1970-01-01, by Howard Hinnant's `civil_from_days`. SQL Server's
+/// years start at 1, so nothing here is negative.
+fn ms_date(days: i64) -> str {
+    let z = (days + 719_468).to_u64()
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "${ms_pad(year, 4)}-${ms_pad(month, 2)}-${ms_pad(day, 2)}"
+}
+
+/// `HH:MM:SS` and `scale` digits of fraction, for units of 10^-scale seconds since midnight.
+fn ms_clock(units: u64, scale: u8) -> str {
+    let per_second = ms_power(scale)
+    let seconds = units / per_second
+    let text = "${ms_pad(seconds / 3600, 2)}:${ms_pad(seconds / 60 % 60, 2)}:${ms_pad(seconds % 60, 2)}"
+    if scale > 0 { "$text.${ms_pad(units % per_second, scale.to_u64())}" } else { text }
+}
+
+fn ms_offset_time(days: i64, units: u64, offset: i64, scale: u8) -> str {
+    let per_day = 86_400 * ms_power(scale).to_i64()
+    let local = units.to_i64() + offset * 60 * ms_power(scale).to_i64()
+    let day = days
+    if local < 0 { local += per_day; day -= 1 }
+    if local >= per_day { local -= per_day; day += 1 }
+    let away = (if offset < 0 { 0 - offset } else { offset }).to_u64()
+    "${ms_date(day)} ${ms_clock(local.to_u64(), scale)} ${if offset < 0 { "-" } else { "+" }}${ms_pad(away / 60, 2)}:${ms_pad(away % 60, 2)}"
+}

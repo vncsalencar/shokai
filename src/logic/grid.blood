@@ -1,0 +1,275 @@
+/// The grid of a table tab, from `workspace/grid.rs`: rows loaded a page at a time, sorted on the
+/// server, with edits shown in place until they are committed. Pages are asked for as a `PageJob`
+/// for the connection to run, and handed back with `page_arrived` or `page_failed`.
+namespace logic
+
+/// Rows fetched per page.
+pub const PAGE_SIZE: u64 = 200
+
+/// Rows from the end at which the next page is asked for.
+pub const LOAD_MORE_THRESHOLD: u64 = 50
+
+/// How long a cell just changed stays lit up.
+pub const FLASH_MS: u64 = 700
+
+/// A page to fetch. A job for a newer page makes any still running pointless, so that one can be
+/// called off.
+pub struct PageJob {
+    pub generation: u64
+    pub request: db.PageRequest
+}
+
+/// The cell being edited in place. The input starts from `text`.
+@derive(Eq)
+pub struct CellEdit {
+    pub row: u64
+    pub col: u64
+    pub text: str
+    /// The value was NULL, which the input's placeholder says.
+    pub was_null: bool
+}
+
+/// A cell just changed, and a count that tells one change from the next.
+@derive(Copy, Eq)
+pub struct CellFlash { pub row: u64, pub col: u64, pub count: u64 }
+
+pub struct Grid {
+    pub relation: db.Relation
+    /// The most bytes of a value to load, and how wide a character of the table font is: from the
+    /// settings.
+    pub cell_bytes: u64 = 65_536
+    pub char_width: f32 = 7.8
+    pub names: Vec<str> = []
+    pub widths: Vec<f32> = []
+    pub rows: EditableRows = EditableRows {}
+    pub order_by: Option<(str, db.SortDirection)> = .None
+    /// What the filter bar applied.
+    pub filters: Vec<db.Filter> = []
+    pub condition: Option<str> = .None
+    pub has_more: bool = true
+    pub loading: bool = false
+    /// Changes with every reload, so pages of an earlier load are dropped and rows held by index
+    /// can be known stale.
+    pub generation: u64 = 0
+    /// How rows are found again for edits, once the structure has loaded and the relation turned
+    /// out to be a table. `None` leaves it read-only.
+    pub row_key: Option<db.RowKey> = .None
+    /// The connection refuses writes, so nothing can be edited.
+    pub read_only: bool = false
+    pub editing: Option<CellEdit> = .None
+    pub flash: Option<CellFlash> = .None
+    pub elapsed_us: u64 = 0
+    pub error: Option<str> = .None
+}
+
+pub fn Grid.new(relation: db.Relation) -> Grid { Grid { relation: relation.clone() } }
+
+/// The key's column indices, for a key made of columns that are all loaded.
+pub fn Grid.key_columns(g: Grid) -> Option<Vec<u64>> {
+    let .Some(key) = g.row_key else { return .None }
+    let names = key.columns()?
+    if names.len() == 0 { return .None }
+    let out: Vec<u64> = []
+    for name in names { out.push(g.names.find_index { n => n == name }?) }
+    .Some(out)
+}
+
+/// The columns the database fills in for a new row, which a duplicated row leaves out: a real
+/// key's, since its values must differ anyway.
+pub fn Grid.generated_columns(g: Grid) -> Vec<u64> {
+    if g.row_key is .Some(key) && (key is .Primary(_) || key is .Unique { .. }) { g.key_columns() ?? [] } else { [] }
+}
+
+pub fn Grid.is_editable(g: Grid) -> bool {
+    if g.read_only { return false }
+    let .Some(key) = g.row_key else { return false }
+    key is .RowId(_) || key is .AllColumns || g.key_columns() is .Some(_)
+}
+
+/// Whether the grid has this cell. It can be asked for one between a reload and the page that
+/// follows it.
+pub fn Grid.has_cell(g: Grid, row: u64, col: u64) -> bool { row < g.rows.len() && col < g.names.len() }
+
+/// Drops what is loaded, edits included, and asks for the first page.
+pub fn Grid.reload(mut g: Grid) -> PageJob {
+    g.generation += 1
+    g.has_more = true
+    g.editing = .None
+    g.error = .None
+    g.rows = EditableRows.new(g.names.len())
+    g.loading = true
+    PageJob { generation: g.generation, request: g.page_request() }
+}
+
+/// The next page, for when the view nears the last row; none while one is loading or when there
+/// are no more.
+pub fn Grid.next_page(mut g: Grid) -> Option<PageJob> {
+    if g.loading || !g.has_more { return .None }
+    g.loading = true
+    let request = g.page_request()
+    request.offset = g.rows.loaded
+    // Past the first page, start after the last row's key when the order allows it, so a deep
+    // page costs the server what the first did.
+    if request.offset > 0 && request.can_seek() {
+        request.after = if request.row_id is .Some(_) {
+            match g.rows.last_row_id() { .Some(id) => .Some([id.clone()]), .None => .None }
+        } else {
+            match g.key_columns() { .Some(columns) => g.rows.last_loaded(columns), .None => .None }
+        }
+    }
+    .Some(PageJob { generation: g.generation, request })
+}
+
+/// What a page asks for, from its first row: the grid's order, key and filters. Pages follow a
+/// unique key, or the engine's row id, which is loaded with each row when edits go by it.
+pub fn Grid.page_request(g: Grid) -> db.PageRequest {
+    let page = db.PageRequest {
+        limit: PAGE_SIZE
+        order_by: g.order_by.clone()
+        cell_bytes: g.cell_bytes
+        filters: g.filters.clone()
+        condition: g.condition.clone()
+    }
+    if g.row_key is .Some(key) {
+        if key is .RowId(id) {
+            page.key = [id.clone()]
+            page.row_id = .Some(id.clone())
+        } else if key.is_unique() {
+            page.key = key.columns() ?? []
+        }
+    }
+    page
+}
+
+/// Takes a page in. A page of an earlier load is dropped, which is what `false` says.
+pub fn Grid.page_arrived(mut g: Grid, job: PageJob, move page: db.QueryResult) -> bool {
+    if job.generation != g.generation { return false }
+    let db.QueryResult { columns, rows, elapsed_us, .. } = move page
+    g.loading = false
+    g.has_more = rows.len() == PAGE_SIZE
+    g.elapsed_us = elapsed_us
+    // The row id came last; it isn't shown.
+    let row_ids = job.request.row_id is .Some(_) && columns.len() > 0 && columns[columns.len() - 1] == db.ROW_ID_COLUMN
+    if row_ids { let _ = columns.try_pop() }
+    if job.request.offset == 0 {
+        g.widths = column_widths(columns, rows, g.char_width)
+        g.rows = EditableRows.new(columns.len())
+        g.names = columns
+    }
+    g.rows.append_loaded(rows, row_ids)
+    true
+}
+
+pub fn Grid.page_failed(mut g: Grid, job: PageJob, why: str) -> bool {
+    if job.generation != g.generation { return false }
+    g.loading = false
+    g.has_more = false
+    g.error = .Some(why.clone())
+    true
+}
+
+/// How a column's header shows the order.
+pub fn Grid.sort_of(g: Grid, col: u64) -> GridSort {
+    let .Some((name, direction)) = g.order_by else { return .None }
+    if col >= g.names.len() || g.names[col] != name { return .None }
+    if direction is .Ascending { .Ascending } else { .Descending }
+}
+
+/// Sorts on the server, since only part of the table is loaded. Pending edits would be lost by
+/// the reload, so sorting waits for them.
+pub fn Grid.sort(mut g: Grid, col: u64, how: GridSort) -> Option<PageJob> {
+    if g.rows.change_count() > 0 {
+        g.error = .Some("Commit or discard your changes before sorting.")
+        return .None
+    }
+    let name = g.names[col].clone()
+    g.order_by = match how {
+        .Ascending => .Some((name, .Ascending))
+        .Descending => .Some((name, .Descending))
+        .None => .None
+    }
+    .Some(g.reload())
+}
+
+/// A cell as it is copied, NULL as `NULL`; nothing for a cell the grid doesn't have.
+pub fn Grid.value_text(g: Grid, row: u64, col: u64) -> str {
+    if !g.has_cell(row, col) { return "" }
+    g.rows.rows[row].value(col) ?? "NULL"
+}
+
+/// A row's values as they show, edits included.
+pub fn Grid.row_values(g: Grid, row: u64) -> Vec<Option<str>> {
+    if row >= g.rows.len() { return [] }
+    [g.rows.rows[row].value(col) for col in 0..g.names.len()]
+}
+
+/// A row for pasting in a spreadsheet: its values as they are, with tabs between.
+pub fn Grid.row_tsv(g: Grid, row: u64) -> str {
+    let cells: Vec<str> = [g.value_text(row, col) for col in 0..g.names.len()]
+    std.text.join(cells, "\t")
+}
+
+/// Keeps what was typed in the open editor as a pending edit, which is returned for the caller to
+/// store with `set`. An empty editor on a NULL cell leaves it NULL; "Set empty string" in the menu
+/// is how to store ''.
+pub fn Grid.take_edit(mut g: Grid) -> Option<CellEdit> {
+    let edit = g.editing.clone()?
+    g.editing = .None
+    if edit.row >= g.rows.len() { return .None }
+    if edit.text == "" && g.rows.rows[edit.row].value(edit.col) is .None { return .None }
+    .Some(edit)
+}
+
+/// What a cell's menu offers.
+@derive(Copy, Eq)
+pub enum GridAction {
+    CopyValue, OpenInPanel, CopyRowTsv, CopyRowCsv, CopyRowJson, CopyRowInsert,
+    FilterBy, FilterOut, OpenReference, Edit, SetNull, SetEmpty, Duplicate, Delete
+}
+
+pub fn GridAction.label(a: GridAction) -> str {
+    match a {
+        .CopyValue => "Copy value"
+        .OpenInPanel => "Open in value panel"
+        .CopyRowTsv => "Copy row as TSV"
+        .CopyRowCsv => "Copy row as CSV"
+        .CopyRowJson => "Copy row as JSON"
+        .CopyRowInsert => "Copy row as INSERT"
+        .FilterBy => "Filter by this value"
+        .FilterOut => "Filter out this value"
+        .OpenReference => "Open referenced row"
+        .Edit => "Edit"
+        .SetNull => "Set NULL"
+        .SetEmpty => "Set empty string"
+        .Duplicate => "Duplicate row"
+        .Delete => "Delete row"
+    }
+}
+
+/// A cell's menu, in parts to put separators between, each with its label. `reference` names the
+/// table the cell's foreign key points to, if it has one.
+pub fn grid_menu(editable: bool, reference: Option<str>) -> Vec<Vec<(GridAction, str)>> {
+    let filters: Vec<GridAction> = [.FilterBy, .FilterOut]
+    if reference is .Some(_) { filters.push(.OpenReference) }
+    let parts: Vec<Vec<GridAction>> = [[.CopyValue, .OpenInPanel, .CopyRowTsv, .CopyRowCsv, .CopyRowJson, .CopyRowInsert], filters]
+    if editable {
+        parts.push([.Edit, .SetNull, .SetEmpty])
+        parts.push([.Duplicate, .Delete])
+    }
+    let to = reference.clone() ?? ""
+    [[(a, if a is .OpenReference { "Open referenced row in $to" } else { a.label() }) for a in part] for part in parts]
+}
+
+priv fn gr_page(from: u64, n: u64, ids: bool) -> db.QueryResult {
+    let rows: Vec<db.Row> = []
+    for i in from..from + n {
+        let values: Vec<Option<str>> = [.Some("$i"), .Some("n$i")]
+        if ids { values.push(.Some("r$i")) }
+        rows.push(db.Row.from(values))
+    }
+    let columns: Vec<str> = ["id", "name"]
+    if ids { columns.push(db.ROW_ID_COLUMN.clone()) }
+    db.QueryResult { columns, rows, elapsed_us: 5 }
+}
+
+priv fn gr_grid() -> Grid { Grid.new(db.Relation { schema: .None, name: "t", kind: .Table }) }

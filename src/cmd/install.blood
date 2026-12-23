@@ -1,0 +1,141 @@
+/// Putting the `shokai` command on the `PATH`, from the app or from the command line:
+///
+/// - macOS: a link in `/usr/local/bin`, which every shell has on its path, to the binary inside
+///   the app. Writing there may need an administrator, which the app asks for with the system's
+///   password prompt, as VS Code's "Install 'code' command" does.
+/// - Linux and other Unix: a link in `~/.local/bin`, the XDG place for a user's commands, which
+///   most distributions put on the path.
+///
+/// A link follows the binary, so updating the app updates the command.
+namespace cmd
+
+/// Where the command went, and anything left for the user to do.
+pub struct Installed {
+    pub path: str
+    /// Set when one more step is needed, such as adding a folder to the path.
+    pub note: Option<str> = .None
+}
+
+priv fn mac() -> bool { std.os.target() is .MacOs }
+
+/// A path with its links followed, or as it was.
+priv fn real(path: str) -> str needs { base.Sys } { (try std.sys.Fs.resolve(path)).ok() ?? path.clone() }
+
+/// The binary the command should run: the AppImage rather than its temporary mount, and never a
+/// copy macOS is running from a quarantine folder, which disappears when the app quits.
+priv fn binary() -> str needs { base.C, base.Sys } fails { base.Fault } {
+    if base.env("APPIMAGE") is .Some(image) { return image }
+    let exe = base.c_text { mut out => base.C.exe(mut out) }
+    if exe == "" { fail trouble("couldn't find Shōkai's own binary") }
+    exe = real(exe)
+    if exe.contains("/AppTranslocation/") {
+        fail trouble("macOS is running Shōkai from a temporary copy. Move it to Applications, open it from there, and try again")
+    }
+    exe
+}
+
+/// Where the link goes, in order of preference.
+priv fn link_dirs() -> Vec<str> needs { base.C, base.Sys } fails { base.Fault } {
+    let .Some(home) = base.env("HOME") else { fail trouble("couldn't find the home folder") }
+    let user = "$home/.local/bin"
+    if mac() { ["/usr/local/bin", user] } else { [user] }
+}
+
+/// Whether a folder is on the path shells start with. Apps opened from the Finder get a short
+/// path of their own, so macOS also reads the system's list, where `/usr/local/bin` is.
+priv fn on_path(dir: str) -> bool needs { base.C, base.Sys } {
+    let dirs: Vec<str> = [d.clone() for d in (base.env("PATH") ?? "").split(":")]
+    if mac() {
+        let files: Vec<str> = ["/etc/paths"]
+        if (try std.sys.Fs.list("/etc/paths.d")) is .Ok(found) { for f in found { files.push("/etc/paths.d/${f.name}") } }
+        for f in files { for line in (base.read_text(f) ?? "").lines() { dirs.push(line.trim()) } }
+    }
+    let wanted = real(dir)
+    for d in dirs { if d != "" && real(d) == wanted { return true } }
+    false
+}
+
+/// Where the command is installed, if it is, pointing at this binary.
+pub fn installed() -> Option<str> needs { base.C, base.Sys } {
+    let ours = (try binary()).ok()?
+    for dir in (try link_dirs()).ok()? {
+        let link = "$dir/shokai"
+        let .Some(to) = (try std.sys.Fs.read_link(link)).ok() else { continue }
+        let target = if to.starts_with("/") { to } else { "$dir/$to" }
+        let there = (try std.sys.Fs.resolve(target)).ok()
+        if there is .Some(path) && path == real(ours) { return .Some(link) }
+    }
+    .None
+}
+
+/// Links the command to this binary. `ask_admin` lets macOS show its password prompt when
+/// `/usr/local/bin` isn't writable; without it, the link goes to `~/.local/bin` instead.
+pub fn install(ask_admin: bool) -> Installed needs { base.C, base.Sys } fails { base.Fault } {
+    let ours = binary()?
+    let dirs = link_dirs()?
+    for i in 0..dirs.len() {
+        let link = "${dirs[i]}/shokai"
+        let denied = !link_to(ours, link)?
+        if denied && i == 0 && mac() && ask_admin {
+            // The system folder needs an administrator; ask, rather than fall back to a folder
+            // that isn't on the path. Only a link is ever replaced, as in `link_to`.
+            let l = quoted(link)
+            as_admin("mkdir -p ${quoted(dirs[i])} && if [ -e $l ] && [ ! -L $l ]; then echo 'not a link' >&2; exit 1; fi; ln -sfn ${quoted(ours)} $l")?
+            denied = false
+        }
+        if denied { continue }
+        let dir = dirs[i].clone()
+        if on_path(dir) { return Installed { path: link } }
+        return Installed {
+            path: link
+            note: .Some("$dir isn't on your PATH yet. Add this line to your shell's profile (~/.zshrc, ~/.bashrc or ~/.profile), then open a new terminal:\nexport PATH=\"$dir:$$PATH\"")
+        }
+    }
+    fail trouble("Permission denied (os error 13)")
+}
+
+/// Makes `link` point at `ours`, replacing an older link but never a file that isn't one. Says
+/// whether that was allowed.
+priv fn link_to(ours: str, link: str) -> bool needs { base.Sys } fails { base.Fault } {
+    if (try std.sys.Fs.read_link(link)) is .Ok(_) {
+        if !allowed(try std.sys.Fs.remove(link))? { return false }
+    } else if (try std.sys.Fs.exists(link)).ok() ?? false {
+        fail trouble("$link already exists and isn't a link; remove it first")
+    }
+    if !allowed(try std.sys.Fs.make_dir_all(base.parent(link)))? { return false }
+    allowed(try std.sys.Fs.symlink(ours, link))?
+}
+
+/// Whether something was done: no when it was denied, and any other trouble is an error.
+priv fn allowed(done: Result<(), std.sys.IoError>) -> bool fails { base.Fault } {
+    match done {
+        .Ok(_) => true
+        .Err(e) => if e.kind is .Denied { false } else { fail trouble(store.os_words(e)) }
+    }
+}
+
+/// A word for the shell.
+priv fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// Runs a shell command as an administrator, behind macOS's password prompt.
+priv fn as_admin(script: str) needs { base.C } fails { base.Fault } {
+    let text = script.replace("\\", "\\\\").replace("\"", "\\\"")
+    let apple = "do shell script \"$text\" with prompt \"Shōkai wants to install the shokai command.\" with administrator privileges"
+    let status = base.C.run("osascript\0-e\0$apple", 1)
+    if status == 0 { return }
+    let why = base.c_error()
+    fail trouble(if status < 0 { "couldn't run osascript: $why" } else if why.contains("-128") { "cancelled" } else { why.trim() })
+}
+
+/// Removes the link, asking for an administrator on macOS when needed. Returns where it was.
+pub fn uninstall(ask_admin: bool) -> Option<str> needs { base.C, base.Sys } fails { base.Fault } {
+    let .Some(link) = installed() else { return .None }
+    match (try std.sys.Fs.remove(link)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !(e.kind is .Denied) || !mac() || !ask_admin { fail trouble("couldn't remove $link: ${store.os_words(e)}") }
+            as_admin("rm -f ${quoted(link)}")?
+        }
+    }
+    .Some(link)
+}

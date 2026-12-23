@@ -1,0 +1,204 @@
+/// A table's loaded rows and the edits waiting to be committed, from `workspace/edits.rs`: the
+/// rules for turning edits into statements.
+namespace logic
+
+@derive(Copy, Eq)
+pub enum RowOrigin {
+    /// Read from the database.
+    Loaded
+    /// Added in the grid and not yet inserted.
+    Added
+}
+
+/// A cell the user changed.
+@derive(Eq)
+pub struct GridEdit { pub col: u64, pub value: Option<str> }
+
+@derive(Eq)
+pub struct GridRow {
+    pub origin: RowOrigin = .Loaded
+    /// Marked to be deleted by the next commit.
+    pub deleted: bool = false
+    /// The values as loaded. Empty for added rows.
+    priv original: db.Row = db.Row.from([])
+    /// The engine's id for the row, for tables edited by it.
+    priv row_id: Option<str> = .None
+    /// Few rows have any, so most carry none of the cost.
+    priv edits: Vec<GridEdit> = []
+}
+
+priv fn GridRow.edit_at(r: GridRow, col: u64) -> Option<u64> { r.edits.find_index { e => e.col == col } }
+
+/// The value shown in the grid: the edit if there is one. `None` for NULL.
+pub fn GridRow.value(r: GridRow, col: u64) -> Option<str> {
+    match r.edit_at(col) { .Some(i) => r.edits[i].value.clone(), .None => r.original.value(col) }
+}
+
+/// The start of the shown value, which is enough to draw a cell.
+pub fn GridRow.start(r: GridRow, col: u64, most: u64) -> Option<str> {
+    if r.edit_at(col) is .Some(i) { return match r.edits[i].value { .Some(text) => .Some(base.clip(text, most)), .None => .None } }
+    match r.original.get(col) { .Some(text) => .Some(text[..std.text.floor_char_boundary(text, std.num.min(most, text.len()))].clone()), .None => .None }
+}
+
+/// The value as loaded.
+pub fn GridRow.original(r: GridRow, col: u64) -> Option<str> { r.original.value(col) }
+
+/// Whether the shown value is only the start of a longer one.
+pub fn GridRow.is_cut(r: GridRow, col: u64) -> bool { r.original.is_cut(col) && !r.is_edited(col) }
+
+pub fn GridRow.is_edited(r: GridRow, col: u64) -> bool { r.edits.len() > 0 && r.edit_at(col) is .Some(_) }
+
+/// Whether the next commit does something about it.
+pub fn GridRow.is_pending(r: GridRow) -> bool { r.origin is .Added || r.deleted || r.edits.len() > 0 }
+
+/// The edits in column order, as the statement takes them.
+priv fn GridRow.edited(r: GridRow, columns: Vec<str>) -> Vec<db.ColumnValue> {
+    let edits = r.edits.clone()
+    edits.sort_by_key { e => e.col }
+    [db.ColumnValue { name: columns[e.col].clone(), value: e.value.clone() } for e in edits]
+}
+
+pub struct EditableRows {
+    /// The rows from the database first, then the added ones.
+    pub rows: Vec<GridRow> = []
+    /// How many columns a row has.
+    pub width: u64 = 0
+    /// How many rows came from the database, which is the offset of the next page.
+    pub loaded: u64 = 0
+}
+
+pub fn EditableRows.new(width: u64) -> EditableRows { EditableRows { width } }
+pub fn EditableRows.len(e: EditableRows) -> u64 { e.rows.len() }
+
+/// The last loaded row's values in these columns, as loaded: where the next page starts when
+/// pages follow the key. `None` when one is NULL or there are no rows.
+pub fn EditableRows.last_loaded(e: EditableRows, columns: Vec<u64>) -> Option<Vec<str>> {
+    if e.loaded == 0 { return .None }
+    let out: Vec<str> = []
+    for col in columns { out.push(e.rows[e.loaded - 1].original(col)?) }
+    .Some(out)
+}
+
+/// The last loaded row's id, where the next page starts when pages follow the engine's row ids.
+pub fn EditableRows.last_row_id(e: EditableRows) -> Option<str> {
+    if e.loaded == 0 { .None } else { e.rows[e.loaded - 1].row_id.clone() }
+}
+
+/// Adds a page of rows from the database, before any added rows so those stay at the bottom.
+/// With `row_ids`, each row's last value is its id, which is kept apart from the values shown.
+pub fn EditableRows.append_loaded(mut e: EditableRows, move page: Vec<db.Row>, row_ids: bool) {
+    let added: Vec<GridRow> = []
+    while e.rows.len() > e.loaded { if e.rows.try_pop() is .Some(r) { added.push(r.clone()) } }
+    added.reverse()
+    e.loaded += page.len()
+    for row in move page {
+        if !row_ids || row.len() == 0 {
+            e.rows.push(GridRow { original: row })
+            continue
+        }
+        let last = row.len() - 1
+        let b = db.RowBuilder.new(db.WHOLE)
+        for col in 0..last {
+            match row.value(col) {
+                .Some(v) => if row.is_cut(col) { b.push_partial(v) } else { b.push(v) }
+                .None => b.push_null()
+            }
+        }
+        e.rows.push(GridRow { original: b.finish(), row_id: row.value(last) })
+    }
+    e.rows.append_move(added)
+}
+
+pub fn EditableRows.set(mut e: EditableRows, row: u64, col: u64, value: Option<str>) {
+    if e.rows[row].edit_at(col) is .Some(i) { let _ = e.rows[row].edits.try_remove(i) }
+    // Typing a loaded cell's own value back is no change at all; a cut value never equals its own
+    // start.
+    let unchanged = e.rows[row].origin is .Loaded && !e.rows[row].original.is_cut(col) && e.rows[row].original(col) == value
+    if !unchanged { e.rows[row].edits.push(GridEdit { col, value: value.clone() }) }
+}
+
+/// Marks a loaded row for deletion, or brings it back if it already is. An added row is simply
+/// dropped, which is what `true` says: the rows after it have moved up.
+pub fn EditableRows.toggle_delete(mut e: EditableRows, row: u64) -> bool {
+    if e.rows[row].origin is .Added { let _ = e.rows.try_remove(row); return true }
+    e.rows[row].deleted = !e.rows[row].deleted
+    false
+}
+
+/// Appends an empty row and returns its index.
+pub fn EditableRows.add(mut e: EditableRows) -> u64 {
+    e.rows.push(GridRow { origin: .Added })
+    e.rows.len() - 1
+}
+
+/// Appends a copy of a row and returns its index. `left_out` is the key's columns, so the
+/// database can assign new values.
+pub fn EditableRows.duplicate(mut e: EditableRows, row: u64, left_out: Vec<u64>) -> u64 {
+    let copy = GridRow { origin: .Added }
+    for col in 0..e.width { if !left_out.contains(col) { copy.edits.push(GridEdit { col, value: e.rows[row].value(col) }) } }
+    e.rows.push(copy)
+    e.rows.len() - 1
+}
+
+/// How many rows the next commit changes.
+pub fn EditableRows.change_count(e: EditableRows) -> u64 { e.rows.count { r => r.is_pending() } }
+
+/// Undoes every edit, deletion and added row.
+pub fn EditableRows.discard(mut e: EditableRows) {
+    e.rows.truncate(e.loaded)
+    for i in 0..e.rows.len() {
+        if !e.rows[i].is_pending() { continue }
+        e.rows[i].edits.clear()
+        e.rows[i].deleted = false
+    }
+}
+
+/// The row's values in all columns but those cut short for display, which would never match.
+priv fn ed_whole(r: GridRow, columns: Vec<str>) -> Vec<db.ColumnValue> {
+    [db.ColumnValue { name: columns[col].clone(), value: r.original(col) } for col in 0..columns.len() if !r.original.is_cut(col)]
+}
+
+/// What finds a loaded row again, as `key` says: its key columns, its row id followed by its
+/// other values, or all its values.
+pub fn EditableRows.key_of(e: EditableRows, row: u64, columns: Vec<str>, key: db.RowKey) -> Vec<db.ColumnValue> fails { base.Fault } {
+    if key is .RowId(name) {
+        let .Some(id) = e.rows[row].row_id else { fail base.Fault { msg: "this row's id wasn't loaded; reload and try again" } }
+        let out: Vec<db.ColumnValue> = [db.ColumnValue { name: name.clone(), value: .Some(id.clone()) }]
+        out.append_move(ed_whole(e.rows[row], columns))
+        return out
+    }
+    let .Some(names) = key.columns() else { return ed_whole(e.rows[row], columns) }
+    let out: Vec<db.ColumnValue> = []
+    for name in names {
+        let .Some(col) = columns.find_index { c => c == name } else { fail base.Fault { msg: "the key column $name isn't loaded" } }
+        if e.rows[row].original.is_cut(col) { fail base.Fault { msg: "the key column $name holds a value too long to match" } }
+        out.push(db.ColumnValue { name: name.clone(), value: e.rows[row].original(col) })
+    }
+    out
+}
+
+/// The statements that apply the pending edits: deletions first, so a unique value freed by a
+/// deleted row can be reused, then updates, then insertions.
+pub fn EditableRows.changes(e: EditableRows, columns: Vec<str>, key: db.RowKey) -> Vec<db.RowChange> fails { base.Fault } {
+    let how = key.matching()
+    let out: Vec<db.RowChange> = []
+    for i in 0..e.loaded { if e.rows[i].deleted { out.push(.Delete { key: e.key_of(i, columns, key)?, how }) } }
+    for i in 0..e.loaded {
+        if e.rows[i].deleted || e.rows[i].edits.len() == 0 { continue }
+        out.push(.Update { key: e.key_of(i, columns, key)?, values: e.rows[i].edited(columns), how })
+    }
+    for i in e.loaded..e.rows.len() { out.push(.Insert(e.rows[i].edited(columns))) }
+    out
+}
+
+priv fn ed_cv(name: str, value: str) -> db.ColumnValue { db.ColumnValue { name: name.clone(), value: .Some(value.clone()) } }
+
+priv fn ed_rows() -> EditableRows {
+    let e = EditableRows.new(2)
+    e.append_loaded([db.Row.from([.Some("1"), .Some("a")]), db.Row.from([.Some("2"), .None]), db.Row.from([.Some("3"), .Some("c")])], false)
+    e
+}
+
+priv fn ed_key_error(e: EditableRows, key: db.RowKey) -> str {
+    match (try e.key_of(0, ["a"], key)) { .Ok(_) => "", .Err(why) => why.msg.clone() }
+}

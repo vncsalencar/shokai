@@ -1,0 +1,252 @@
+/// SQLite, through its own library.
+namespace db
+
+/// `sqlite://path`, `sqlite:path` (sqlx), `file:path?mode=ro` (Prisma, and SQLite's own URIs), or
+/// a plain path. Being the last reader, it takes anything that isn't a URL as a path.
+pub fn parse_sqlite(text: str) -> Option<ConnectParams> needs { base.C, base.Sys } {
+    let rest = text.clone()
+    let known = false
+    for scheme in ["sqlite://", "sqlite3://", "sqlite:", "file://", "file:"] {
+        if base.after(text, scheme) is .Some(tail) { rest = tail.clone(); known = true; break }
+    }
+    if !known && text.contains("://") { return .None }
+    let p = ConnectParams.new(.Sqlite)
+    let (path, query) = base.cut(rest, "?") ?? (rest.clone(), "")
+    for pair in query.split("&") { if base.among(pair, ["mode=ro", "readonly=true", "immutable=1"]) { p.read_only = true } }
+    p.path = base.expand_home(percent_decode(path))
+    .Some(p)
+}
+
+pub struct Sqlite {
+    priv id: u64 = 0
+    priv name: str = ""
+}
+
+pub fn Sqlite.open(p: ConnectParams) -> Sqlite needs { base.C } fails { base.Fault } {
+    let path = p.path.trim()
+    if path != ":memory:" && base.C.file_exists(path) == 0 { fail base.Fault { msg: "no such file: $path" } }
+    let id = base.C.sqlite_open(path, if p.read_only { 1 } else { 0 })
+    if id == 0 { fail base.c_fault().context("could not open database") }
+    Sqlite { id, name: base.file_name(path) }
+}
+
+pub fn Sqlite.close(mut d: Sqlite) needs { base.C } { base.C.sqlite_close(d.id) }
+pub fn Sqlite.describe(d: Sqlite) -> str { d.name.clone() }
+pub fn Sqlite.canceller(d: Sqlite) -> Canceller { Canceller { kind: .Sqlite, id: d.id } }
+pub fn cancel_sqlite(c: Canceller) needs { base.C } { let _ = base.C.sqlite_interrupt(c.id) }
+
+priv const REAL: i32 = 2
+priv const BLOB: i32 = 4
+priv const NULL: i32 = 5
+
+priv fn sqlite_name(stmt: u64, i: i32) -> str needs { base.C } {
+    base.c_text { mut out => base.C.sqlite_name(stmt, i, mut out) }
+}
+
+/// The row a statement is on.
+priv fn sqlite_row(stmt: u64, width: i32, mut b: RowBuilder) -> Row needs { base.C } {
+    for i in 0..width {
+        let kind = base.C.sqlite_type(stmt, i)
+        if kind == NULL {
+            b.push_null()
+        } else if kind == BLOB {
+            b.push("BLOB (${base.C.sqlite_bytes(stmt, i)} bytes)")
+        } else if kind == REAL {
+            b.push(base.show_f64(base.C.sqlite_real(stmt, i)))
+        } else {
+            b.push(base.c_text { mut out => base.C.sqlite_text(stmt, i, mut out) })
+        }
+    }
+    b.finish()
+}
+
+/// Runs one statement with its parameters bound, handing over its columns, if it has any, and each
+/// row until `emit` says stop. Says whether it had columns.
+priv fn sqlite_run(id: u64, sql: str, binds: Vec<Option<str>>, cell: u64, emit: (move Event) -> bool) -> bool needs { base.C } fails { base.Fault } {
+    let stmt = base.C.sqlite_prepare(id, sql)
+    if stmt == 0 { fail base.c_fault() }
+    defer base.C.sqlite_finish(stmt)
+    for i in 0..binds.len() {
+        let at: i32 = i.to_i32() + 1
+        let ok = match binds[i] {
+            .Some(text) => base.C.sqlite_bind(stmt, at, 0, text)
+            .None => base.C.sqlite_bind(stmt, at, 1, "")
+        }
+        if ok == 0 { fail base.c_fault() }
+    }
+    let width = base.C.sqlite_width(stmt)
+    if width > 0 {
+        let names: Vec<str> = []
+        for i in 0..width { names.push(sqlite_name(stmt, i)) }
+        let _ = emit(.Columns(move names))
+    }
+    let b = RowBuilder.new(cell)
+    loop {
+        let got = base.C.sqlite_step(stmt)
+        if got < 0 { fail base.c_fault() }
+        if got == 0 { return width > 0 }
+        if width > 0 && !emit(.Row(sqlite_row(stmt, width, mut b))) { return true }
+    }
+}
+
+/// All the rows of a statement of our own.
+priv fn sqlite_rows(id: u64, sql: str, binds: Vec<Option<str>>) -> Vec<Row> needs { base.C } fails { base.Fault } {
+    let rows: Vec<Row> = []
+    let _ = sqlite_run(id, sql, binds, WHOLE) { move ev =>
+        if move ev is .Row(row) { rows.push(row) }
+        true
+    }?
+    rows
+}
+
+pub fn Sqlite.relations(mut d: Sqlite) -> Vec<Relation> needs { base.C } fails { base.Fault } {
+    let rows = sqlite_rows(d.id, """
+        SELECT name, type FROM sqlite_master
+        WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'
+        ORDER BY name
+        """, [])?
+    [
+        Relation {
+            schema: .None
+            name: r.text(0)
+            kind: match r.text(1) { "view" => .View, "trigger" => .Trigger, _ => .Table }
+        } for r in rows
+    ]
+}
+
+/// The statement SQLite keeps for it, with the table's indexes after it.
+pub fn Sqlite.definition(mut d: Sqlite, r: Relation) -> str needs { base.C } fails { base.Fault } {
+    let rows = sqlite_rows(d.id, """
+        SELECT sql FROM sqlite_master
+        WHERE sql IS NOT NULL AND (name = ?1 OR (type = 'index' AND tbl_name = ?1))
+        ORDER BY type = 'index', name
+        """, [.Some(r.name.clone())])?
+    if rows.len() == 0 { fail base.Fault { msg: "no definition found for ${r.name}" } }
+    std.text.join(["${row.text(0).trim_end()};" for row in rows], "\n")
+}
+
+/// Runs every statement but the last as a batch, then steps through the last one's rows.
+/// Stopping early just finishes the statement.
+pub fn Sqlite.stream(mut d: Sqlite, text: str, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let statements = split_statements(text)
+    let last = (try statements.pop()).ok()
+    let .Some(sql) = last else { return }
+    if statements.len() > 0 && base.C.sqlite_exec(d.id, std.text.join(statements, ";\n")) == 0 { fail base.c_fault() }
+    let has_rows = sqlite_run(d.id, sql, [], cell, emit)?
+    if !has_rows { let _ = emit(.Affected(base.C.sqlite_changes(d.id).to_u64())) }
+}
+
+pub fn Sqlite.structure(mut d: Sqlite, r: Relation) -> TableStructure needs { base.C } fails { base.Fault } {
+    let table = quote_double(r.name)
+    let t = TableStructure {}
+    for row in sqlite_rows(d.id, "PRAGMA table_info($table)", [])? {
+        t.columns.push(ColumnInfo {
+            name: row.text(1)
+            data_type: row.text(2)
+            nullable: row.text(3) == "0"
+            default: row.value(4)
+            primary_key: row.text(5) != "0"
+        })
+    }
+    for row in sqlite_rows(d.id, "PRAGMA index_list($table)", [])? {
+        let name = row.text(1)
+        let listed = sqlite_rows(d.id, "PRAGMA index_info(${quote_double(name)})", [])?
+        t.indexes.push(IndexInfo {
+            name
+            columns: [c.value(2) ?? "<expression>" for c in listed]
+            unique: row.text(2) != "0"
+            primary: row.text(3) == "pk"
+            partial: row.text(4) != "0"
+        })
+    }
+    let last_id = ""
+    for row in sqlite_rows(d.id, "PRAGMA foreign_key_list($table)", [])? {
+        let id = row.text(0)
+        if id != last_id {
+            t.foreign_keys.push(ForeignKey { name: "fk_${r.name}_$id", columns: [], ref_schema: .None, ref_table: row.text(2), ref_columns: [] })
+            last_id = id.clone()
+        }
+        let at = t.foreign_keys.len() - 1
+        t.foreign_keys[at].columns.push(row.text(3))
+        // A reference to the other table's primary key names no column.
+        t.foreign_keys[at].ref_columns.push(row.text(4))
+    }
+    // An INTEGER PRIMARY KEY is the rowid and has no index of its own.
+    let key = t.primary_key()
+    if key.len() > 0 && (t.indexes.find_index { i => i.primary }) is .None {
+        let first = IndexInfo { name: "PRIMARY KEY", columns: key, unique: true, primary: true, partial: false }
+        t.indexes.insert(0, first) ?? {}
+    }
+    t
+}
+
+/// `"a" = ? AND "b" IS NULL`, adding the values for its placeholders to `binds`. Found by
+/// `rowid`, the row's other values are checked as text too, in case the id went to another row
+/// since; a column can hold any type in any row, so reals and blobs, whose text here isn't
+/// SQLite's own, are let through by `typeof`.
+priv fn sqlite_filter(key: Vec<ColumnValue>, how: Match, mut binds: Vec<Option<str>>) -> str fails { base.Fault } {
+    if key.len() == 0 { fail base.Fault { msg: "rows can only be changed in tables with a key" } }
+    if how is .AllColumns { fail base.Fault { msg: "SQLite finds rows by their rowid" } }
+    let parts: Vec<str> = []
+    for i in 0..key.len() {
+        let column = quote_double(key[i].name)
+        if key[i].value is .None {
+            parts.push("$column IS NULL")
+            continue
+        }
+        binds.push(key[i].value.clone())
+        if how is .Key {
+            parts.push("$column = ?")
+        } else if i == 0 {
+            parts.push("rowid = ?")
+        } else {
+            parts.push("(typeof($column) IN ('real', 'blob') OR CAST($column AS TEXT) = ?)")
+        }
+    }
+    std.text.join(parts, " AND ")
+}
+
+priv fn sqlite_change(id: u64, table: str, change: RowChange) -> u64 needs { base.C } fails { base.Fault } {
+    let binds: Vec<Option<str>> = []
+    let sql = match change {
+        .Update { key, values, how } => {
+            for v in values { binds.push(v.value.clone()) }
+            let set = std.text.join(["${quote_double(v.name)} = ?" for v in values], ", ")
+            "UPDATE $table SET $set WHERE ${sqlite_filter(key, how, mut binds)?}"
+        }
+        .Insert(values) => {
+            for v in values { binds.push(v.value.clone()) }
+            if values.len() == 0 {
+                "INSERT INTO $table DEFAULT VALUES"
+            } else {
+                let names = std.text.join([quote_double(v.name) for v in values], ", ")
+                "INSERT INTO $table ($names) VALUES (${std.text.join(["?" for _ in values], ", ")})"
+            }
+        }
+        .Delete { key, how } => "DELETE FROM $table WHERE ${sqlite_filter(key, how, mut binds)?}"
+    }
+    let _ = sqlite_rows(id, sql, binds)?
+    let count = base.C.sqlite_changes(id).to_u64()
+    check_one(change, count)?
+    count
+}
+
+pub fn Sqlite.apply_changes(mut d: Sqlite, r: Relation, changes: Vec<RowChange>) -> u64 needs { base.C } fails { base.Fault } {
+    if base.C.sqlite_exec(d.id, "BEGIN") == 0 { fail base.c_fault() }
+    let changed: u64 = 0
+    for change in changes {
+        match (try sqlite_change(d.id, quote_double(r.name), change)) {
+            .Ok(n) => changed += n
+            .Err(e) => {
+                let _ = base.C.sqlite_exec(d.id, "ROLLBACK")
+                fail e.clone()
+            }
+        }
+    }
+    if base.C.sqlite_exec(d.id, "COMMIT") == 0 {
+        let e = base.c_fault()
+        let _ = base.C.sqlite_exec(d.id, "ROLLBACK")
+        fail e
+    }
+    changed
+}

@@ -1,0 +1,50 @@
+/// Text helpers the rest of the app shares, over what `std.text` has.
+namespace base
+
+/// The text before and after the first `sep`, or `None` when it isn't there.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let i = (try s.find(sep)).ok()?
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+/// Like `cut`, at the last `sep`.
+pub fn rcut(s: str, sep: str) -> Option<(str, str)> {
+    let i = (try s.rfind(sep)).ok()?
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+/// What follows `prefix`, or `None` when the text doesn't start with it.
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+pub fn same_ignoring_case(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+pub fn contains_ignoring_case(s: str, needle: str) -> bool {
+    std.text.lower(s).contains(std.text.lower(needle))
+}
+
+/// Whether `s` is one of `list`.
+pub fn among(s: str, list: [str]) -> bool {
+    for one in list { if one == s { return true } }
+    false
+}
+
+/// `n thing`, or `n things`.
+pub fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+pub fn parse_u64(s: str) -> Option<u64> { (try std.text.parse_u64(s)).ok() }
+pub fn parse_i64(s: str) -> Option<i64> { (try std.text.parse_i64(s)).ok() }
+
+/// The start of `s`, at most `max` bytes of it, ending between characters.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[..std.text.floor_char_boundary(s, max)].clone()
+}
+
+/// Bytes `from` to `to` of a text, as text of its own.
+pub fn part(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+pub fn tail(s: str, from: u64) -> str { s[from..].clone() }
+
+/// Whether a character is a letter, a digit or `_`.
+pub fn is_word(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' }

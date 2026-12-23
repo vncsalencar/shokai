@@ -1,0 +1,5 @@
+namespace base
+
+/// What shokai uses of the machine besides its own native layer: files and the
+/// clock. Unlike `std.sys.Host`, all of it can be used from any thread.
+pub layer Sys = { std.sys.SystemFs, std.sys.Clock.Live }

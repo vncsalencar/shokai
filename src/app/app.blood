@@ -1,0 +1,336 @@
+/// The app around the screens: what is open, and who hears what. `window.blood` runs it.
+namespace app
+
+@derive(Copy, Eq)
+pub enum Win { Main, Prefs }
+
+pub enum Msg {
+    Start { m: start.Msg }
+    Prefs { m: prefs.Msg }
+    Tab { id: u64, m: TabMsg }
+    Space { m: SpaceMsg }
+    /// A worker has replied, or the loop left answers.
+    Woke
+    /// A file dialog has an answer.
+    Picked { ask: u64, fd: i32 }
+    /// The desktop went dark or light.
+    Scheme { fd: i32 }
+    Agreed { yes: bool }
+    Name { change: ui.FieldChange }
+    Named { yes: bool }
+    SayOver { id: u64, turn: u64 }
+    Dismiss { id: u64 }
+    HoldToasts { on: bool }
+    Preferences { open: bool }
+    /// 1 for larger, -1 for smaller, 0 for the size it comes with.
+    Zoom { by: i32 }
+    TitleBar { what: OnBar }
+    Sized { info: ui.WindowInfo }
+    /// Half a second went by while something was busy.
+    Beat
+    /// The folder of the user's themes changed.
+    Themes { fd: i32 }
+    Quit
+}
+
+@derive(Copy, Eq)
+pub enum Page { Start, Space }
+
+pub struct App {
+    pub cx: look.Ctx
+    pub page: Page = .Start
+    pub start: start.State
+    pub space: Space = Space {}
+    pub prefs: prefs.State = prefs.State {}
+    pub prefs_open: bool = false
+    /// The Preferences window's, whose icons are its own.
+    pub prefs_look: look.Look
+    pub themes: theme.Themes
+    pub dark: bool = true
+    pub fonts: Vec<ui.FontFamily> = []
+    /// Questions wait for one another; the first is on show.
+    pub question: Option<(u64, logic.Confirmation)> = .None
+    pub naming: Option<Naming> = .None
+    pub toasts: Vec<Toast> = []
+    pub toast_count: u64 = 0
+    pub toasts_held: bool = false
+    /// File dialogs on show: what asked, and the descriptor its answer comes through.
+    pub dialogs: Vec<(u64, i32)> = []
+    /// What only the loop can do, with the window in hand.
+    pub errands: Vec<Errand> = []
+    pub scheme: Option<i32> = .None
+    /// Wakes the loop when the user's theme files change.
+    pub theme_files: Option<i32> = .None
+    /// The window whose wishes are being followed.
+    pub from: Win = .Main
+    /// Answers from the loop, which has no commands to hand over: `Woke` hands them on.
+    pub answers: Vec<look.Answer> = []
+    /// The command line's target, until the first screen opens.
+    pub initial: Option<str> = .None
+    pub begun: bool = false
+    /// The main window's size, as last heard.
+    pub size: (f32, f32)
+    /// Where the window was when it wasn't maximised, for the next launch.
+    pub bounds: store.WindowSettings
+    /// A press on the title bar that hasn't moved yet.
+    pub on_bar: bool = false
+}
+
+pub enum Errand { Copy { text: str }, Paste { ask: u64 }, PickFile { ask: u64, dialog: ui.FileDialog }, Fonts, Install, MoveWindow, Maximise, Quit }
+
+// ---- drawing
+
+pub fn draw(id: Win, a: App, mut v: ui.View<Msg>) {
+    let l = if id is .Prefs { a.prefs_look } else { a.cx.look }
+    let page = v.style(ui.Style { bg: .Some(look.tint(l.t.background)), ..look.ink(l.t.foreground, l.sm()) })
+    v.stack("root", ui.Box { h: .Fill, style: page }) { mut v =>
+        if id is .Prefs {
+            v.scope("prefs", { move m: prefs.Msg => .Prefs { m: move m } }) { mut v => prefs.draw(mut v, a.prefs, a.cx, l) }
+            a.toasts_draw(mut v, id, l)
+            l.hint(mut v)
+            return
+        }
+        v.col("page", ui.Box.fill()) { mut v =>
+            match a.page {
+                .Start => v.scope("start", { move m: start.Msg => .Start { m: move m } }) { mut v => start.draw(mut v, a.start, a.cx) }
+                .Space => space_draw(mut v, a.space, a.cx)
+            }
+        }
+        // The connections screen draws a title bar of its own, which moves the window as well.
+        if a.page is .Start { v.on_input { move e => if e.y < TITLE_BAR || a.on_bar { bar_input(move e) } else { .Pass } } }
+        match a.page {
+            .Start => v.scope("over", { move m: start.Msg => .Start { m: move m } }) { mut v => start.over(mut v, a.start, a.cx) }
+            .Space => space_over(mut v, a.space, a.cx)
+        }
+        a.dialogs_draw(mut v)
+        a.toasts_draw(mut v, id, l)
+        l.hint(mut v)
+    }
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Char { ch: 113u32 }, ctrl, .Quit)
+    v.key(.Char { ch: 44u32 }, ctrl, .Preferences { open: true })
+    // `+` is on the key of `=` on some keyboards, and a key of its own on others.
+    v.key(.Char { ch: 61u32 }, ctrl, .Zoom { by: 1 })
+    v.key(.Char { ch: 43u32 }, ctrl, .Zoom { by: 1 })
+    v.key(.Char { ch: 43u32 }, ui.Mods { cmd: true, shift: true }, .Zoom { by: 1 })
+    v.key(.Char { ch: 61u32 }, ui.Mods { cmd: true, shift: true }, .Zoom { by: 1 })
+    v.key(.Char { ch: 45u32 }, ctrl, .Zoom { by: -1 })
+    v.key(.Char { ch: 48u32 }, ctrl, .Zoom { by: 0 })
+    if id is .Main && a.page is .Space { space_keys(mut v) }
+}
+
+/// The workspace: its bars, and the docks between them.
+fn space_draw(mut v: ui.View<Msg>, s: Space, cx: look.Ctx) {
+    space_title(mut v, s, cx)
+    docks_draw(mut v, s, cx)
+    space_status(mut v, s, cx)
+}
+
+fn space_over(mut v: ui.View<Msg>, s: Space, cx: look.Ctx) {
+    for (_, id) in s.dock.shown() { if s.tab_at(id) is .Some(i) { tab_over(mut v, s.tabs[i], cx) } }
+    match s.over {
+        .None => {}
+        .Menu { m, .. } => cx.look.menu(mut v, "menu", m, { move m => .Space { m: .Menu { m } } })
+        .Pick { p } => picker_draw(mut v, p, cx)
+    }
+    drag_draw(mut v, s, cx)
+}
+
+/// The workspace's shortcuts. What a tab declares itself comes first, and is asked first.
+fn space_keys(mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { cmd: true }
+    let shift = ui.Mods { cmd: true, shift: true }
+    let all: Vec<(u32, ui.Mods, Act)> = [
+        (112u32, ctrl, .Palette), (107u32, ctrl, .Palette), (116u32, ctrl, .NewQuery), (119u32, ctrl, .CloseTab), (111u32, ctrl, .OpenFile),
+        (98u32, ctrl, .ToggleSide), (121u32, ctrl, .History), (114u32, ctrl, .Reload), (110u32, shift, .OpenNotebook)
+        (110u32, ui.Mods { cmd: true, opt: true }, .NewNotebook), (115u32, ctrl, .Save), (115u32, shift, .SaveAs), (102u32, ctrl, .Filter), (105u32, ctrl, .ValuePanel),
+    ]
+    for (ch, mods, act) in all { v.key(.Char { ch }, mods, .Space { m: .Do { act } }) }
+    v.key(.Enter, ctrl, .Space { m: .Do { act: .Run } })
+    v.key(.Tab, ctrl, .Space { m: .Do { act: .NextTab } })
+    v.key(.Tab, shift, .Space { m: .Do { act: .LastTab } })
+    v.key(.PageDown, ctrl, .Space { m: .Do { act: .NextTab } })
+    v.key(.PageUp, ctrl, .Space { m: .Do { act: .LastTab } })
+}
+
+// ---- changing
+
+pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    a.cx.now = base.C.unix_time()
+    match move msg {
+        .Start { m } => if a.page is .Start { let c = ui.Cmds.new<start.Msg>(); a.lend("start"); a.start.on(move m, mut a.cx, mut c); look.pass(mut cmds, move c, { move m: start.Msg => .Start { m: move m } }) }
+        .Prefs { m } => if a.prefs_open { a.from = .Prefs; let c = ui.Cmds.new<prefs.Msg>(); a.lend("prefs"); a.prefs.on(move m, mut a.cx, mut c); look.pass(mut cmds, move c, { move m: prefs.Msg => .Prefs { m: move m } }) }
+        .Tab { id, m } => if a.page is .Space {
+            if a.space.tab_at(id) is .Some(i) { a.space.tabs[i].do_to(.On { m }, mut a.cx, mut cmds); a.space.sync(mut a.cx, mut cmds) }
+        }
+        .Space { m } => if a.page is .Space { a.space.on(move m, mut a.cx, mut cmds) }
+        .Woke => {
+            if !a.begun { a.begun = true; a.begin(mut cmds) }
+            for x in move std.mem.replace(mut a.answers, []) { a.hear(x, mut cmds) }
+        }
+        .Picked { .. } | .Scheme { .. } => {}
+        .Agreed { yes } => {
+            if std.mem.replace(mut a.question, .None) is .Some((ask, _)) { a.hear(.Agreed { ask, yes }, mut cmds) }
+            a.refocus(mut cmds)
+        }
+        .Name { change } => {
+            let was = std.mem.replace(mut a.naming, .None)
+            if move was is .Some(n) { let _ = n.field.apply_change(change); a.naming = .Some(n) }
+        }
+        .Named { yes } => {
+            let was = std.mem.replace(mut a.naming, .None)
+            a.refocus(mut cmds)
+            if was is .Some(n) && yes { a.hear(.Named { ask: n.ask, name: n.field.value.clone() }, mut cmds) }
+        }
+        .SayOver { id, turn } => a.toasts.retain { t => t.id != id || t.turn != turn }
+        .Dismiss { id } => { a.toasts.retain { t => t.id != id }; if a.toasts.is_empty() { a.toasts_held = false } }
+        .HoldToasts { on } => a.hold_toasts(on, mut cmds)
+        .Preferences { open } => a.show_prefs(open)
+        .Zoom { by } => {
+            let now = a.cx.settings.appearance.ui_scale
+            let next = if by == 0 { 1.0 } else { look.zoom(std.f32.floor((now + 0.1 * by.to_f32()) * 10.0 + 0.5) / 10.0) }
+            if next != now { a.cx.settings.appearance.ui_scale = next; a.cx.wish(.SaveSettings) }
+        }
+        .TitleBar { what } => match what {
+            .Press => a.on_bar = true
+            .Move => if a.on_bar { a.on_bar = false; a.errands.push(.MoveWindow) }
+            .Release => a.on_bar = false
+            .Double => { a.on_bar = false; a.errands.push(.Maximise) }
+        }
+        .Sized { info } => {
+            a.size = (info.w, info.h)
+            a.fit(mut cmds)
+            if a.cx.active != info.focused { a.cx.active = info.focused; if a.page is .Space { a.space.refresh(mut a.cx, mut cmds) } }
+        }
+        .Beat => a.space.beat = !a.space.beat
+        .Themes { .. } => if a.themes.stale() { a.themes = theme.Themes.load(); a.prefs.themed(a.themes); a.restyle(); if a.page is .Space { a.space.refresh(mut a.cx, mut cmds) } }
+        .Quit => a.quit(mut cmds)
+    }
+    a.settle(mut cmds)
+    a.from = .Main
+}
+
+/// The first screen: the command line's target, else what was open last, else the connections.
+fn App.begin(mut a: App, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if a.initial is .None && a.cx.settings.appearance.reopen_on_launch && a.cx.settings.last_opened is .Some(last) {
+        let area = a.area()
+        let all = store.Store.load()
+        if last.kind == "project" {
+            if all.project(last.id) is .Some(p) && all.members(p).len() > 0 { a.space = Space.project(p.clone(), area, mut a.cx, mut cmds); a.page = .Space; return }
+        } else if all.get(last.id) is .Some(c) { a.space = Space.connection(c.clone(), saved_credentials(c), a.cx.desk.number(), area, mut a.cx, mut cmds); a.page = .Space; return }
+    }
+    a.open_start(mut cmds)
+}
+
+fn App.open_start(mut a: App, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let c = ui.Cmds.new<start.Msg>()
+    a.lend("start")
+    let first = std.mem.replace(mut a.initial, .None)
+    a.start = start.State.open(first, mut a.cx, mut c)
+    a.page = .Start
+    look.pass(mut cmds, move c, { move m: start.Msg => .Start { m: move m } })
+}
+
+/// Lends the context to a screen that is no tab.
+fn App.lend(mut a: App, to: str) {
+    let root = ui.key("root")
+    a.cx.tab = 0
+    a.cx.here = if to == "prefs" { root.child("prefs") } else { root.child("page").child("start") }
+    a.cx.over = root.child("over")
+}
+
+fn App.area(a: App) -> ui.Rect { dock_area(a.size.0, a.size.1, a.cx.look) }
+/// The docks get what the window and its bars leave.
+fn App.fit(mut a: App, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } { if a.page is .Space { a.space.on(.Sized { area: a.area() }, mut a.cx, mut cmds) } }
+
+/// After a dialog the keyboard goes back to the tab in front.
+fn App.refocus(mut a: App, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } { if a.page is .Space { a.space.focus_front(mut a.cx, mut cmds) } }
+
+fn App.show_prefs(mut a: App, open: bool) needs { base.C, base.Sys } {
+    if open && !a.prefs_open {
+        let old = std.mem.replace(mut a.prefs, prefs.State {})
+        a.prefs = prefs.State.open(a.themes, a.fonts, mut a.cx)
+        a.prefs.follow(old)
+    }
+    if !open { a.toasts.retain { t => t.on is .Main } }
+    a.prefs_open = open
+}
+
+/// Writes everything first: a change made just now waits for nothing.
+fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if a.page is .Space {
+        a.space.flush(mut a.cx, mut cmds)
+        for i in 0..a.space.tabs.len() { a.space.tabs[i].do_to(.Close, mut a.cx, mut cmds) }
+    }
+    a.cx.settings.window = .Some(a.bounds.clone())
+    a.cx.settings.save()
+    a.errands.push(.Quit)
+}
+
+/// Hands an answer to whoever waits for it.
+pub fn App.hear(mut a: App, answer: look.Answer, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    a.cx.now = base.C.unix_time()
+    match a.page {
+        .Start => { let c = ui.Cmds.new<start.Msg>(); a.lend("start"); a.start.hear(answer, mut a.cx, mut c); look.pass(mut cmds, move c, { move m: start.Msg => .Start { m: move m } }) }
+        .Space => a.space.hear(answer, mut a.cx, mut cmds)
+    }
+    a.settle(mut cmds)
+    // Open or not: an install may end after its window closed.
+    a.from = if a.prefs_open { .Prefs } else { .Main }
+    { let c = ui.Cmds.new<prefs.Msg>(); a.lend("prefs"); a.prefs.hear(answer, mut a.cx, mut c); look.pass(mut cmds, move c, { move m: prefs.Msg => .Prefs { m: move m } }) }
+    a.settle(mut cmds)
+    a.from = .Main
+}
+
+/// Follows what the screens asked for, until they ask for nothing more.
+fn App.settle(mut a: App, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if a.page is .Start {
+        match move std.mem.replace(mut a.start.go, .Stay) {
+            .Stay => {}
+            .Connection { saved, credentials } => { a.space = Space.connection(saved, credentials, a.start.conn, a.area(), mut a.cx, mut cmds); a.page = .Space }
+            .Project { project } => { a.space = Space.project(project, a.area(), mut a.cx, mut cmds); a.page = .Space }
+        }
+    }
+    if a.page is .Space && a.space.left { a.space = Space {}; a.open_start(mut cmds) }
+    let wishes = std.mem.replace(mut a.cx.wishes, [])
+    if wishes.is_empty() { return }
+    for w in move wishes {
+        match move w {
+            .Copy { text } => a.errands.push(.Copy { text })
+            .Paste { ask } => a.errands.push(.Paste { ask })
+            .PickFile { ask, dialog } => a.errands.push(.PickFile { ask, dialog })
+            .Ask { ask, question } => {
+                // One at a time: a second one is answered with no.
+                if a.question is .Some(_) { a.answers.push(.Agreed { ask, yes: false }); base.C.wake() } else { a.question = .Some((ask, move question)) }
+            }
+            .AskName { ask, title, current } => {
+                let field = ui.TextField {}
+                field.set(current)
+                field.select_all()
+                a.naming = .Some(Naming { ask, title, field })
+                cmds.focus(naming_field())
+            }
+            .Say { text, .. } => a.say(text, mut cmds)
+            .ShowPreferences => a.show_prefs(true)
+            .InstallCommand => a.errands.push(.Install)
+            .SaveSettings => {
+                a.cx.settings.save()
+                a.restyle()
+                a.prefs.sync(a.cx.settings)
+                a.fit(mut cmds)
+                if a.page is .Space { a.space.refresh(mut a.cx, mut cmds) }
+                a.errands.push(.Fonts)
+            }
+            other => if a.page is .Space { a.space.follow(move other, mut a.cx, mut cmds) }
+        }
+    }
+    a.settle(mut cmds)
+}
+
+pub fn App.restyle(mut a: App) {
+    a.cx.look.apply(a.cx.settings.appearance, a.themes, a.dark)
+    a.prefs_look.apply(a.cx.settings.appearance, a.themes, a.dark)
+}
+
+/// Whether anything on show turns or pulses.
+pub fn App.busy(a: App) -> bool { a.page is .Space && a.space.tabs.any({ t => t.busy() }) }

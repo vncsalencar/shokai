@@ -1,0 +1,435 @@
+/// The workspace: the open connections, the sidebar that lists what is in them, and the tabs in
+/// their docks. `acts.blood` has what the user does to it.
+namespace app
+
+/// Something asked of a connection for the workspace itself.
+pub enum Fetch {
+    Relations { on: str }
+    Definition { on: str, relation: db.Relation }
+    Databases { on: str }
+}
+
+/// What a number given to a dialog is about.
+pub enum Asking {
+    /// A name for the project that this connection makes of the one open.
+    Project { saved: store.Saved }
+    /// The files to open.
+    Files
+    /// Whether to close a tab that has something unsaved.
+    Close { tab: u64 }
+}
+
+pub struct Space {
+    pub tabs: Vec<Tab> = []
+    pub dock: Dock = Dock.new()
+    /// The tab used last: the one the shortcuts and the status bar are about.
+    pub front: u64 = 0
+    pub side: Side = Side {}
+    pub project: Option<store.Project> = .None
+    /// The connection new queries go to.
+    pub current: str = ""
+    /// The name of its layout's files. None for a target of the command line, which isn't saved.
+    pub key: Option<str> = .None
+    pub fetching: Vec<(u64, Fetch)> = []
+    pub asks: Vec<(u64, Asking)> = []
+    /// The number the next query tab gets.
+    pub queries: u64 = 1
+    pub over: Over = .None
+    pub drag: Option<Drag> = .None
+    pub pull: Option<Pull> = .None
+    /// Turns while something is busy, for what pulses.
+    pub beat: bool = false
+    /// How far each group's strip of tabs is scrolled, and whether it follows the tab that shows.
+    pub strips: Vec<(u64, f32)> = []
+    /// Counts the changes to the layout: a save that waited writes only if none came since.
+    pub changes: u64 = 0
+    /// The part of the window the docks have.
+    pub area: ui.Rect = ui.Rect { x: 0.0, y: 34.0, w: 1280.0, h: 767.0 }
+    /// It is over: back to the connections screen.
+    pub left: bool = false
+}
+
+// ---- opening one
+
+pub fn Space.connection(saved: store.Saved, credentials: work.Credentials, conn: u64, area: ui.Rect, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Space needs { base.C, base.Sys } {
+    let s = Space { area }
+    cx.links = []
+    s.join(saved, credentials, conn, true, mut cx)
+    if store.Store.load().get(saved.id) is .Some(_) { s.key = .Some(saved.id.clone()) }
+    s.begin(mut cx, mut cmds)
+    s
+}
+
+pub fn Space.project(project: store.Project, area: ui.Rect, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> Space needs { base.C, base.Sys } {
+    let s = Space { area, project: .Some(project.clone()), key: .Some(project.layout_key()) }
+    cx.links = []
+    let all = store.Store.load()
+    // Not worth failing the project over.
+    let _ = try all.touch_project(project.id)
+    for c in all.members(project) { s.join(c, saved_credentials(c), cx.desk.number(), cx.links.is_empty(), mut cx) }
+    if cx.links.is_empty() { s.left = true; return s }
+    s.begin(mut cx, mut cmds)
+    s
+}
+
+pub fn saved_credentials(c: store.Saved) -> work.Credentials { work.Credentials { params: c.connect_params(), secrets: if c.save_password { c.id.clone() } else { "" } } }
+
+/// Puts back what its files say, or starts with a query tab.
+fn Space.begin(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.current = cx.links[0].source.id.clone()
+    let path: Option<str> = .None
+    if s.key is .Some(k) { path = layout_path(k) }
+    if path is .Some(p) {
+        let extra = read_extra(base.read_text("$p.state.json") ?? "")
+        if extra.current is .Some(id) && cx.link(id) is .Some(_) { s.current = id.clone() }
+        if !extra.folds.open.is_empty() || !extra.folds.applied.is_empty() { s.side.open = extra.folds.open.clone() }
+        s.side.applied = extra.folds.applied.clone()
+    }
+    s.sync_links(cx)
+    s.remember(mut cx)
+    let plan: Option<Plan> = .None
+    if path is .Some(p) { plan = read_layout(base.read_text("$p.json") ?? "", SIDE + 1) }
+    if move plan is .Some(got) {
+        // The numbers of the plan are its own: each tab gets one of the app's.
+        for i in 0..got.tabs.len() { let id = cx.desk.number() + FIRST_TAB; got.dock.rename(got.tabs[i].0, id); got.tabs[i].0 = id }
+        s.dock = got.dock
+        for (id, kept) in got.tabs {
+            if kept.name == "query" { s.queries = std.num.max(s.queries, query_number(kept.info) + 1) }
+            s.tabs.push(Tab.restore(id, kept.clone(), mut cx, mut cmds))
+        }
+    } else {
+        s.dock.side.tabs.push(SIDE)
+    }
+    if s.dock.is_empty() { s.open_first(mut cx, mut cmds) } else { s.front = s.first_shown() }
+    s.clamp_side()
+    s.sync(mut cx, mut cmds)
+    s.focus_front(mut cx, mut cmds)
+}
+
+/// Tabs count from here, clear of the sidebar's number.
+const FIRST_TAB: u64 = 1000
+
+fn query_number(info: str) -> u64 {
+    match (try std.json.decode<logic.QueryTabInfo>(info)) { .Ok(i) => i.number, .Err(_) => 0 }
+}
+
+/// What a window without tabs opens with.
+fn Space.open_first(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if cx.settings.appearance.open_notebook_on_connect { s.open_notebook(mut cx, mut cmds) } else { let _ = s.new_query("", "", false, mut cx, mut cmds) }
+}
+
+fn Space.first_shown(s: Space) -> u64 {
+    for (_, t) in s.dock.shown() { if t != SIDE && t != 0 { return t } }
+    0
+}
+
+// ---- its connections
+
+/// Adds a connection and reads what is in it. `shows` unfolds it in the sidebar.
+pub fn Space.join(mut s: Space, saved: store.Saved, credentials: work.Credentials, conn: u64, shows: bool, mut cx: look.Ctx) {
+    let source = logic.Source.of(saved)
+    let description = saved.summary()
+    if source.name.is_empty() { source.name = description.clone() }
+    let kind = source.kind
+    cx.links.push(look.Link {
+        source, conn, credentials: credentials.clone(), supports: kind.info().supports, description, words: logic.Completions.new(kind, [])
+    })
+    s.side.join(saved.id, shows)
+    s.read(saved.id, mut cx)
+}
+
+/// Reads a connection's relations again. The ones it has stay until the new ones come.
+pub fn Space.read(mut s: Space, on: str, mut cx: look.Ctx) {
+    let .Some(i) = cx.link(on) else { return }
+    if cx.links[i].relations.is_empty() { s.side.set_status(on, .Loading) }
+    s.fetching.push((cx.desk.ask_shared(cx.links[i].conn, cx.links[i].credentials, .Relations), .Relations { on: on.clone() }))
+    s.side.rebuild(cx.links)
+}
+
+/// Whether connections have headings depends on how many there are.
+fn Space.sync_links(mut s: Space, cx: look.Ctx) {
+    s.side.headed = s.project is .Some(_) || cx.links.len() > 1
+    s.side.rebuild(cx.links)
+}
+
+/// Adds a saved connection to the window. One connection becomes a project, once that has a name;
+/// a project gains a member.
+pub fn Space.add_saved(mut s: Space, saved: store.Saved, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.project is .Some(p) {
+        let more = p.clone()
+        more.connections.push(saved.id.clone())
+        s.set_project(more, mut cx)
+        s.take_in(saved, saved_credentials(saved), mut cx, mut cmds)
+        return
+    }
+    if s.key is .None {
+        // A target from the command line can't be part of a saved project.
+        s.take_in(saved, saved_credentials(saved), mut cx, mut cmds)
+        return
+    }
+    let ask = cx.number()
+    s.asks.push((ask, .Project { saved: saved.clone() }))
+    cx.wish(.AskName { ask, title: "Save as project", current: "${cx.links[0].source.name} + ${saved.name}" })
+}
+
+fn Space.take_in(mut s: Space, saved: store.Saved, credentials: work.Credentials, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    s.join(saved, credentials, cx.desk.number(), true, mut cx)
+    s.current = saved.id.clone()
+    s.sync_links(cx)
+    s.changed(mut cmds)
+}
+
+fn Space.name_project(mut s: Space, saved: store.Saved, name: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if name.trim().is_empty() { return }
+    s.set_project(store.Project { id: store.new_id(), name: name.trim().clone(), connections: [cx.links[0].source.id.clone(), saved.id.clone()] }, mut cx)
+    s.take_in(saved, saved_credentials(saved), mut cx, mut cmds)
+}
+
+/// Saves the project; the layout goes to its file from now on.
+fn Space.set_project(mut s: Space, project: store.Project, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let all = store.Store.load()
+    if (try all.put_project(project)) is .Err(e) { base.log(.Warn, "couldn't save the project: ${e.msg}") }
+    s.project = .Some(project.clone())
+    s.key = .Some(project.layout_key())
+    s.remember(mut cx)
+    s.sync_links(cx)
+}
+
+/// Opens another database of a connection's server beside it, as a connection of its own.
+pub fn Space.add_database(mut s: Space, on: str, name: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = cx.link(on) else { return }
+    let was = cx.links[i].source.clone()
+    let credentials = cx.links[i].credentials.clone()
+    credentials.params.database = name.clone()
+    let kind = was.kind
+    let id = "$on~$name"
+    cx.links.push(look.Link {
+        source: logic.Source { id: id.clone(), name: "${was.name} · $name", ..was }, conn: cx.desk.number(), credentials
+        supports: kind.info().supports, description: name.clone(), words: logic.Completions.new(kind, [])
+    })
+    s.side.join(id, true)
+    s.read(id, mut cx)
+    s.current = id
+    s.sync_links(cx)
+    s.changed(mut cmds)
+}
+
+/// Takes a connection out of the project and closes its tabs. One with changes not yet committed
+/// keeps it in.
+pub fn Space.remove_connection(mut s: Space, on: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if cx.links.len() < 2 { return }
+    let mine: Vec<u64> = [t.id for t in s.tabs if t.on() == on]
+    for t in s.tabs {
+        if t.on() == on && t.what is .Table { .. } && t.unsaved() is .Some(_) {
+            cx.say(.Info, "A tab of this connection has changes that aren't committed. Commit or discard them first.")
+            return
+        }
+    }
+    for id in mine { s.shut(id, mut cx, mut cmds) }
+    if cx.link(on) is .Some(i) {
+        cx.desk.close(cx.links[i].conn)
+        let _ = try cx.links.remove(i)
+    }
+    if s.current == on { s.current = cx.links[0].source.id.clone() }
+    if s.project is .Some(p) {
+        s.set_project(store.Project { connections: [c.clone() for c in p.connections if c != on], ..p.clone() }, mut cx)
+    }
+    s.sync_links(cx)
+    if s.dock.is_empty() { s.open_first(mut cx, mut cmds) }
+    s.changed(mut cmds)
+}
+
+/// Notes what is open, for the next launch to open again.
+fn Space.remember(s: Space, mut cx: look.Ctx) needs { base.C, base.Sys } {
+    let now: Option<store.LastOpened> = match s.project {
+        .Some(p) => .Some(store.LastOpened { kind: "project", id: p.id.clone() })
+        .None => if s.key is .Some(_) { .Some(store.LastOpened { kind: "connection", id: cx.links[0].source.id.clone() }) } else { .None }
+    }
+    if now is .Some(_) && now != cx.settings.last_opened { cx.settings.last_opened = now; cx.settings.save() }
+}
+
+/// Closes the connections and goes back to their screen. Closing on purpose means that the next
+/// launch starts there too.
+pub fn Space.disconnect(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.flush(mut cx, mut cmds)
+    for i in 0..s.tabs.len() { s.tabs[i].do_to(.Close, mut cx, mut cmds) }
+    cx.settings.last_opened = .None
+    cx.settings.save()
+    for l in cx.links { cx.desk.close(l.conn) }
+    cx.links = []
+    s.tabs = []
+    s.left = true
+}
+
+// ---- its files
+
+/// Something in the layout changed: it is written soon, unless another change comes first.
+pub fn Space.changed(mut s: Space, mut cmds: ui.Cmds<Msg>) {
+    s.changes += 1
+    cmds.after(std.time.millis(800), .Space { m: .SaveDue { change: s.changes } })
+}
+
+/// Writes the docks with every tab in them, and the folds and the connection in use beside them.
+pub fn Space.save(mut s: Space, cx: look.Ctx) needs { base.C, base.Sys } {
+    s.changes += 1
+    let .Some(key) = s.key else { return }
+    let .Some(path) = layout_path(key) else { return }
+    s.dock.fix(s.area)
+    let layout = layout_text(s.dock, [(t.id, t.kept()) for t in s.tabs])
+    let extra = extra_text(Extra { current: .Some(s.current.clone()), folds: s.side.folds() })
+    for (at, text) in [("$path.json", layout), ("$path.state.json", extra)] {
+        if (try base.write_file(at, text)) is .Err(e) { base.log(.Warn, "couldn't save the window: ${e.msg}") }
+    }
+}
+
+/// Writes everything that waits to be written: every tab's own, then the layout.
+pub fn Space.flush(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    for i in 0..s.tabs.len() { let tab = s.tabs[i].id; s.tabs[i].hear(.Do { tab, what: .Flush }, mut cx, mut cmds) }
+    s.save(cx)
+}
+
+// ---- its tabs
+
+fn Space.tab_at(s: Space, id: u64) -> Option<u64> { s.tabs.find_index { t => t.id == id } }
+
+/// Puts a tab beside the one in front and shows it.
+fn Space.add(mut s: Space, id: u64, move what: Content, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.tabs.push(Tab { id, what })
+    s.dock.add(id, s.front)
+    s.show(id, mut cx, mut cmds)
+}
+
+/// Shows a tab and gives it the keyboard.
+pub fn Space.show(mut s: Space, id: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    s.dock.show(id)
+    s.front = id
+    if s.dock.group_of(id) is .Some(g) { s.follow_strip(g) }
+    s.focus_front(mut cx, mut cmds)
+    s.changed(mut cmds)
+}
+
+/// Gives the keyboard to what the tab in front is for.
+pub fn Space.focus_front(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if s.tab_at(s.front) is .Some(i) { s.tabs[i].do_to(.Focus, mut cx, mut cmds) }
+}
+
+/// Lets a group's strip scroll by itself again, so that the tab it shows is in sight.
+fn Space.follow_strip(mut s: Space, group: u64) { s.strips = [x for x in s.strips if x.0 != group] }
+
+/// Closes a tab without asking.
+pub fn Space.shut(mut s: Space, id: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(i) = s.tab_at(id) else { return }
+    s.tabs[i].do_to(.Close, mut cx, mut cmds)
+    let group = s.dock.group_of(id) ?? 0
+    let _ = try s.tabs.remove(i)
+    s.dock.remove(id)
+    if s.front == id {
+        let (left, on) = s.dock.tabs_of(group)
+        s.front = if left.is_empty() || left[on] == SIDE { s.first_shown() } else { left[on] }
+        s.focus_front(mut cx, mut cmds)
+    }
+    s.changed(mut cmds)
+}
+
+/// Closes a tab, once the user agrees to lose what it hasn't saved. The last one in the middle
+/// stays, and so does one that covers the others.
+pub fn Space.close(mut s: Space, id: u64, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(i) = s.tab_at(id) else { return }
+    if !s.dock.is_loose(id) { return }
+    if s.tabs[i].unsaved() is .Some(question) {
+        let ask = cx.number()
+        s.asks.push((ask, .Close { tab: id }))
+        cx.wish(.Ask { ask, question: question.clone() })
+        return
+    }
+    s.shut(id, mut cx, mut cmds)
+}
+
+pub fn Space.new_query(mut s: Space, name: str, sql: str, run: bool, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) -> u64 needs { base.C, base.Sys } {
+    let id = cx.desk.number() + FIRST_TAB
+    let number = s.queries
+    s.queries += 1
+    enter(mut cx, id)
+    let c = ui.Cmds.new<query.Msg>()
+    let q = query.State.open(s.current, number, name, sql, run, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: query.Msg => .Tab { id, m: .Query { m: move m } } })
+    s.add(id, .Query { s: q }, mut cx, mut cmds)
+    id
+}
+
+/// Opens a table's tab, or shows it if it is open. Without `pin` it is a preview, which the next
+/// one opened replaces. What has no rows opens as its definition, in a query tab.
+pub fn Space.open_relation(mut s: Space, on: str, relation: db.Relation, filters: Vec<db.Filter>, pin: bool, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(l) = cx.link(on) else { return }
+    s.current = on.clone()
+    if !relation.kind.has_rows() {
+        // A second press while the first is on its way would open it twice.
+        for (_, e) in s.fetching { if e is .Definition { on: o, relation: r } && o == on && r == relation { return } }
+        s.fetching.push((cx.desk.ask_shared(cx.links[l].conn, cx.links[l].credentials, .Definition(relation.clone())), .Definition { on: on.clone(), relation: relation.clone() }))
+        return
+    }
+    let wanted: Option<(str, db.Relation)> = .Some((on.clone(), relation.clone()))
+    if (s.tabs.find_index { t => t.relation() == wanted }) is .Some(i) {
+        let id = s.tabs[i].id
+        if pin && s.tabs[i].is_preview() { s.tabs[i].hear(.Do { tab: id, what: .Pin }, mut cx, mut cmds) }
+        if !filters.is_empty() { s.tabs[i].show_filtered(filters, mut cx, mut cmds) }
+        s.show(id, mut cx, mut cmds)
+        return
+    }
+    let id = cx.desk.number() + FIRST_TAB
+    let old = s.tabs.find_index { t => t.is_preview() && t.unsaved() is .None }
+    enter(mut cx, id)
+    let c = ui.Cmds.new<table.Msg>()
+    let t = table.State.open(on, relation, filters, !pin, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: table.Msg => .Tab { id, m: .Table { m: move m } } })
+    s.add(id, .Table { s: t }, mut cx, mut cmds)
+    // The preview makes way after the new tab is in, so that a group of its own isn't lost.
+    if old is .Some(i) { s.shut(s.tabs[i].id, mut cx, mut cmds) }
+}
+
+/// Shows a notebook of the current connection: one that is open, else its first, else a new one.
+pub fn Space.open_notebook(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let on = s.current.clone()
+    if (s.tabs.find_index { t => t.notebook() is .Some(_) && t.on() == on }) is .Some(i) { s.show(s.tabs[i].id, mut cx, mut cmds); return }
+    let all = store.notebooks(on)
+    if all.is_empty() { s.new_notebook(mut cx, mut cmds) } else { s.open_notebook_by(on, all[0].id, mut cx, mut cmds) }
+}
+
+/// Starts a notebook called `Notebook`, `Notebook 2` and so on.
+pub fn Space.new_notebook(mut s: Space, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let taken: Vec<str> = [n.name.clone() for n in store.notebooks(s.current)]
+    let name = "Notebook"
+    let n: u64 = 2
+    while taken.contains(name) { name = "Notebook $n"; n += 1 }
+    let id = store.new_notebook_id()
+    // The name goes with the file, and the file lists it at once.
+    if (try store.save_notebook(s.current, id, store.Notebook { name })) is .Err(e) { cx.say(.Error, "Couldn't save the notebook: ${e.msg}") }
+    s.open_notebook_by(s.current.clone(), id, mut cx, mut cmds)
+}
+
+pub fn Space.open_notebook_by(mut s: Space, on: str, book: str, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    if cx.link(on) is .None { return }
+    s.current = on.clone()
+    if (s.tabs.find_index { t => t.notebook() == .Some(book.clone()) && t.on() == on }) is .Some(i) { s.show(s.tabs[i].id, mut cx, mut cmds); return }
+    let id = cx.desk.number() + FIRST_TAB
+    enter(mut cx, id)
+    let c = ui.Cmds.new<note.Msg>()
+    let n = note.State.open(on, book, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: note.Msg => .Tab { id, m: .Note { m: move m } } })
+    s.add(id, .Note { s: n }, mut cx, mut cmds)
+}
+
+/// Draws a connection's tables, or one schema's, or shows the tab that does.
+pub fn Space.open_diagram(mut s: Space, on: str, what: logic.DiagramScope, mut cx: look.Ctx, mut cmds: ui.Cmds<Msg>) needs { base.C, base.Sys } {
+    let .Some(l) = cx.link(on) else { return }
+    s.current = on.clone()
+    let kind = cx.links[l].source.kind
+    if !kind.is_sql() { cx.say(.Info, "${kind.label()} has no foreign keys to draw."); return }
+    for t in s.tabs { if t.what is .Chart { s: c } && c.on == on && c.scope == what { s.show(t.id, mut cx, mut cmds); return } }
+    let id = cx.desk.number() + FIRST_TAB
+    enter(mut cx, id)
+    let c = ui.Cmds.new<chart.Msg>()
+    let d = chart.State.open(on, what, mut cx, mut c)
+    look.pass(mut cmds, move c, { move m: chart.Msg => .Tab { id, m: .Chart { m: move m } } })
+    s.add(id, .Chart { s: d }, mut cx, mut cmds)
+}

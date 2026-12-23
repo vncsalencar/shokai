@@ -1,0 +1,140 @@
+/// Work that blocks, off the UI's thread. Database calls block, sometimes for minutes, so every
+/// connection has a thread of its own and nothing waits behind it but its own work.
+///
+/// The UI holds no thread, channel or connection: it queues an `Order` in its state and later gets
+/// a `Reply` with the same ticket. `run` joins the two: a supervisor starts a worker for each
+/// connection the first time something is asked of it, and a pipe wakes the UI for each reply.
+namespace work
+
+/// What a connection is opened with.
+@derive(Eq)
+pub struct Credentials {
+    pub params: db.ConnectParams
+    /// The saved connection whose stored passwords go in where the parameters have none.
+    pub secrets: str = ""
+}
+
+/// Something to do on a connection.
+pub enum Job {
+    /// Opens it, if it isn't open already, and describes the server.
+    Open
+    /// The same, with what it was opened with.
+    Try
+    /// The system's credential store, which can wait for someone to unlock it. It needs no
+    /// connection, so ask on a number of its own; those on one number are done in order.
+    Vault(Vault)
+    Relations
+    Databases
+    /// Runs statements, sending rows as they come: `Columns`, `Rows`, `Affected`, then `Ran`.
+    Run { text: str, limits: db.Limits }
+    Page { relation: db.Relation, page: db.PageRequest }
+    Structure(db.Relation)
+    Definition(db.Relation)
+    Value { relation: db.Relation, key: Vec<db.ColumnValue>, column: str }
+    Apply { relation: db.Relation, changes: Vec<db.RowChange> }
+    /// Writes all of a table's rows that a page would come from to a file: `Applied` says how many.
+    Export { relation: db.Relation, page: db.PageRequest, format: store.Format, path: str }
+    /// Reads a CSV file for a table with these columns, answered by `Csv`.
+    ReadCsv { path: str, columns: Vec<str> }
+    /// Inserts the rows of one: `Applied` says how many.
+    Import { relation: db.Relation, file: store.CsvImport }
+    /// Whether running this text would change anything.
+    Writes(str)
+    /// The `shokai` command: where it is, or putting it on the path or taking it off. It needs no
+    /// connection, so ask on a number of its own.
+    Command(Command)
+    /// Writes rows to a file. It needs no connection, so ask on a number of its own.
+    Save { format: store.Format, names: Vec<str>, rows: Vec<db.Row>, path: str }
+}
+
+/// Something to do with the passwords of saved connections, by the names they are kept under.
+pub enum Vault {
+    /// Keeps `put`, each a name and a password, and forgets the rest.
+    Keep { put: Vec<(str, str)>, forget: Vec<str> }
+    /// Copies what is kept under each first name to the second.
+    Copy { names: Vec<(str, str)> }
+}
+@derive(Copy, Eq)
+pub enum Command { Find, Install, Remove }
+
+pub enum Outcome {
+    /// The answer to `Try`: how long connecting took, and the parameters with the kept passwords.
+    Tried { description: str, elapsed_us: u64, params: db.ConnectParams }
+    /// The passwords were kept, copied or forgotten.
+    Kept
+    Opened { description: str }
+    Relations(Vec<db.Relation>)
+    Databases(Vec<str>)
+    /// A statement returned rows, which follow. They replace those of the one before.
+    Columns(Vec<str>)
+    Rows(Vec<db.Row>)
+    Affected(u64)
+    Ran { elapsed_us: u64, truncated: bool }
+    Page(db.QueryResult)
+    Structure(db.TableStructure)
+    Definition(str)
+    Value(Option<str>)
+    Applied(u64)
+    Writes(bool)
+    /// Where the `shokai` command is now, and what doing something about it came to.
+    Command { installed: Option<str>, said: Option<str>, failed: bool }
+    Csv(store.CsvImport)
+    /// The file is written, with this many rows.
+    Exported(u64)
+    /// It didn't work, and why.
+    Failed(str)
+    /// It was called off before it began.
+    Dropped
+}
+
+pub struct Reply {
+    pub ticket: u64
+    pub outcome: Outcome
+    /// Whether nothing more comes for the ticket.
+    pub last: bool = true
+}
+
+pub enum Order {
+    /// Does a job on a connection, after whatever was asked of it before. A `shared` one is really
+    /// a few, opened as needed and closed when idle, for work that holds no state on the server and
+    /// can overlap.
+    Do { conn: u64, shared: bool, ticket: u64, credentials: Credentials, job: Job }
+    /// Drops a job that hasn't begun, or cancels its statement if it is running.
+    CallOff { conn: u64, ticket: u64 }
+    /// Closes a connection once its work is done.
+    Close { conn: u64 }
+}
+
+/// Orders the UI has queued, and the numbers it gives out. It is plain data, so a screen can be
+/// tested by reading what it asked for.
+pub struct Desk {
+    pub orders: Vec<Order> = []
+    priv next: u64 = 1
+}
+
+pub fn Desk.new() -> Desk { Desk {} }
+
+/// A number no connection or ticket has had.
+pub fn Desk.number(mut d: Desk) -> u64 {
+    let n = d.next
+    d.next += 1
+    n
+}
+
+/// Asks for a job on a connection and returns its ticket.
+pub fn Desk.ask(mut d: Desk, conn: u64, credentials: Credentials, move job: Job) -> u64 {
+    let ticket = d.number()
+    d.orders.push(.Do { conn, shared: false, ticket, credentials: credentials.clone(), job })
+    ticket
+}
+
+/// Asks for a job that can overlap with others on the same number, such as reading a table.
+pub fn Desk.ask_shared(mut d: Desk, conn: u64, credentials: Credentials, move job: Job) -> u64 {
+    let ticket = d.number()
+    d.orders.push(.Do { conn, shared: true, ticket, credentials: credentials.clone(), job })
+    ticket
+}
+
+pub fn Desk.call_off(mut d: Desk, conn: u64, ticket: u64) { d.orders.push(.CallOff { conn, ticket }) }
+pub fn Desk.close(mut d: Desk, conn: u64) { d.orders.push(.Close { conn }) }
+

@@ -10,7 +10,14 @@ All notable changes to Shōkai are listed here. The format follows [Keep a Chang
 - Motion: the value panel slides in and out, the pending-changes bar slides up and away, a changed cell lights up, error banners and the filter bar rise in, views and new results fade in, a working tab's icon pulses, and the sidebar's chevrons turn. All of it holds still when the system asks for reduced motion
 
 ### Changed
+- Shōkai is written in [Blood](https://blood-lang.org) instead of Rust, with Blood's `ui` package in place of gpui. Connections, projects, settings, notebooks, layouts, query history, themes and saved passwords stay where they were, in the same formats.
+- wgpu-native and DuckDB are libraries beside the program now, instead of parts of it.
+- A notebook file that can't be read is kept beside the new one, as `….json.corrupt-` and the time, instead of being replaced.
 - Shōkai is open source under the MIT license.
+
+### Removed
+- Builds for macOS, Windows and Linux on ARM64. Only Linux on x86-64 is built: the code for macOS has never been compiled, Windows has only stubs for the window, and ARM64 hasn't been tried.
+- The build without the window (`--no-default-features`, the flake's `shokai-cli` package and the NixOS module's `gui` option). The command line and the MCP server are in the one program.
 
 ### Fixed
 - `shokai connection add --no-save-password` saves the connection on a machine with no credential store, such as a server reached over SSH.

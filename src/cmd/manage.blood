@@ -1,0 +1,289 @@
+/// `shokai connection …` and `shokai project …`: the connections screen's list and forms, as
+/// commands.
+namespace cmd
+
+fn load() -> store.Store needs { base.C, std.sys.Host } {
+    let s = store.Store.load()
+    if s.warning is .Some(w) { note("warning: $w") }
+    s
+}
+
+fn trouble(msg: str) -> base.Fault { base.Fault { msg: msg.clone() } }
+
+fn connection(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    match m.path[1] {
+        "list" => list(m.has("json"))?
+        "show" => show(m.need("connection"), m.has("json"))?
+        "add" => add(m)?
+        "edit" => edit(m)?
+        "remove" => remove(m.need("connection"))?
+        _ => try_out(m.need("connection"))?
+    }
+}
+
+fn list(json: bool) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let connections = load().sorted()
+    if json { print_json(json_list([c.json() for c in connections]))?; return }
+    if connections.len() == 0 {
+        note("No saved connections. Add one with `shokai connection add <url>`.")
+        return
+    }
+    let table = Table.new(["NAME", "ENGINE", "WHERE", "TAG", "ID"])
+    for c in connections {
+        table.rows.push([c.name.clone(), c.params.kind.label(), c.summary(), if c.tag is .None { "" } else { c.tag.label() }, c.id.clone()])
+    }
+    table.print()
+}
+
+fn show(name: str, json: bool) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let saved = load().find(name)?
+    if json { print_json(saved.json())?; return }
+    let p = saved.connect_params()
+    let rows: Vec<(str, str)> = [("Name", saved.name.clone()), ("Id", saved.id.clone()), ("Engine", p.kind.label())]
+    if p.kind.is_file() {
+        rows.push(("File", p.path.clone()))
+    } else {
+        rows.push(("Host", p.host.clone()))
+        if p.port is .Some(port) { rows.push(("Port", "$port")) }
+        rows.push(("Socket", p.socket.clone()))
+        rows.push(("User", p.user.clone()))
+        rows.push(("Database", p.database.clone()))
+        rows.push(("TLS", tls_name(p.ssl)))
+        if p.ssh is .Some(ssh) { rows.push(("SSH", ssh.host.clone())) }
+        rows.push(("Password", if saved.save_password { "kept in the credential store" } else { "asked each time" }))
+    }
+    rows.push(("Tag", saved.tag.label()))
+    rows.push(("Safety", saved.care().label()))
+    for o in p.options { rows.push(("Option", "${o.key}=${o.value}")) }
+    for row in rows {
+        if row.1 != "" { print("${spaces(9 - row.0.len())}${row.0}  ${row.1}") }
+    }
+}
+
+/// The first line of standard input, for `--password-stdin`.
+fn read_password() -> str needs { std.sys.Host } fails { base.Fault } {
+    if std.sys.Stdio.is_tty(0) { fail trouble("--password-stdin reads the password from a pipe, e.g. `echo $$PW | shokai …`") }
+    let line = match (try read_input(true)) { .Ok(l) => l.clone(), .Err(e) => fail e.context("couldn't read the password from standard input") }
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == '\r' || line.byte(end - 1) == '\n') { end -= 1 }
+    base.part(line, 0, end)
+}
+
+/// The option as it was given, without the spaces around it, or else what there was.
+fn Matches.over(m: Matches, id: str, now: str) -> str { match m.one(id) { .Some(v) => v.trim(), .None => now.clone() } }
+fn Matches.port_over(m: Matches, id: str, now: Option<u16>) -> Option<u16> {
+    match m.one(id) { .Some(v) => (try port(v)).ok(), .None => now }
+}
+
+/// Applies the options over parameters, as the form's fields would.
+fn apply_fields(m: Matches, params: db.ConnectParams) -> db.ConnectParams needs { std.sys.Host } fails { base.Fault } {
+    let p = params.clone()
+    if m.one("driver") is .Some(name) {
+        let kind = engine(name)?
+        if kind != p.kind {
+            let fresh = db.ConnectParams.new(kind)
+            fresh.user = p.user.clone()
+            fresh.password = p.password.clone()
+            fresh.database = p.database.clone()
+            if p.host != "" && !kind.is_file() { fresh.host = p.host.clone() }
+            p = fresh
+        }
+    }
+    p.host = m.over("host", p.host)
+    p.user = m.over("user", p.user)
+    p.database = m.over("database", p.database)
+    p.path = m.over("file", p.path)
+    p.socket = m.over("socket", p.socket)
+    p.tls.ca = m.over("tls-ca", p.tls.ca)
+    p.tls.cert = m.over("tls-cert", p.tls.cert)
+    p.tls.key = m.over("tls-key", p.tls.key)
+    p.port = m.port_over("port", p.port)
+    if m.one("ssl") is .Some(mode) { p.ssl = tls(mode)? }
+    if m.one("ssh-host") is .Some(host) {
+        let h = host.trim()
+        p.ssh = if h == "" { .None } else { .Some(db.SshTunnel { host: h, ..(p.ssh ?? db.SshTunnel {}) }) }
+    }
+    if m.has("ssh-port") || m.has("ssh-user") || m.has("ssh-key") {
+        let .Some(ssh) = p.ssh.clone() else { fail trouble("--ssh-port, --ssh-user and --ssh-key need --ssh-host") }
+        ssh.port = m.port_over("ssh-port", ssh.port)
+        ssh.user = m.over("ssh-user", ssh.user)
+        ssh.key_path = m.over("ssh-key", ssh.key_path)
+        p.ssh = .Some(ssh)
+    }
+    for option in m.all("option") {
+        let .Some(pair) = base.cut(option, "=") else { fail trouble("options are key=value: $option") }
+        let key = pair.0.trim()
+        let value = pair.1.trim()
+        if value == "" { p.remove_option(key) } else { p.set_option(key, value) }
+    }
+    if m.has("password-stdin") { p.password = read_password()? }
+    if (p.tls.cert == "") != (p.tls.key == "") { fail trouble("a client certificate needs its key, and a key its certificate") }
+    if p.kind.is_file() {
+        if p.path == "" { fail trouble("a ${p.kind.label()} connection needs --file") }
+    } else if p.host == "" && p.socket == "" {
+        fail trouble("a ${p.kind.label()} connection needs --host")
+    }
+    p
+}
+
+fn since(start: u64) -> u64 needs { base.C } { (base.C.now_us() - start) / 1000 }
+
+fn add(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let start: db.ConnectParams = match m.one("url") {
+        .Some(url) => db.ConnectParams.parse(url)?
+        .None => match m.one("driver") {
+            .Some(name) => db.ConnectParams.new(engine(name)?)
+            .None => fail trouble("give a URL, or --driver with the settings")
+        }
+    }
+    let params = apply_fields(m, start)?
+    let name = m.over("name", "")
+    if name == "" { name = store.default_name(params) }
+    let saved = store.Saved.new(name, store.Tag.from_id(m.need("tag")) ?? .None, params, !m.has("no-save-password"))
+    if store.Safety.from_id(m.need("safety")) is .Some(s) { saved.safety = s }
+    if m.has("test") {
+        let started = base.C.now_us()
+        let c = connect(.None, params)?
+        note("Connected to ${c.describe()} in ${since(started)} ms.")
+        c.close()
+    }
+    let s = load()
+    s.put(saved)?
+    store_secrets(saved, params)?
+    note("Saved “${saved.name}” (${saved.id}).")
+    print(saved.id)
+}
+
+fn edit(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let s = load()
+    let saved = s.find(m.need("connection"))?
+    let start = match m.one("url") { .Some(url) => db.ConnectParams.parse(url)?, .None => saved.connect_params() }
+    let params = apply_fields(m, start)?
+    saved.set_params(params)
+    let name = m.over("name", "")
+    if name != "" { saved.name = name }
+    if store.Tag.from_id(m.need("tag")) is .Some(t) { saved.tag = t }
+    if store.Safety.from_id(m.need("safety")) is .Some(care) { saved.safety = care }
+    if m.has("no-save-password") { saved.save_password = false } else if m.has("save-password") { saved.save_password = true }
+    s.put(saved)?
+    store_secrets(saved, params)?
+    note("Saved “${saved.name}”.")
+}
+
+/// Keeps the credential store in step with the connection, as the form does: a new password
+/// replaces the stored one; no password leaves it.
+fn store_secrets(saved: store.Saved, params: db.ConnectParams) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let ssh_secret = match params.ssh { .Some(s) => s.secret.clone(), .None => "" }
+    if !saved.save_password {
+        // Best effort, as in `remove`: on a machine with no credential store, such as a server
+        // reached over SSH, there is nothing to delete, and `--no-save-password` is how
+        // connections get saved there.
+        forget(saved)
+        return
+    }
+    if params.password == "" && ssh_secret == "" { return }
+    if params.password != "" { store.set_password(saved.id, params.password)? }
+    if ssh_secret != "" {
+        store.set_password(saved.ssh_secret_id(), ssh_secret)?
+    } else if !saved.has_ssh() {
+        store.delete_password(saved.ssh_secret_id())?
+    }
+}
+
+fn forget(saved: store.Saved) needs { base.C, std.sys.Host } {
+    let _ = try store.delete_password(saved.id)
+    let _ = try store.delete_password(saved.ssh_secret_id())
+}
+
+fn remove(name: str) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let s = load()
+    let saved = s.find(name)?
+    s.remove(saved.id)?
+    forget(saved)
+    note("Deleted “${saved.name}”.")
+}
+
+fn try_out(name: str) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let target = Target.resolve(name)?
+    let started = base.C.now_us()
+    let c = target.connect()?
+    print("Connected to ${c.describe()} in ${since(started)} ms.")
+    c.close()
+}
+
+fn project(m: Matches) needs { base.C, std.sys.Host } fails { base.Fault } {
+    let s = load()
+    match m.path[1] {
+        "list" => {
+            let projects = s.sorted_projects()
+            if m.has("json") { print_json(json_list([std.json.encode(p) for p in projects]))?; return }
+            if projects.len() == 0 {
+                note("No projects. Create one with `shokai project create <name> <connection>…`.")
+                return
+            }
+            let table = Table.new(["NAME", "CONNECTIONS", "ID"])
+            for p in projects { table.rows.push([p.name.clone(), std.text.join([c.name.clone() for c in s.members(p)], ", "), p.id.clone()]) }
+            table.print()
+        }
+        "show" => {
+            let p = s.find_project(m.need("project"))?
+            let members = s.members(p)
+            if m.has("json") {
+                let o = Object {}
+                o.text("id", p.id)
+                o.text("name", p.name)
+                o.put("connections", json_list([c.json() for c in members]))
+                print_json(o.done())?
+                return
+            }
+            print("${p.name} (${p.id})")
+            let table = Table.new(["NAME", "ENGINE", "WHERE", "ID"])
+            for c in members { table.rows.push([c.name.clone(), c.params.kind.label(), c.summary(), c.id.clone()]) }
+            table.print()
+        }
+        "create" => {
+            let ids = member_ids(s, m.all("connections"))?
+            let p = store.Project { id: store.new_id(), name: m.need("name").trim(), connections: ids }
+            if p.name == "" { fail trouble("give the project a name") }
+            s.put_project(p)?
+            note("Created “${p.name}”.")
+            print(p.id)
+        }
+        "add" => {
+            let p = s.find_project(m.need("project"))?
+            for id in member_ids(s, m.all("connections"))? {
+                if !p.connections.contains(id) { p.connections.push(id.clone()) }
+            }
+            s.put_project(p)?
+            note("“${p.name}” has ${base.plural(p.connections.len(), "connection")}.")
+        }
+        "remove" => {
+            let p = s.find_project(m.need("project"))?
+            let ids = member_ids(s, m.all("connections"))?
+            p.connections.retain { id => !ids.contains(id) }
+            s.put_project(p)?
+            note("“${p.name}” has ${base.plural(p.connections.len(), "connection")}.")
+        }
+        "rename" => {
+            let p = s.find_project(m.need("project"))?
+            p.name = m.need("name").trim()
+            if p.name == "" { fail trouble("give the project a name") }
+            s.put_project(p)?
+        }
+        _ => {
+            let p = s.find_project(m.need("project"))?
+            s.remove_project(p.id)?
+            note("Deleted “${p.name}”. Its connections are still saved.")
+        }
+    }
+}
+
+fn member_ids(s: store.Store, names: Vec<str>) -> Vec<str> fails { base.Fault } {
+    let ids: Vec<str> = []
+    for name in names { ids.push(s.find(name)?.id.clone()) }
+    ids
+}
+
+fn tls_name(m: db.SslMode) -> str {
+    match m { .Disable => "Disable", .Prefer => "Prefer", .Require => "Require", .VerifyCa => "VerifyCa", .VerifyFull => "VerifyFull" }
+}

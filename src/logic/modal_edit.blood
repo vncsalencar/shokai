@@ -1,0 +1,243 @@
+/// What the keys of `modal.blood` do to the text: operators, pasting, joining, deleting and the
+/// selections they work on.
+namespace logic
+
+/// Starts an operator, or applies it to the selection when there is one. In Vim a doubled operator
+/// (`dd`, `yy`, `cc`, `>>`) works on whole lines.
+priv fn md_operator(mut m: Editor, op: MdOp) {
+    if m.selecting() {
+        md_begin_change(mut m, .Operator { op })
+        let s = m.selection
+        let lines = m.mode is .VisualLine
+        md_operate(mut m, op, s, lines)
+        if !(m.mode is .Insert) { md_set_mode(mut m, .Normal) }
+        return
+    }
+    let cursor = m.cursor()
+    if m.keys is .Helix {
+        // Helix acts on the selection at once; without one, on the character under the cursor.
+        md_begin_change(mut m, .Operator { op })
+        let s = if m.selection.is_empty() { Span { from: cursor, to: next_char(m.text, cursor) } } else { m.selection }
+        let lines = is_whole_lines(m.text, s)
+        return md_operate(mut m, op, s, lines)
+    }
+    if md_pending_op(m) == .Some(op) {
+        // `dd` and friends: this many lines from the cursor's.
+        let count = md_take_count(mut m)
+        let end = md_steps(m, .Down, cursor, count - 1, 0)
+        let s = line_span(m.text, cursor, end)
+        m.pending = .None
+        return md_operate(mut m, op, s, true)
+    }
+    if !(op is .Yank) { md_begin_change(mut m, .Operator { op }) }
+    m.pending = .Operator { op }
+}
+
+priv fn md_operate(mut m: Editor, op: MdOp, span: Span, linewise: bool) {
+    let len = m.text.len()
+    let s = Span { from: md_min(span.from, len), to: md_min(span.to, len) }
+    if op is .Yank | .Delete | .Change {
+        m.register = base.part(m.text, s.from, s.to)
+        m.register_linewise = linewise
+    }
+    match op {
+        // Helix keeps what it yanked selected.
+        .Yank => if !(m.keys is .Helix) { md_move_to(mut m, s.from) }
+        .Delete => {
+            // Deleting the last line takes the newline before it.
+            let from = if linewise && s.to >= len && s.from > 0 { s.from - 1 } else { s.from }
+            md_splice(mut m, Span { from, to: s.to }, "")
+            let at = md_min(s.from, m.text.len())
+            at = if linewise { first_non_blank(m.text, line_start(m.text, at)) } else { md_onto_line(m.text, at) }
+            md_move_to(mut m, at)
+        }
+        .Change => {
+            if !linewise {
+                md_splice(mut m, s, "")
+                return md_enter_insert(mut m, s.from)
+            }
+            // Keep the line itself so typing starts on it, indented.
+            let keep = line_start(m.text, s.from)
+            let end = line_end(m.text, md_last(s))
+            let indent = base.part(m.text, keep, md_indent_end(m.text, keep))
+            md_splice(mut m, Span { from: keep, to: end }, indent)
+            return md_enter_insert(mut m, keep + indent.len())
+        }
+        .Upper | .Lower | .Toggle => {
+            let taken = base.part(m.text, s.from, s.to)
+            let changed = if op is .Upper { std.text.upper(taken).replace("ß", "SS") } else if op is .Lower { std.text.lower(taken) } else { md_toggle_case(taken) }
+            if changed != taken { md_splice(mut m, s, changed) }
+            md_move_to(mut m, s.from)
+        }
+        .Indent | .Outdent => {
+            let lines = line_span(m.text, s.from, md_last(s))
+            let shifted = md_shift_lines(m.text[lines.from..lines.to], op is .Indent)
+            md_splice(mut m, lines, shifted)
+            let at = first_non_blank(m.text, md_min(lines.from, m.text.len()))
+            md_move_to(mut m, at)
+        }
+    }
+    if m.selecting() { md_set_mode(mut m, .Normal) }
+}
+
+priv fn md_toggle_case(t: str) -> str {
+    let out = ""
+    for c in t.chars() {
+        let low = std.text.lower_char(c)
+        out.push_char(if low == c { std.text.upper_char(c) } else { low })
+    }
+    out
+}
+
+/// Whole lines moved right by four spaces, or left by at most four, or by a tab.
+priv fn md_shift_lines(block: str, more: bool) -> str {
+    let out = ""
+    let b: [u8] = block
+    let i: u64 = 0
+    while i < b.len() {
+        let end = std.bytes.find_byte(b, i, b.len(), '\n')
+        let next = if end < b.len() { end + 1 } else { end }
+        if more {
+            if end > i { out.push("    ") }
+        } else if b[i] == '\t' {
+            i += 1
+        } else {
+            let most = md_min(i + 4, end)
+            while i < most && b[i] == ' ' { i += 1 }
+        }
+        out.push(block[i..next])
+        i = next
+    }
+    out
+}
+
+/// The most text a counted paste makes, so a slip of the count can't take all memory.
+priv const MD_PASTE_MAX: u64 = 268_435_456
+
+priv fn md_paste(mut m: Editor, before: bool) {
+    if m.register == "" { return }
+    let count = md_min(md_take_count(mut m), md_max(MD_PASTE_MAX / m.register.len(), 1))
+    let body = m.register.repeat(count)
+    if m.selecting() {
+        // Pasting over a selection replaces it.
+        let s = m.selection
+        md_splice(mut m, s, body)
+        md_move_to(mut m, s.from)
+        return md_set_mode(mut m, .Normal)
+    }
+    let cursor = m.cursor()
+    if !m.register_linewise {
+        let at = if before { cursor } else { next_char_in_line(m.text, cursor) }
+        md_splice(mut m, Span { from: at, to: at }, body)
+        let end = prev_char_in_line(m.text, at + body.len())
+        return md_move_to(mut m, end)
+    }
+    if !body.ends_with("\n") { body.push("\n") }
+    let at = line_start(m.text, cursor)
+    let start = at
+    if !before {
+        at = line_end(m.text, cursor)
+        start = at + 1
+        if at < m.text.len() {
+            at = start
+        } else {
+            // After a last line without a newline, the newline goes in front.
+            body = "\n${body[..body.len() - 1]}"
+        }
+    }
+    md_splice(mut m, Span { from: at, to: at }, body)
+    let end = first_non_blank(m.text, md_min(start, m.text.len()))
+    md_move_to(mut m, end)
+}
+
+priv fn md_delete_char(mut m: Editor, back: bool) {
+    if m.selecting() {
+        let s = m.selection
+        let lines = m.mode is .VisualLine
+        md_operate(mut m, .Delete, s, lines)
+        return md_set_mode(mut m, .Normal)
+    }
+    let count = md_take_count(mut m)
+    let cursor = m.cursor()
+    let end = md_steps(m, if back { .Left } else { .Right }, cursor, count, 0)
+    if end != cursor { md_operate(mut m, .Delete, Span { from: md_min(cursor, end), to: md_max(cursor, end) }, false) }
+}
+
+/// Helix's `x` and `X`: select the lines the selection touches, and once it is whole lines, take in
+/// the next one.
+priv fn md_select_line(mut m: Editor) {
+    let cursor = m.cursor()
+    let s = if m.selection.is_empty() { Span { from: cursor, to: cursor } } else { m.selection }
+    let left = md_take_count(mut m)
+    while left > 0 {
+        if is_whole_lines(m.text, s) {
+            if s.to >= m.text.len() { break }
+            s.to = line_span(m.text, s.to, s.to).to
+        } else {
+            s = line_span(m.text, s.from, md_max(prev_char(m.text, s.to), s.from))
+            if s.is_empty() { break }
+        }
+        left -= 1
+    }
+    if s.is_empty() { return }
+    m.anchor = .Some(s.from)
+    let head = prev_char(m.text, s.to)
+    md_select(mut m, s, head)
+}
+
+/// `J`: joins this line with the next, one space between.
+priv fn md_join(mut m: Editor) {
+    let left = md_max(md_take_count(mut m), 2) - 1
+    while left > 0 {
+        let at = if m.selecting() { m.selection.from } else { m.cursor() }
+        let end = line_end(m.text, at)
+        if end >= m.text.len() { break }
+        let body = first_non_blank(m.text, end + 1)
+        let cut = md_trim_end(m.text, line_start(m.text, at), end)
+        let c = char_at(m.text, body)
+        let glue = if c == 41 || c == 44 { "" } else { " " }
+        md_splice(mut m, Span { from: cut, to: body }, glue)
+        md_move_to(mut m, cut)
+        left -= 1
+    }
+    if m.selecting() { md_set_mode(mut m, .Normal) }
+}
+
+priv fn md_visual(mut m: Editor, linewise: bool) {
+    let cursor = m.cursor()
+    let target: EditMode = if linewise { .VisualLine } else { .Visual }
+    if m.mode == target {
+        // Helix leaves extend mode with the selection kept; Vim drops it.
+        if !(m.keys is .Helix) { md_move_to(mut m, cursor) }
+        return md_set_mode(mut m, .Normal)
+    }
+    if m.keys is .Helix && !linewise {
+        // `v` extends whatever is selected from its far end.
+        let s = m.selection
+        m.anchor = .Some(if s.is_empty() { cursor } else if cursor == s.from { prev_char(m.text, s.to) } else { s.from })
+        return md_set_mode(mut m, .Visual)
+    }
+    // Switching between `v` and `V` keeps where the selection began.
+    let anchor = if m.selecting() { m.anchor ?? cursor } else { cursor }
+    md_set_mode(mut m, target)
+    m.anchor = .Some(anchor)
+    md_arrive(mut m, cursor, cursor)
+}
+
+/// `o` in visual mode: the cursor goes to the other end.
+priv fn md_swap_anchor(mut m: Editor) {
+    let .Some(anchor) = m.anchor else { return }
+    let head = m.cursor()
+    m.anchor = .Some(head)
+    let s = m.selection
+    md_select(mut m, s, anchor)
+}
+
+/// `*` and `#`: search for the word under the cursor.
+priv fn md_search_word(mut m: Editor, forward: bool) {
+    let .Some(s) = object_span(m.text, m.cursor(), .Word, true) else { return }
+    let word = m.text[s.from..s.to].trim()
+    if word == "" { return }
+    m.last_search = .Some((word, forward))
+    md_motion(mut m, .SearchNext)
+}

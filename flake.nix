@@ -6,45 +6,32 @@
   outputs =
     { self, nixpkgs }:
     let
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-      ];
-      forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+      shokai = self.packages.${system}.shokai;
+      toolchain = shokai.toolchain;
     in
     {
-      packages = forAll (pkgs: {
+      packages.${system} = {
         shokai = pkgs.callPackage ./packaging/nix/package.nix { src = self; };
-        # The command line and the MCP server, without the app's window.
-        shokai-cli = pkgs.callPackage ./packaging/nix/package.nix {
-          src = self;
-          gui = false;
-        };
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.shokai;
-      });
+        blood = toolchain.blood;
+        default = shokai;
+      };
 
       # `imports = [ shokai.nixosModules.default ];` then
       # `programs.shokai.enable = true;` puts `shokai` on every user's PATH.
-      # On a machine with no display, `programs.shokai.gui = false;` installs
-      # the command line and the MCP server alone.
       nixosModules.default =
-        { config, lib, pkgs, ... }:
+        { config, lib, ... }:
         let
           cfg = config.programs.shokai;
         in
         {
           options.programs.shokai = {
             enable = lib.mkEnableOption "Shōkai, its command line and MCP server";
-            gui = lib.mkOption {
-              type = lib.types.bool;
-              default = true;
-              description = "Whether to include the app's window. Without it, the build is faster and needs no graphics libraries.";
-            };
             package = lib.mkOption {
               type = lib.types.package;
-              default =
-                self.packages.${pkgs.stdenv.hostPlatform.system}.${if cfg.gui then "shokai" else "shokai-cli"};
-              defaultText = lib.literalExpression "shokai.packages.\${system}.\${if gui then \"shokai\" else \"shokai-cli\"}";
+              default = shokai;
+              defaultText = lib.literalExpression "shokai.packages.\${system}.shokai";
               description = "The Shōkai package to install.";
             };
           };
@@ -57,15 +44,19 @@
         shokai = final.callPackage ./packaging/nix/package.nix { src = self; };
       };
 
-      devShells = forAll (pkgs: {
-        default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.shokai ];
-          packages = [
-            pkgs.clippy
-            pkgs.rustfmt
-          ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath self.packages.${pkgs.stdenv.hostPlatform.system}.shokai.runtimeLibs;
-        };
-      });
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [
+          toolchain.blood
+          pkgs.lld_22
+          pkgs.llvm_22
+          # A private display to try the app on.
+          pkgs.xvfb-run
+          pkgs.xdotool
+          pkgs.imagemagick
+        ];
+        hardeningDisable = [ "all" ];
+        BLOOD_CC = "${toolchain.cc}/bin/clang";
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (toolchain.libs ++ [ pkgs.vulkan-loader ]);
+      };
     };
 }

@@ -1,0 +1,244 @@
+/// Running the shell's statements: what `db.collection.method(…)` asks of the server.
+namespace db
+
+priv fn number_arg(args: Vec<Bson>, what: str) -> Bson fails { base.Fault } {
+    if args.len() > 0 {
+        match args[0] {
+            .Int32(_) | .Int64(_) => return args[0].clone()
+            .Double(n) => if n - n == 0.0 && std.f64.trunc(n) == n { return .Int64(bson_number(args[0])) }
+            _ => {}
+        }
+    }
+    fail needed(".$what() takes a whole number")
+}
+
+/// An argument that has to be there, whatever it is.
+priv fn any_arg(args: Vec<Bson>, at: u64, missing: str) -> Bson fails { base.Fault } {
+    if at < args.len() { args[at].clone() } else { fail needed(missing) }
+}
+
+pub fn Mongodb.statement(mut d: Mongodb, s: ShellStatement, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    match s {
+        .Show(what) => match what {
+            "dbs" | "databases" => {
+                let reply = d.read(.Primary, "admin", bson1("listDatabases", .Int32(1)).with("authorizedDatabases", .Bool(true)))?
+                let c = held(reply.array("databases") ?? [])
+                d.show(mut c, cell, emit)?
+            }
+            "collections" | "tables" => d.show_collections(cell, emit)?
+            _ => fail needed("show $what isn't known here; try show dbs or show collections")
+        }
+        .Use(name) => {
+            d.here = name.clone()
+            say("switched to db $name", cell, emit)
+        }
+        .Database(call) => d.database_call(call, cell, emit)?
+        .Collection { name, call, chain } => match call.name {
+            "find" | "findOne" => d.find_call(name, call, chain, cell, emit)?
+            "aggregate" => d.aggregate_call(name, call, chain, cell, emit)?
+            "countDocuments" | "count" => {
+                let n = d.count(name, optional_document(call.args, 0)? ?? BsonDoc {})?
+                say("$n", cell, emit)
+            }
+            _ => d.collection_call(name, call, cell, emit)?
+        }
+    }
+}
+
+priv fn Mongodb.show_collections(mut d: Mongodb, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let names: Vec<str> = []
+    for spec in d.all(.Primary, d.here.clone(), bson1("listCollections", .Int32(1)).with("nameOnly", .Bool(true)))? {
+        if spec.text("name") is .Some(name) && !name.starts_with("system.") { names.push(name.clone()) }
+    }
+    names.sort()
+    list_out("name", [.Some(n.clone()) for n in names], cell, emit)
+}
+
+priv fn Mongodb.database_call(mut d: Mongodb, call: ShellCall, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let here = d.here.clone()
+    let command = match call.name {
+        "runCommand" | "adminCommand" => {
+            if call.name == "adminCommand" { here = "admin" }
+            document_arg(call.args, 0, "a command")?
+        }
+        "createCollection" => {
+            let c = bson1("create", .Str(string_arg(call.args, 0, "a collection name")?))
+            if optional_document(call.args, 1)? is .Some(options) { c.extend(options) }
+            c
+        }
+        "createView" => {
+            let c = bson1("create", .Str(string_arg(call.args, 0, "a view name")?))
+                .with("viewOn", .Str(string_arg(call.args, 1, "the collection the view reads")?))
+                .with("pipeline", if call.args.len() > 2 { call.args[2].clone() } else { .Array([]) })
+            if optional_document(call.args, 3)? is .Some(options) { c.extend(options) }
+            c
+        }
+        "dropDatabase" => bson1("dropDatabase", .Int32(1))
+        "stats" => bson1("dbStats", .Int32(1))
+        "getName" => { say(here, cell, emit); return }
+        "getCollectionNames" => return d.show_collections(cell, emit)?
+        _ => fail needed("db.${call.name}() isn't known here")
+    }
+    d.reply(here, command, cell, emit)?
+}
+
+/// Counts the documents a filter matches, exactly.
+priv fn Mongodb.count(mut d: Mongodb, name: str, filter: BsonDoc) -> i64 needs { base.C } fails { base.Fault } {
+    let group = bson1("_id", .Int32(1)).with("n", .Doc(bson1("$$sum", .Int32(1))))
+    let stages: Vec<Bson> = [.Doc(bson1("$$match", .Doc(filter.clone()))), .Doc(bson1("$$group", .Doc(group)))]
+    let command = bson1("aggregate", .Str(name.clone())).with("pipeline", .Array(stages)).with("cursor", .Doc(BsonDoc {})).with("comment", .Str(d.comment.clone()))
+    let found = d.all(.Reader, d.here.clone(), d.concerned(command))?
+    // No group is made of no documents.
+    if found.len() > 0 { found[0].number("n") } else { 0 }
+}
+
+priv fn Mongodb.find_call(mut d: Mongodb, name: str, call: ShellCall, chain: Vec<ShellCall>, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let filter = optional_document(call.args, 0)? ?? BsonDoc {}
+    let command = bson1("find", .Str(name.clone())).with("filter", .Doc(filter.clone())).with("comment", .Str(d.comment.clone()))
+    if optional_document(call.args, 1)? is .Some(projection) { command.set("projection", .Doc(projection.clone())) }
+    if call.name == "findOne" {
+        command.set("limit", .Int32(1))
+        command.set("singleBatch", .Bool(true))
+    }
+    let count = false
+    for step in chain {
+        match step.name {
+            "sort" | "projection" | "project" | "hint" | "collation" => {
+                command.set(if step.name == "project" { "projection" } else { step.name }, any_arg(step.args, 0, ".${step.name}() takes an argument")?)
+            }
+            "limit" | "skip" | "maxTimeMS" | "batchSize" => command.set(step.name, number_arg(step.args, step.name)?)
+            "count" | "countDocuments" => count = true
+            "pretty" | "toArray" => {}
+            _ => fail needed(".${step.name}() isn't known here after find")
+        }
+    }
+    if count {
+        let n = d.count(name, filter)?
+        say("$n", cell, emit)
+        return
+    }
+    let c = d.cursor(.Primary, d.here.clone(), command)?
+    d.show(mut c, cell, emit)?
+}
+
+priv fn Mongodb.aggregate_call(mut d: Mongodb, name: str, call: ShellCall, chain: Vec<ShellCall>, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    // An array of stages, or the stages one after another as older shells took them.
+    let stages: Vec<Bson> = []
+    let options: Option<BsonDoc> = .None
+    if call.args.len() > 0 && call.args[0] is .Array(all) {
+        stages = all.clone()
+        options = optional_document(call.args, 1)?
+    } else {
+        for a in call.args { if a is .Doc(_) { stages.push(a.clone()) } else { break } }
+    }
+    let writes = pipeline_writes(.Array(stages.clone()))
+    let command = bson1("aggregate", .Str(name.clone())).with("pipeline", .Array(stages)).with("cursor", .Doc(BsonDoc {})).with("comment", .Str(d.comment.clone()))
+    if options is .Some(more) { command.extend(more) }
+    for step in chain { if !base.among(step.name, ["pretty", "toArray"]) { fail needed(".${step.name}() isn't known here after aggregate") } }
+    let here = d.here.clone()
+    // One that writes isn't tried again.
+    let c = MongoCursor { database: here.clone(), comment: command.get("comment") }
+    c.fill(if writes { d.run(.Primary, here, command)? } else { d.read(.Primary, here, command)? }, "firstBatch")
+    d.show(mut c, cell, emit)?
+}
+
+/// One `updates` or `deletes` entry, with the statement's own options.
+priv fn with_options(move one: BsonDoc, options: Option<BsonDoc>) -> Bson {
+    let out = one
+    if options is .Some(more) { out.extend(more) }
+    .Array([.Doc(out)])
+}
+
+priv fn Mongodb.collection_call(mut d: Mongodb, name: str, call: ShellCall, cell: u64, emit: (move Event) -> bool) needs { base.C } fails { base.Fault } {
+    let here = d.here.clone()
+    let args = call.args
+    let table = Bson.Str(name.clone())
+    match call.name {
+        "estimatedDocumentCount" => {
+            let reply = d.read(.Reader, here, d.concerned(bson1("count", table)))?
+            say("${reply.number("n")}", cell, emit)
+        }
+        "distinct" => {
+            let command = bson1("distinct", table).with("key", .Str(string_arg(args, 0, "a field name")?))
+                .with("query", .Doc(optional_document(args, 1)? ?? BsonDoc {})).with("comment", .Str(d.comment.clone()))
+            let reply = d.read(.Reader, here, d.concerned(command))?
+            list_out("value", [bson_cell(v) for v in reply.array("values") ?? []], cell, emit)
+        }
+        "insertOne" => d.write(bson1("insert", table).with("documents", .Array([.Doc(document_arg(args, 0, "a document")?)])), emit)?
+        "insertMany" => {
+            if args.len() == 0 || !(args[0] is .Array(_)) { fail needed("insertMany takes an array of documents") }
+            let command = bson1("insert", table).with("documents", args[0].clone())
+            if args.len() > 1 && args[1] is .Doc(options) && options.get("ordered") is .Some(ordered) { command.set("ordered", ordered.clone()) }
+            d.write(command, emit)?
+        }
+        "updateOne" | "updateMany" | "replaceOne" => {
+            let one = bson1("q", .Doc(document_arg(args, 0, "a filter")?)).with("u", any_arg(args, 1, "an update needs the changes to make")?)
+                .with("multi", .Bool(call.name == "updateMany"))
+            d.write(bson1("update", table).with("updates", with_options(move one, optional_document(args, 2)?)), emit)?
+        }
+        "deleteOne" | "deleteMany" => {
+            let one = bson1("q", .Doc(document_arg(args, 0, "a filter")?)).with("limit", .Int32(if call.name == "deleteOne" { 1 } else { 0 }))
+            d.write(bson1("delete", table).with("deletes", with_options(move one, optional_document(args, 1)?)), emit)?
+        }
+        "findOneAndUpdate" | "findOneAndReplace" | "findOneAndDelete" => {
+            let command = bson1("findAndModify", table).with("query", .Doc(document_arg(args, 0, "a filter")?))
+            let at: u64 = 2
+            if call.name == "findOneAndDelete" {
+                command.set("remove", .Bool(true))
+                at = 1
+            } else { command.set("update", any_arg(args, 1, "the changes to make")?) }
+            if optional_document(args, at)? is .Some(given) {
+                // The shell's names for what the command calls otherwise.
+                let options = given.clone()
+                if options.remove("projection") is .Some(projection) { options.set("fields", projection.clone()) }
+                if options.remove("returnDocument") is .Some(.Str(which)) { options.set("new", .Bool(which == "after")) }
+                if options.remove("returnNewDocument") is .Some(new) { options.set("new", new.clone()) }
+                command.extend(options)
+            }
+            let reply = d.run(.Primary, here, command)?
+            let found: Vec<Bson> = match reply.get("value") { .Some(.Doc(one)) => [.Doc(one.clone())], _ => [] }
+            let c = held(found)
+            d.show(mut c, cell, emit)?
+        }
+        "drop" => d.reply(here, bson1("drop", table), cell, emit)?
+        "createIndex" | "createIndexes" => {
+            let keys: Vec<BsonDoc> = []
+            let given: Bson = if args.len() > 0 { args[0].clone() } else { .Null }
+            match given {
+                .Doc(one) if call.name == "createIndex" => keys.push(one.clone())
+                .Array(list) if call.name == "createIndexes" => for k in list {
+                    if k is .Doc(one) { keys.push(one.clone()) } else { fail needed("index keys are documents") }
+                }
+                _ => fail needed("${call.name} takes the index's keys, such as { email: 1 }")
+            }
+            let options = optional_document(args, 1)? ?? BsonDoc {}
+            let indexes: Vec<Bson> = []
+            for k in keys {
+                let index = bson1("key", .Doc(k.clone()))
+                index.extend(options)
+                if !index.has("name") { index.set("name", .Str(index_name(k))) }
+                indexes.push(.Doc(index))
+            }
+            d.reply(here, bson1("createIndexes", table).with("indexes", .Array(indexes)), cell, emit)?
+        }
+        "dropIndex" | "dropIndexes" => {
+            d.reply(here, bson1("dropIndexes", table).with("index", if args.len() > 0 { args[0].clone() } else { .Str("*") }), cell, emit)?
+        }
+        "getIndexes" => {
+            let c = d.cursor(.Primary, here, bson1("listIndexes", table))?
+            d.show(mut c, cell, emit)?
+        }
+        "renameCollection" => {
+            let to = string_arg(args, 0, "the new name")?
+            let command = bson1("renameCollection", .Str("$here.$name")).with("to", .Str("$here.$to"))
+            if args.len() > 1 && args[1] is .Bool(drop) { command.set("dropTarget", .Bool(drop)) }
+            d.reply("admin", command, cell, emit)?
+        }
+        "stats" => {
+            let stage = bson1("$$collStats", .Doc(bson1("storageStats", .Doc(BsonDoc {}))))
+            let c = d.cursor(.Primary, here, bson1("aggregate", table).with("pipeline", .Array([.Doc(stage)])).with("cursor", .Doc(BsonDoc {})))?
+            d.show(mut c, cell, emit)?
+        }
+        _ => fail needed("db.$name.${call.name}() isn't known here")
+    }
+}

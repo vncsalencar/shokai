@@ -10,51 +10,54 @@ Thanks for looking. Shōkai is small enough to read in an afternoon, and that is
 ## Lay of the land
 
 ```
+workspace.blood    The workspace: Shōkai and the packages in vendor/
 src/
-  main.rs          Starts the command line or the app: logging, window, theme
-  app.rs           Root view: connections screen or workspace
-  cli/             The command line: connections, projects, queries, install-cli
-  mcp.rs           The MCP server, `shokai mcp`, on the official rmcp SDK
-  notebooks.rs     Notebooks on disk (cells, runs, diffs), shared by the app and the MCP server
-  db/              One trait, `db::Connection`, and a driver per engine
-  connections/     The connections screen, the saved-connections store, keychain access
-  workspace/       The dock: sidebar, query tab, table tab, notebook, diagram, palette, grid, value panel, structure view
-  workspace/json_text.rs  JSON laid out again by its whitespace alone, for the value panel
-  workspace/motion.rs  The animations the views share, and their timings
-  workspace/modal.rs  Vim and Helix keys as a layer over the editor
-  session.rs       An open connection shared across views
-  settings.rs      Persisted settings: window, theme, fonts, scale
-  preferences.rs   The Preferences window, zoom shortcuts, installing the command
-  themes.rs        Bundled themes and the watched user theme folder
-  logging.rs       File logging and the panic hook
+  package.blood    What is built: the entry, the C files, the libraries
+  main.blood       Starts the command line or the app
+  app/             The window's loop, a connection's tabs, and who hears what
+  start/           The connections screen
+  table/ query/ note/ chart/   What a tab can hold: a table, a query, a notebook, a diagram
+  sheet/ aside/    The grid of rows, and the value panel beside it
+  pen/ code/       The SQL editor; `code` is the editor itself, `pen` adds colours, completion and keys
+  prefs/           The Preferences window
+  look/            What every screen draws with, and how a screen asks the app for something
+  logic/           What the screens do, without drawing: grid edits, completion, highlighting, Vim and Helix keys, notebooks
+  work/            The threads that talk to databases, so the window never waits
+  db/              One `db.Conn` over all engines, and the files of each engine
+  store/           Saved connections, projects, settings, layouts, history, passwords
+  theme/           Theme files and their colours
+  cmd/ mcp/        The command line, and the MCP server, `shokai mcp`
+  base/ native/    Files, processes, sockets, logging, and the C they need
+vendor/            Blood's `ui` package and what it needs, with Shōkai's changes (vendor/README.md)
 assets/themes/     Theme files embedded in the binary
-packaging/         Icon, macOS Info.plist, Linux desktop entry, Nix package (flake.nix uses it)
-scripts/           bundle-macos.sh builds dist/Shōkai.app; make-icons.sh renders the icon (packaging/render-icon.swift) into the icns and PNG
+packaging/         Icon, Linux desktop entry, Nix package (flake.nix uses it)
+scripts/           build-release.sh builds dist/shokai; ubuntu-deps.sh installs what that needs on Ubuntu; package-linux.sh packs a build for other machines
 ```
 
 Every value is text or NULL by the time it leaves `db`. A client shows values; it never computes with them. Keep it that way.
 
 ## Adding an engine
 
-Implement `db::Connection` in a new file under `src/db/`, add a variant to `DriverKind`, and wire it into `db::connect`. Use the best crate for that engine, not a shared abstraction. Look at `sqlite.rs` for the smallest complete example.
+Write the engine in a new file under `src/db/`, add a variant to `DriverKind` in `driver.blood` and its `DriverInfo` in `engines.blood`, and pass the requests on to it in `conn.blood`. Speak the engine's own protocol, or use its own C library, not a shared abstraction. Look at `sqlite.blood` for the smallest complete example.
 
 ## Before you open a pull request
 
 ```sh
-cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo build --release
+blood check
+scripts/build-release.sh   # builds dist/shokai
 ```
 
-To try a release build as a real app on macOS, `scripts/bundle-macos.sh --open`; a bare release binary opens in a Terminal window, which is expected for any Unix executable.
+The [README](README.md#from-source) says what these need. Blood has no formatter, so match the code around yours.
 
-Then run it against a real database of the engine you changed, and say in the pull request which engine and version you tried. There are no automated tests, so that note is what review goes on.
+Then run it against a real database of the engine you changed, and say in the pull request which engine and version you tried. There are no automated tests, so that note is what review goes on. `SHOKAI_CONFIG_DIR=/tmp/shokai dist/shokai` keeps your own connections and settings out of it.
+
+Only Linux on x86-64 is built. The macOS code has never been compiled and Windows has only stubs for the window; if you get either to work, that is very welcome.
 
 ## Style
 
 - Doc comments explain why, not what. The code already says what.
 - Errors are sentences a user can act on. "could not connect" is the context; the engine's message is the cause.
-- Nothing that can block runs on the UI thread. Database calls go through `cx.background_executor()`.
+- Nothing that can block runs on the UI thread. Database calls go through `cx.desk`, and the answer comes back as a message.
 - Don't log SQL text, passwords or row values. Log what failed and why.
 
 ## Commits

@@ -1,0 +1,53 @@
+/// Running the program.
+namespace cmd
+
+/// Does what the program's arguments ask, and returns its exit status. With no command it is the
+/// app that opens.
+pub fn main(words: Vec<str>) -> u8 needs { base.C, std.sys.Host, std.tasks.Tasks, ui.WindowHost } {
+    match parse(words, help_width()) {
+        .Page { text, status } => page(text, status)
+        .Run(m) => {
+            if m.path.len() == 0 { return app.run(m.one("target")) }
+            base.log(.Info, "command line version=\"$VERSION\"")
+            match (try run(m)) {
+                .Ok(_) => 0
+                .Err(e) => { note("error: ${e.msg}"); 1 }
+            }
+        }
+    }
+}
+
+/// Prints help or what was wrong with the arguments.
+fn page(text: str, status: u8) -> u8 needs { base.C, std.sys.Host } {
+    let fd: i32 = if status == 0 { 1 } else { 2 }
+    let shown = if coloured(fd) { text.clone() } else { plain(text) }
+    let _ = if status == 0 { base.C.write_out(shown) } else { base.C.write_err(shown) }
+    status
+}
+
+fn run(m: Matches) needs { base.C, std.sys.Host, std.tasks.Tasks } fails { base.Fault } {
+    match m.path[0] {
+        "connection" => connection(m)?
+        "project" => project(m)?
+        "query" => query(m)?
+        "tables" => tables(m)?
+        "describe" => describe(m)?
+        "databases" => databases(m)?
+        "mcp" => mcp.serve(mcp.Options {
+            connections: m.all("connection")
+            projects: m.all("project")
+            allow_writes: m.has("allow-writes")
+            max_rows: m.count("max-rows")
+            timeout: m.count("timeout")
+        })?
+        "install-cli" => {
+            let done = install(true)?
+            print("Installed ${done.path}.")
+            if done.note is .Some(more) { print(more) }
+        }
+        _ => match uninstall(true)? {
+            .Some(path) => print("Removed $path.")
+            .None => print("The shokai command wasn't installed.")
+        }
+    }
+}

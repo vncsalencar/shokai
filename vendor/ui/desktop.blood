@@ -1,0 +1,132 @@
+/// The desktop around the window: maximized state, the light or dark preference, installed font
+/// families and file dialogs. Nothing here waits for the user; answers arrive on descriptors for
+/// `ui.app.Shell.fd`.
+namespace ui
+
+/// Whether the window fills the screen, from the window manager's last word.
+@derive(Copy, Eq, Show, std.Default)
+pub struct WindowState {
+    pub maximized: bool = false
+    pub fullscreen: bool = false
+}
+
+pub fn Window.state(sh: ui.Window) -> ui.WindowState needs { ui.WindowHost } {
+    let bits = if sh.core.host_handle() == 0u64 { 0u64 } else { ui.WindowHost.window_state(sh.core.host_handle()) }
+    ui.WindowState { maximized: (bits & 1u64) != 0u64, fullscreen: (bits & 2u64) != 0u64 }
+}
+
+/// Asks the window manager; `Window.state` tells when it has happened.
+pub fn Window.set_maximized(mut sh: ui.Window, on: bool) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && ui.WindowHost.set_maximized(sh.core.host_handle(), if on { 1u64 } else { 0u64 }) == 1u64
+}
+
+/// Has the window follow the pointer until the button is let go. Call it while one is down: on the
+/// first move of a press on a title bar the app draws itself.
+pub fn Window.start_move(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && ui.WindowHost.start_move(sh.core.host_handle()) == 1u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorScheme { NoPreference, Dark, Light }
+
+/// The desktop's preference (`org.freedesktop.appearance` on Linux). May wait a second for the
+/// portal, so ask once at the start and watch from then on.
+pub fn color_scheme() -> ui.ColorScheme needs { ui.WindowHost } {
+    match ui.WindowHost.color_scheme() {
+        1u64 => .Dark
+        2u64 => .Light
+        _ => .NoPreference
+    }
+}
+
+/// Whether the desktop asks for little motion. On Linux a change of it wakes the descriptor of
+/// `watch_color_scheme` too. Asks the portal, like `color_scheme`.
+pub fn reduce_motion() -> bool needs { ui.WindowHost } { ui.WindowHost.reduce_motion() == 1u64 }
+
+/// A descriptor that becomes readable when the preference changes: declare it with `Shell.fd` and
+/// call `read_color_scheme` in the update. `None` where the desktop has no such notice.
+pub fn watch_color_scheme() -> Option<i32> needs { ui.WindowHost } {
+    let fd = ui.WindowHost.watch_color_scheme()
+    if fd < 0 { .None } else { .Some(fd) }
+}
+
+/// Takes what `watch_color_scheme`'s descriptor holds and answers the newest preference; `None`
+/// when nothing waited. The descriptor stays open.
+pub fn read_color_scheme(fd: i32) -> Option<ui.ColorScheme> needs { ui.WindowHost } {
+    match ui.WindowHost.read_color_scheme(fd) {
+        0u64 => .Some(.NoPreference)
+        1u64 => .Some(.Dark)
+        2u64 => .Some(.Light)
+        _ => .None
+    }
+}
+
+/// An installed font family; `mono` when it has a fixed-width face.
+@derive(Eq, Show)
+pub struct FontFamily {
+    pub name: str
+    pub mono: bool
+}
+
+/// Every installed family, sorted by name. Any of them can be bound to a face slot from
+/// `ui.engine.FACE_USER` up with `Runner.font` or `Window.font`.
+pub fn font_families() -> Vec<ui.FontFamily> needs { ui.WindowHost } {
+    let none = Vec.zeroed_u8(0u64)
+    let need = ui.WindowHost.font_families(mut none.slice_mut(0u64, 0u64))
+    let bytes = Vec.zeroed_u8(need)
+    let got = ui.WindowHost.font_families(mut bytes.slice_mut(0u64, need))
+    if got < need { bytes.truncate(got) }
+    let out: Vec<ui.FontFamily> = []
+    for line in std.text.lines(std.text.from_utf8_lossy(bytes)) {
+        if line.len() < 2u64 { continue }
+        out.push(ui.FontFamily { name: line[1u64..line.len()].clone(), mono: line.starts_with("m") })
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileDialogKind { Open, OpenMany, Save, Folder }
+
+/// A native open or save dialog. `filters` pairs a label with globs: `("SQL", "*.sql *.ddl")`.
+pub struct FileDialog {
+    pub kind: ui.FileDialogKind = .Open
+    pub title: str = ""
+    /// The suggested file name, for `.Save`.
+    pub name: str = ""
+    /// The folder it starts in.
+    pub dir: str = ""
+    pub filters: Vec<(str, str)> = []
+}
+
+pub enum FileAnswer {
+    Picked { paths: Vec<str> }
+    Cancelled
+    /// No portal, zenity or kdialog to show one.
+    Unavailable
+}
+
+/// Shows the dialog and returns at once. The descriptor becomes readable when the user is done:
+/// declare it with `Shell.fd`, then hand it to `file_answer`. `None` when nothing could start.
+pub fn FileDialog.show(d: ui.FileDialog, window: u64) -> Option<i32> needs { ui.WindowHost } {
+    let kind: u32 = match d.kind { .Open => 0u32, .OpenMany => 1u32, .Save => 2u32, .Folder => 3u32 }
+    let filters: str = ""
+    for f in d.filters { filters.push("${f.0}\t${f.1}\n") }
+    let fd = ui.WindowHost.file_dialog(window, kind, d.title, d.name, d.dir, filters)
+    if fd < 0 { .None } else { .Some(fd) }
+}
+
+/// Takes the answer and closes the descriptor. Room for 64 KiB of paths.
+pub fn file_answer(fd: i32) -> ui.FileAnswer needs { ui.WindowHost } {
+    let bytes = Vec.zeroed_u8(65536u64)
+    let n = ui.WindowHost.read_answer(fd, mut bytes.slice_mut(0u64, 65536u64))
+    if n == 0u64 || bytes[0u64] == 'e' { return .Unavailable }
+    if bytes[0u64] != 'k' { return .Cancelled }
+    let paths: Vec<str> = []
+    let from = 1u64
+    for i in 1u64..n {
+        if bytes[i] != 0u8 { continue }
+        if i > from { paths.push(std.text.from_utf8_lossy(bytes[from..i])) }
+        from = i + 1u64
+    }
+    if paths.is_empty() { .Cancelled } else { .Picked { paths: move paths } }
+}

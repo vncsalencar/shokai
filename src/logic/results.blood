@@ -1,0 +1,236 @@
+/// The rows a query returned, from `workspace/results.rs`: column widths, sorting, copying and
+/// taking rows in while the query still runs. Drawing the cells is the screens' business. The cells
+/// the value panel shows of a result are in `value_panel.blood` (`value_cell_of`).
+namespace logic
+
+/// Roughly how wide one character of the table font is, for sizing columns to their content.
+pub fn table_char_width(a: store.Appearance) -> f32 { a.table_font_size * a.ui_scale * 0.6 }
+
+/// Each column's width in pixels, sized to its header and its first rows, within reason.
+pub fn column_widths(names: Vec<str>, rows: Vec<db.Row>, char_width: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let looked = if rows.len() < 200 { rows.len() } else { 200 }
+    for i in 0..names.len() {
+        let widest: Option<u64> = .None
+        for r in 0..looked {
+            let .Some(v) = rows[r].get(i) else { continue }
+            let n = rs_chars_up_to(v, 60)
+            if n > (widest ?? 0) || widest is .None { widest = .Some(n) }
+        }
+        let header = std.text.char_count(names[i]) + 2
+        let chars = widest ?? 4
+        if header > chars { chars = header }
+        let width = chars.to_f32() * char_width + 24.0
+        out.push(if width < 72.0 { 72.0 } else if width > 420.0 { 420.0 } else { width })
+    }
+    out
+}
+
+/// How many characters a text has, counting no further than `max`.
+priv fn rs_chars_up_to(s: str, max: u64) -> u64 {
+    if s.len() <= max * 4 { let n = std.text.char_count(s); return if n < max { n } else { max } }
+    max
+}
+
+/// Keeps widths in step with the table font when its size changes, so a zoom doesn't leave text
+/// cut off. The widths the user dragged keep their proportion.
+pub fn scale_widths(mut widths: Vec<f32>, old_size: f32, new_size: f32) {
+    if old_size == new_size || old_size <= 0.0 { return }
+    for i in 0..widths.len() { widths[i] = widths[i] * (new_size / old_size) }
+}
+
+/// A value with its line breaks shown as `↵`, the way a one-line grid cell should.
+pub fn single_line(value: str) -> str {
+    if value.contains("\n") || value.contains("\r") { value.replace("\n", "↵").replace("\r", "↵") } else { value.clone() }
+}
+
+/// `840 µs`, `12 ms`, `1.50 s`.
+pub fn format_elapsed(us: u64) -> str {
+    if us < 1000 { "$us µs" }
+    else if us < 1_000_000 { "${us / 1000} ms" }
+    else { "${std.text.fmt_f64_fixed_ties_even(us.to_f64() / 1_000_000.0, 2)} s" }
+}
+
+/// A shortcut as the platform writes it: `⌘S`, or `Ctrl+S`.
+pub fn shortcut(key: str) -> str {
+    if std.os.target() is .MacOs { return "⌘$key" }
+    "Ctrl+${key.replace("↵", "Enter").replace("⇧", "Shift+")}"
+}
+
+/// How a column is sorted.
+@derive(Copy, Eq)
+pub enum GridSort { None, Ascending, Descending }
+
+/// What a click on the column's header makes of it: descending, ascending, then unsorted.
+pub fn GridSort.next(s: GridSort) -> GridSort {
+    match s { .None => .Descending, .Descending => .Ascending, .Ascending => .None }
+}
+
+/// A query's result set as the grid shows it.
+pub struct ResultRows {
+    pub names: Vec<str> = []
+    pub widths: Vec<f32> = []
+    pub rows: Vec<db.Row> = []
+    /// The sorted column, for the mark on its header.
+    pub sorted: Option<(u64, GridSort)> = .None
+    /// Whether the columns have been sized to rows yet, rather than only to their names.
+    priv fitted: bool = false
+}
+
+/// No result yet.
+pub fn ResultRows.new() -> ResultRows { ResultRows {} }
+
+/// Takes a whole result.
+pub fn ResultRows.set(mut r: ResultRows, move result: db.QueryResult, char_width: f32) {
+    let db.QueryResult { columns, rows, .. } = move result
+    r.widths = column_widths(columns, rows, char_width)
+    r.names = columns
+    r.rows = rows
+    r.sorted = .None
+    r.fitted = true
+}
+
+/// Starts a result whose rows are still arriving.
+pub fn ResultRows.begin(mut r: ResultRows, move names: Vec<str>, char_width: f32) {
+    r.widths = column_widths(names, [], char_width)
+    r.names = names
+    r.rows = []
+    r.sorted = .None
+    r.fitted = false
+}
+
+/// Adds rows that arrived. Returns whether the column widths changed: the first rows size them.
+pub fn ResultRows.append(mut r: ResultRows, move rows: Vec<db.Row>, char_width: f32) -> bool {
+    r.rows.append_move(rows)
+    if r.fitted || r.rows.len() == 0 { return false }
+    r.widths = column_widths(r.names, r.rows, char_width)
+    r.fitted = true
+    true
+}
+
+/// Whether there is no result, which is not the same as a result without rows.
+pub fn ResultRows.is_empty(r: ResultRows) -> bool { r.names.len() == 0 }
+
+pub fn ResultRows.clear(mut r: ResultRows) { r = ResultRows {} }
+
+/// A cell as it is copied, NULL as `NULL`; nothing for a cell the result doesn't have.
+pub fn ResultRows.cell_text(r: ResultRows, row: u64, col: u64) -> str {
+    if row >= r.rows.len() || col >= r.rows[row].len() { return "" }
+    r.rows[row].value(col) ?? "NULL"
+}
+
+/// Rows `from` to `to` as text, for export; fewer when there aren't as many.
+pub fn ResultRows.rows_as_text(r: ResultRows, from: u64, to: u64) -> Vec<Vec<Option<str>>> {
+    let end = if to < r.rows.len() { to } else { r.rows.len() }
+    [r.rows[i].to_vec() for i in from..end]
+}
+
+/// The formats a result's row can be copied in, with their menu labels.
+pub const RESULT_COPY: [(str, store.Format); 4] = [
+    ("Copy row as TSV", store.Format.Tsv), ("Copy row as CSV", store.Format.Csv),
+    ("Copy row as JSON", store.Format.Json), ("Copy row as Markdown", store.Format.Markdown),
+]
+
+pub fn ResultRows.copy_row(r: ResultRows, row: u64, format: store.Format) -> str needs { base.C } {
+    store.to_text(format, r.names, r.rows_as_text(row, row + 1), .None) ?? ""
+}
+
+priv struct RsKeyed { number: Option<f64>, row: db.Row }
+
+/// Sorts what has been fetched. NULLs sort first, numbers numerically. Unsorting only takes the
+/// mark off: the rows stay as they are.
+pub fn ResultRows.sort(mut r: ResultRows, col: u64, how: GridSort) needs { base.C } {
+    r.sorted = .Some((col, how))
+    if how is .None { r.sorted = .None; return }
+    let down = how is .Descending
+    let keyed: Vec<RsKeyed> = Vec.with_capacity(r.rows.len())
+    for row in move std.mem.take(mut r.rows) {
+        let number = rs_number(row.value(col) ?? "")
+        keyed.push(RsKeyed { number, row })
+    }
+    keyed.sort_by({ (a: RsKeyed, b: RsKeyed) -> Ordering => if down { rs_compare(b, a, col) } else { rs_compare(a, b, col) } })
+    for k in move keyed { let RsKeyed { row, .. } = move k; r.rows.push(row) }
+}
+
+/// C would read `0x1f` as a number too, which a column of hashes isn't.
+priv fn rs_number(text: str) -> Option<f64> needs { base.C } {
+    if text.contains("x") || text.contains("X") { .None } else { base.parse_f64(text) }
+}
+
+priv fn rs_compare(a: RsKeyed, b: RsKeyed, col: u64) -> Ordering {
+    if a.number is .Some(x) && b.number is .Some(y) { return x.cmp(y) }
+    match (a.row.get(col), b.row.get(col)) {
+        (.Some(x), .Some(y)) => std.text.cmp(x, y)
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.None, .None) => .Equal
+    }
+}
+
+/// What a running query has produced since the last batch.
+pub enum ResultBatch {
+    /// A statement returned rows, with these columns; a new result begins.
+    Columns(Vec<str>)
+    Rows(Vec<db.Row>)
+    /// A statement changed rows and returned none.
+    Affected(u64)
+}
+
+/// Rows held back before a batch goes out, and the longest they wait. Few enough that the first
+/// rows appear at once, many enough that a large result doesn't redraw the grid for every row.
+pub const BATCH_ROWS: u64 = 2000
+pub const BATCH_WAIT_US: u64 = 60_000
+
+/// Groups a query's events into batches for the window, keeping each result within `limits`.
+pub struct RowForwarder {
+    pub limits: db.Limits
+    /// Rows past the limits were left out of the current result.
+    pub truncated: bool = false
+    priv pending: Vec<db.Row> = []
+    priv last_sent: u64
+    /// Rows in the current result, sent or pending, and their size.
+    priv kept: u64 = 0
+    priv bytes: u64 = 0
+    priv started: bool = false
+}
+
+/// `now` is a clock in microseconds, such as `base.C.now_us`.
+pub fn RowForwarder.new(limits: db.Limits, now: u64) -> RowForwarder { RowForwarder { limits, last_sent: now } }
+
+/// Takes one event, handing on what is due. `false` when no more rows are wanted.
+pub fn RowForwarder.take(mut f: RowForwarder, move ev: db.Event, now: u64, send: (move ResultBatch) -> ()) -> bool {
+    match move ev {
+        .Columns(columns) => {
+            if f.flush(now) is .Some(rows) { send(.Rows(rows.clone())) }
+            f.started = true
+            f.kept = 0
+            f.bytes = 0
+            f.truncated = false
+            send(.Columns(columns))
+        }
+        .Row(row) => {
+            let size = row.byte_len()
+            if f.kept >= f.limits.max_rows || f.bytes + size > f.limits.max_bytes {
+                f.truncated = true
+                return false
+            }
+            f.kept += 1
+            f.bytes += size
+            f.pending.push(row)
+            if f.pending.len() >= BATCH_ROWS || now >= f.last_sent + BATCH_WAIT_US {
+                let due = f.flush(now)
+                if move due is .Some(rows) { send(.Rows(rows)) }
+            }
+        }
+        .Affected(count) => if !f.started { send(.Affected(count)) }
+    }
+    true
+}
+
+/// Whatever is held back, for the end of the query; `None` when that is nothing.
+pub fn RowForwarder.flush(mut f: RowForwarder, now: u64) -> Option<Vec<db.Row>> {
+    f.last_sent = now
+    if f.pending.len() == 0 { .None } else { .Some(std.mem.take(mut f.pending)) }
+}
+
+priv fn rs_rows(values: Vec<Option<str>>) -> Vec<db.Row> { [db.Row.from([v.clone()]) for v in values] }

@@ -1,0 +1,243 @@
+/// The command palette and the searchable lists of connections and names, from
+/// `workspace/palette.rs`, `workspace/picker.rs` and the matching of gpui-component's `Command`:
+/// what they list, what a query leaves of it, and which item is highlighted.
+///
+/// A query matches an item when its label or a keyword contains it, ignoring case. Items keep
+/// their order: open tabs come before commands, and those before tables.
+namespace logic
+
+/// The palette's commands, in the order it lists them.
+@derive(Copy, Eq)
+pub enum PaletteAction {
+    NewQuery, NewNotebook, OpenFile, History, OpenDatabase, Diagram, Refresh, ToggleSidebar,
+    Preferences, InstallCommand,
+    /// Closes the project, or disconnects.
+    Close
+}
+
+priv const PL_ACTIONS: [(PaletteAction, str, str); 11] = [
+    (PaletteAction.NewQuery, "New query", "square-terminal"),
+    (PaletteAction.NewNotebook, "New notebook", "notebook-pen"),
+    (PaletteAction.OpenFile, "Open a SQL file…", "file-code"),
+    (PaletteAction.History, "Query history", "clock"),
+    (PaletteAction.OpenDatabase, "Open another database…", "database"),
+    (PaletteAction.Diagram, "Diagram of the database", "workflow"),
+    (PaletteAction.Refresh, "Reload tables", "refresh-cw"),
+    (PaletteAction.ToggleSidebar, "Toggle the sidebar", "panel-left"),
+    (PaletteAction.Preferences, "Preferences", "settings"),
+    (PaletteAction.InstallCommand, "Install the shokai command", "square-terminal"),
+    (PaletteAction.Close, "Disconnect", "unplug"),
+]
+
+/// What choosing an item does.
+@derive(Eq)
+pub enum PaletteTarget {
+    /// An open tab, by its id.
+    Tab(u64)
+    Action(PaletteAction)
+    /// A notebook of the connection `source`.
+    Notebook { source: str, id: str }
+    Relation { source: str, relation: db.Relation }
+    /// A past query, to open in a new tab.
+    Query(str)
+    /// The entry with this index of a list such as the saved connections.
+    Entry(u64)
+}
+
+@derive(Eq)
+pub struct PaletteItem {
+    pub label: str
+    /// More text that finds it.
+    pub keywords: Vec<str> = []
+    /// The icon's Lucide name; empty for none.
+    pub icon: str = ""
+    /// Small muted text after the label.
+    pub detail: str = ""
+    pub target: PaletteTarget
+}
+
+@derive(Eq)
+pub struct PaletteGroup { pub label: str, pub items: Vec<PaletteItem> }
+
+/// A tab that is open, to switch to.
+pub struct OpenTab { pub id: u64, pub label: str, pub icon: str, pub source: str }
+
+/// What the palette lists, besides its commands. Each thing on a connection comes with it.
+pub struct PaletteContents {
+    pub tabs: Vec<OpenTab> = []
+    pub relations: Vec<(Source, db.Relation)> = []
+    pub notebooks: Vec<(Source, store.NotebookInfo)> = []
+    pub recent: Vec<store.Entry> = []
+    pub in_project: bool = false
+    /// Several connections are open, so each item says whose it is.
+    pub several: bool = false
+}
+
+pub const PALETTE_TITLE: str = "Go to"
+pub const PALETTE_PLACEHOLDER: str = "Switch tabs, open a table, or run a command…"
+
+/// The Lucide icon for a kind of relation.
+pub fn relation_icon(kind: db.RelationKind) -> str {
+    match kind {
+        .Table => "table-2"
+        .View => "eye"
+        .MaterializedView => "layers"
+        .ForeignTable => "globe"
+        .Sequence => "list-ordered"
+        .Function => "square-function"
+        .Procedure => "workflow"
+        .Trigger => "zap"
+    }
+}
+
+/// The palette's groups; `now` is the time in seconds, for how long ago a query ran.
+pub fn palette_groups(c: PaletteContents, now: u64) -> Vec<PaletteGroup> {
+    let tabs: Vec<PaletteItem> = [
+        PaletteItem { label: pl_owned(t.label, t.source, c.several), icon: t.icon.clone(), target: .Tab(t.id) } for t in c.tabs
+    ]
+    let actions: Vec<PaletteItem> = [
+        PaletteItem { label: if a.0 is .Close && c.in_project { "Close project" } else { a.1.clone() }, icon: a.2.clone(), target: .Action(a.0) }
+        for a in PL_ACTIONS
+    ]
+    let notebooks: Vec<PaletteItem> = [
+        PaletteItem { label: pl_owned(n.1.name, n.0.name, c.several), icon: "notebook-pen", target: .Notebook { source: n.0.id.clone(), id: n.1.id.clone() } }
+        for n in c.notebooks
+    ]
+    let relations: Vec<PaletteItem> = [
+        PaletteItem { label: pl_owned(r.1.display_name(), r.0.name, c.several), icon: relation_icon(r.1.kind), target: .Relation { source: r.0.id.clone(), relation: r.1.clone() } }
+        for r in c.relations
+    ]
+    let queries: Vec<PaletteItem> = [
+        PaletteItem { label: "${e.summary()}  ·  ${base.ago(e.at, now)}", icon: "clock", target: .Query(e.sql.clone()) } for e in c.recent
+    ]
+    [
+        PaletteGroup { label: "Open tabs", items: tabs },
+        PaletteGroup { label: "Commands", items: actions },
+        PaletteGroup { label: "Notebooks", items: notebooks },
+        PaletteGroup { label: "Tables", items: relations },
+        PaletteGroup { label: "Recent queries", items: queries },
+    ]
+}
+
+priv fn pl_owned(label: str, source: str, several: bool) -> str { if several { "$label  ·  $source" } else { label.clone() } }
+
+pub const CONNECTIONS_TITLE: str = "Add a connection"
+pub const CONNECTIONS_PLACEHOLDER: str = "Search saved connections…"
+
+/// The saved connections as a list, found by name, address or engine too.
+pub fn connection_groups(saved: Vec<store.Saved>) -> Vec<PaletteGroup> {
+    let items: Vec<PaletteItem> = []
+    for i in 0..saved.len() {
+        let kind = saved[i].params.kind.label()
+        let summary = saved[i].summary()
+        items.push(PaletteItem { label: saved[i].name.clone(), keywords: [summary.clone(), kind.clone()], detail: "$kind  ·  $summary", target: .Entry(i) })
+    }
+    [PaletteGroup { label: "Saved connections", items }]
+}
+
+/// A plain list of names, such as a server's databases.
+pub fn name_groups(names: Vec<str>) -> Vec<PaletteGroup> {
+    let items: Vec<PaletteItem> = []
+    for i in 0..names.len() { items.push(PaletteItem { label: names[i].clone(), target: .Entry(i) }) }
+    [PaletteGroup { label: "", items }]
+}
+
+/// One line of the list.
+@derive(Copy, Eq)
+pub enum PaletteRow {
+    /// The heading of `groups[i]`.
+    Heading(u64)
+    /// `matched[i]`.
+    Item(u64)
+}
+
+/// A palette while it is open.
+pub struct PaletteState {
+    pub groups: Vec<PaletteGroup>
+    pub query: str = ""
+    /// What is drawn, in order. Groups with nothing left aren't, and a group without a label has
+    /// no heading.
+    pub rows: Vec<PaletteRow> = []
+    /// The items that match: group, then item.
+    pub matched: Vec<(u64, u64)> = []
+    /// The highlighted one, in `matched`.
+    pub selected: Option<u64> = .None
+}
+
+pub fn PaletteState.new(move groups: Vec<PaletteGroup>) -> PaletteState {
+    let p = PaletteState { groups }
+    p.update()
+    p
+}
+
+/// Searches for something else; the highlight goes back to the first match.
+pub fn PaletteState.set_query(mut p: PaletteState, query: str) {
+    if query == p.query { return }
+    p.query = query.clone()
+    p.update()
+}
+
+priv fn PaletteState.update(mut p: PaletteState) {
+    p.rows.clear()
+    p.matched.clear()
+    let query = std.text.lower(p.query.trim())
+    for g in 0..p.groups.len() {
+        let before = p.matched.len()
+        for i in 0..p.groups[g].items.len() {
+            if !pl_matches(p.groups[g].items[i], query) { continue }
+            if p.matched.len() == before && p.groups[g].label != "" { p.rows.push(.Heading(g)) }
+            p.rows.push(.Item(p.matched.len()))
+            p.matched.push((g, i))
+        }
+    }
+    p.selected = if p.matched.len() > 0 { .Some(0) } else { .None }
+}
+
+/// `query` is in lower case already.
+priv fn pl_matches(item: PaletteItem, query: str) -> bool {
+    if query == "" || std.text.lower(item.label).contains(query) { return true }
+    for k in item.keywords { if std.text.lower(k).contains(query) { return true } }
+    false
+}
+
+/// Moves the highlight one item down or up, around the ends.
+pub fn PaletteState.step(mut p: PaletteState, down: bool) {
+    let n = p.matched.len()
+    if n == 0 { return }
+    let from = p.selected ?? (if down { n - 1 } else { 0 })
+    p.selected = .Some(if down { (from + 1) % n } else { (from + n - 1) % n })
+}
+
+/// The row to scroll to for the highlighted item.
+pub fn PaletteState.selected_row(p: PaletteState) -> Option<u64> {
+    let i = p.selected?
+    p.rows.find_index { r => r == PaletteRow.Item(i) }
+}
+
+/// The item behind `matched[i]`.
+pub fn PaletteState.item(p: PaletteState, i: u64) -> PaletteItem {
+    let at = p.matched[i]
+    p.groups[at.0].items[at.1].clone()
+}
+
+/// Enter: what the highlighted item does.
+pub fn PaletteState.confirm(p: PaletteState) -> Option<PaletteTarget> { .Some(p.item(p.selected?).target.clone()) }
+
+/// Escape: clears the query first, and only then closes, which is what `true` says.
+pub fn PaletteState.escape(mut p: PaletteState) -> bool {
+    if p.query == "" { return true }
+    p.set_query("")
+    false
+}
+
+priv fn pl_sample(several: bool) -> PaletteState {
+    let shop = Source { id: "1", name: "Shop", kind: .Postgres }
+    PaletteState.new(palette_groups(PaletteContents {
+        tabs: [OpenTab { id: 9, label: "Query 1", icon: "square-terminal", source: "Shop" }]
+        relations: [(shop.clone(), db.Relation { schema: .Some("app"), name: "Orders", kind: .View }), (shop.clone(), db.Relation { schema: .Some("public"), name: "query_log", kind: .Table })]
+        notebooks: [(shop, store.NotebookInfo { id: "n", name: "Notes" })]
+        recent: [store.Entry { sql: "SELECT 1\nFROM x", at: 40 }]
+        in_project: several
+        several
+    }, 100))
+}
