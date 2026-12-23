@@ -144,12 +144,10 @@ impl EditableRows {
         let page = rows
             .into_iter()
             .map(|row| {
-                if !row_ids || row.len() == 0 {
+                if !row_ids {
                     return Row::loaded(row, None);
                 }
-                let last = row.len() - 1;
-                let id = row.get(last).map(String::from);
-                let values = (0..last).map(|col| row.get(col)).collect::<db::Row>();
+                let (values, id) = row.split_last();
                 Row::loaded(values, id)
             })
             .collect::<Vec<_>>();
@@ -284,5 +282,34 @@ impl EditableRows {
         deletes.extend(updates);
         deletes.extend(inserts);
         Ok(deletes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitting_off_the_row_id_keeps_the_cut_mark() {
+        let mut builder = db::RowBuilder::new(4);
+        builder.push(Some("whole"));
+        builder.push(None);
+        builder.push(Some("ok"));
+        builder.push(Some("7"));
+        let mut rows = EditableRows::new(3);
+        rows.append_loaded([builder.finish()], true);
+
+        let row = rows.row(0);
+        assert_eq!(row.row_id.as_deref(), Some("7"));
+        assert_eq!(
+            row.original.to_vec(),
+            [Some("whol".into()), None, Some("ok".into())]
+        );
+        assert!(row.is_cut(0));
+        assert!(!row.is_cut(1) && !row.is_cut(2));
+
+        // The start of a cut value isn't the value, so typing it is an edit.
+        rows.set(0, 0, Some("whol".into()));
+        assert!(rows.row(0).is_edited(0));
     }
 }

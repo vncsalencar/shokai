@@ -14,6 +14,9 @@ All notable changes to Shōkai are listed here. The format follows [Keep a Chang
 
 ### Fixed
 - `shokai connection add --no-save-password` saves the connection on a machine with no credential store, such as a server reached over SSH.
+- Editing or copying a value over 64 KB in a table without a primary key (PostgreSQL, SQLite, DuckDB) takes the whole value. The grid took the part it had loaded for all of it, so committing an edit could drop the rest.
+- A comment above a statement no longer gets it past a read-only connection or one that asks before writes: `-- set …` or `-- exists …` on ClickHouse, and `-- from …`, `-- summarize …` or `-- pivot …` on DuckDB.
+- Two notebooks made within a millisecond, as an assistant can through MCP, no longer overwrite each other.
 
 ## [0.1.0] - 2026-10-11
 

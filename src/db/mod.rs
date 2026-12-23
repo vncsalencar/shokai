@@ -164,6 +164,21 @@ impl Row {
         self.ends.get(col).is_some_and(|end| end & CUT_FLAG != 0)
     }
 
+    /// The row without its last value, and that value. The others keep whether
+    /// they were cut, which building a row from their text would lose.
+    #[cfg(feature = "gui")]
+    pub fn split_last(mut self) -> (Row, Option<String>) {
+        let Some(last) = self.len().checked_sub(1) else {
+            return (self, None);
+        };
+        let value = self.get(last).map(String::from);
+        let ends = &self.ends[..last];
+        let kept = ends.last().map_or(0, |end| end & OFFSET_MASK) as usize;
+        self.text = self.text[..kept].into();
+        self.ends = ends.into();
+        (self, value)
+    }
+
     pub fn values(&self) -> impl Iterator<Item = Option<&str>> {
         (0..self.len()).map(|col| self.get(col))
     }

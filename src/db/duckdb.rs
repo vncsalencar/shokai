@@ -14,7 +14,7 @@ use super::{
     Accent, Canceller, ColumnInfo, ConnectParams, Connection, DriverInfo, DriverKind, ForeignKey,
     IndexInfo, Limits, Match, PageRequest, QueryResult, Relation, RelationKind, RowBuilder,
     RowChange, RowSink, SortDirection, SslMode, Supports, TableStructure, check_one,
-    filter_conditions, qualified_name, select_list, split_statements, sql_writes,
+    filter_conditions, qualified_name, select_list, split_statements, sql_writes, without_comments,
 };
 
 impl Canceller for InterruptHandle {
@@ -775,20 +775,46 @@ impl Connection for DuckdbConnection {
         Ok(changed)
     }
 
-    /// DuckDB's own reading statements, `FROM t` and `SUMMARIZE t`, are
-    /// reads too.
     fn writes(&mut self, text: &str) -> Result<bool> {
-        Ok(split_statements(text).into_iter().any(|statement| {
-            match first_word(statement).as_str() {
-                "FROM" | "SUMMARIZE" | "PIVOT" | "UNPIVOT" => {
-                    sql_writes(&format!("SELECT {statement}"))
-                }
-                _ => sql_writes(statement),
-            }
-        }))
+        Ok(duckdb_writes(text))
     }
+}
+
+/// DuckDB's own reading statements, `FROM t` and `SUMMARIZE t`, are reads too.
+fn duckdb_writes(text: &str) -> bool {
+    split_statements(&without_comments(text))
+        .into_iter()
+        .any(|statement| match first_word(statement).as_str() {
+            "FROM" | "SUMMARIZE" | "PIVOT" | "UNPIVOT" => {
+                sql_writes(&format!("SELECT {statement}"))
+            }
+            _ => sql_writes(statement),
+        })
 }
 
 fn quote(ident: &str) -> String {
     DriverKind::Duckdb.quote_ident(ident)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_does_not_hide_a_write() {
+        for sql in [
+            "-- from here on\nVACUUM",
+            "/* summarize */ ATTACH 'other.db'",
+            "-- pivot\nDROP TABLE t",
+        ] {
+            assert!(duckdb_writes(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn its_own_reads_still_read() {
+        for sql in ["FROM t", "-- a note\nFROM t", "SUMMARIZE t", "SELECT 1"] {
+            assert!(!duckdb_writes(sql), "{sql}");
+        }
+    }
 }

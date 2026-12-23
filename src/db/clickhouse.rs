@@ -21,7 +21,7 @@ use super::params::{UrlParts, split_url};
 use super::{
     Accent, Canceller, Collect, ColumnInfo, ConnectParams, Connection, DriverInfo, DriverKind,
     IndexInfo, Limits, Relation, RelationKind, Row, RowBuilder, RowChange, RowSink, SslMode,
-    Supports, TableStructure, qualified_name, split_statements, sql_writes,
+    Supports, TableStructure, qualified_name, split_statements, sql_writes, without_comments,
 };
 
 /// Engines whose rows live in another system, shown as foreign tables.
@@ -740,15 +740,52 @@ impl Connection for ClickhouseConnection {
         Ok(row.get(0).unwrap_or_default().trim_end().to_string() + ";")
     }
 
-    /// `SET` and `EXISTS` read, though they don't start as reads do.
     fn writes(&mut self, text: &str) -> Result<bool> {
-        Ok(split_statements(text).into_iter().any(|statement| {
+        Ok(clickhouse_writes(text))
+    }
+}
+
+/// `SET` and `EXISTS` read, though they don't start as reads do.
+fn clickhouse_writes(text: &str) -> bool {
+    split_statements(&without_comments(text))
+        .into_iter()
+        .any(|statement| {
+            // What it starts with, not its first word: `# set` is a comment too.
             let first = statement
+                .trim_start()
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .find(|w| !w.is_empty())
+                .next()
                 .unwrap_or_default();
             !(first.eq_ignore_ascii_case("SET") || first.eq_ignore_ascii_case("EXISTS"))
                 && sql_writes(statement)
-        }))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_does_not_hide_a_write() {
+        for sql in [
+            "-- set it right\nDROP TABLE t",
+            "/* exists already */ TRUNCATE TABLE t",
+            "# set it right\nDROP TABLE t",
+            "SELECT 1; -- set\nALTER TABLE t DELETE WHERE 1",
+        ] {
+            assert!(clickhouse_writes(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn settings_and_exists_still_read() {
+        for sql in [
+            "SET max_threads = 1",
+            "-- a note\nSET max_threads = 1",
+            "EXISTS TABLE t",
+            "SELECT 1",
+        ] {
+            assert!(!clickhouse_writes(sql), "{sql}");
+        }
     }
 }

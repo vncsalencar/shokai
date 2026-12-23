@@ -162,15 +162,21 @@ pub fn list(session_id: &str) -> Vec<NotebookInfo> {
     notebooks
 }
 
-/// A new, unused notebook id.
+/// A new, unused notebook id: the time in milliseconds, or the next one free,
+/// since an assistant can make two notebooks within one.
 pub fn new_id() -> String {
-    format!(
-        "{:x}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default()
-    )
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    let last = LAST
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            Some(now.max(last + 1))
+        })
+        .unwrap_or_default();
+    format!("{:x}", now.max(last + 1))
 }
 
 /// Rows that differ between two runs, compared as whole rows of text.
@@ -267,5 +273,16 @@ pub fn find(connection: &str, id_or_name: &str) -> Result<NotebookInfo> {
         [one] => Ok((*one).clone()),
         [] => bail!("no notebook “{id_or_name}” on this connection"),
         _ => bail!("several notebooks are named “{id_or_name}”; use the id"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_made_at_once_differ() {
+        let ids: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
+        assert_eq!(ids.len(), 1000);
     }
 }
