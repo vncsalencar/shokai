@@ -11,7 +11,6 @@
 
 <p align="center">
   <a href="https://github.com/vncsalencar/shokai/releases/latest"><img src="https://img.shields.io/github/v/release/vncsalencar/shokai?include_prereleases&sort=semver" alt="Latest release"></a>
-  <a href="https://github.com/vncsalencar/shokai/actions/workflows/ci.yml"><img src="https://github.com/vncsalencar/shokai/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platforms: macOS, Windows, Linux">
 </p>

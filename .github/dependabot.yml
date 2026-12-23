@@ -7,7 +7,3 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly

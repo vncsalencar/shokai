@@ -1,6 +1,5 @@
 #!/bin/sh
-# Builds Shōkai.app from a release build, the same way the release workflow
-# does. A bare binary double-clicked in Finder opens a Terminal window; only a
+# Builds Shōkai.app from a release build. A bare binary double-clicked in Finder opens a Terminal window; only a
 # bundle is a real macOS app, with a Dock icon, a name and notifications.
 #
 #   scripts/bundle-macos.sh          builds dist/Shōkai.app
