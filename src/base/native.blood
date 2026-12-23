@@ -32,8 +32,6 @@ pub shareable extern service C {
     fn unix_time() -> u64 = "shk_unix_time";
     fn unix_nanos() -> u64 = "shk_unix_nanos";
     fn utc_offset(at: u64) -> i32 = "shk_utc_offset";
-    fn fmt_f64(v: f64, mut out: [u8]) -> i64 = "shk_fmt_f64";
-    fn fmt_f32(v: f32, mut out: [u8]) -> i64 = "shk_fmt_f32";
     fn parse_f64(text: [u8], mut out: f64) -> i32 = "shk_parse_f64";
 
     fn net_connect(host: [u8], port: i32, path: [u8], timeout_ms: i32) -> u64 = "shk_net_connect";
@@ -74,10 +72,7 @@ pub shareable extern service C {
     fn sqlite_step(stmt: u64) -> i32 = "shk_sqlite_step";
     fn sqlite_width(stmt: u64) -> i32 = "shk_sqlite_width";
     fn sqlite_name(stmt: u64, col: i32, mut out: [u8]) -> i64 = "shk_sqlite_name";
-    fn sqlite_type(stmt: u64, col: i32) -> i32 = "shk_sqlite_type";
-    fn sqlite_real(stmt: u64, col: i32) -> f64 = "shk_sqlite_real";
-    fn sqlite_bytes(stmt: u64, col: i32) -> i64 = "shk_sqlite_bytes";
-    fn sqlite_text(stmt: u64, col: i32, mut out: [u8]) -> i64 = "shk_sqlite_text";
+    fn sqlite_row(stmt: u64, limit: i64, mut out: [u8], mut ends: [u32]) -> i64 = "shk_sqlite_row";
     fn sqlite_changes(id: u64) -> i64 = "shk_sqlite_changes";
     fn sqlite_finish(stmt: u64) = "shk_sqlite_finish";
 
@@ -138,10 +133,6 @@ pub fn c_text(f: (mut [u8]) -> i64) -> str {
 pub fn c_error() -> str needs { C } { c_text { mut out => C.error(mut out) } }
 
 pub fn c_fault() -> Fault needs { C } { Fault { msg: c_error() } }
-
-/// A number as the shortest text that reads back the same.
-pub fn show_f64(v: f64) -> str needs { C } { c_text { mut out => C.fmt_f64(v, mut out) } }
-pub fn show_f32(v: f32) -> str needs { C } { c_text { mut out => C.fmt_f32(v, mut out) } }
 
 pub fn parse_f64(text: str) -> Option<f64> needs { C } {
     let v: f64 = 0.0

@@ -1,4 +1,5 @@
 #include "shk.h"
+#include <float.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <time.h>
@@ -103,28 +104,44 @@ int32_t shk_utc_offset(uint64_t at) {
     return (int32_t)tm.tm_gmtoff;
 }
 
-// The shortest text that reads back as the same number.
-static int64_t shortest(double v, bool single, uint8_t *out, size_t cap) {
-    char buf[40];
-    for (int digits = 1; digits <= 17; digits++) {
-        snprintf(buf, sizeof buf, "%.*g", digits, v);
+// The fewest digits that read back as the same number, as "d.ddde-5". Fifteen are enough to find any
+// shorter form, with noughts after it, except for the tiniest numbers, which hold fewer.
+static void shortest(double v, bool single, char buf[40]) {
+    double size = v < 0 ? -v : v;
+    int from = size < (single ? FLT_MIN : DBL_MIN) ? 0 : single ? 5 : 14;
+    for (int digits = from; digits <= 16; digits++) {
+        snprintf(buf, 40, "%.*e", digits, v);
         if (single ? strtof(buf, NULL) == (float)v : strtod(buf, NULL) == v) break;
     }
-    return shk_out(buf, strlen(buf), out, cap);
 }
-int64_t shk_fmt_f64(double v, uint8_t *out, size_t cap) { return shortest(v, false, out, cap); }
-int64_t shk_fmt_f32(float v, uint8_t *out, size_t cap) { return shortest(v, true, out, cap); }
+// Plain digits, however many that takes: 1140, 0.25.
+int64_t shk_fmt_f64(double v, uint8_t *out, size_t cap) {
+    char buf[40], text[400];
+    if (v != v) return shk_out("NaN", 3, out, cap);
+    if (v - v != 0) return shk_out(v < 0 ? "-inf" : "inf", v < 0 ? 4 : 3, out, cap);
+    shortest(v, false, buf);
+    char digits[24], *e = strchr(buf, 'e');
+    int exp = atoi(e + 1), n = 0, at = 0;
+    for (char *p = buf; p < e; p++) if (*p >= '0' && *p <= '9') digits[n++] = *p;
+    while (n > 1 && digits[n - 1] == '0') n--;
+    if (buf[0] == '-') text[at++] = '-';
+    if (exp < 0) { text[at++] = '0'; text[at++] = '.'; }
+    for (int i = exp + 1; i < 0; i++) text[at++] = '0';
+    for (int i = 0; i < n || i <= exp; i++) {
+        if (exp >= 0 && i == exp + 1) text[at++] = '.';
+        text[at++] = i < n ? digits[i] : '0';
+    }
+    return shk_out(text, (size_t)at, out, cap);
+}
 int64_t shk_fmt_short(double v, int32_t single, uint8_t *out, size_t cap) {
     char buf[40], text[48];
     if (v != v) return shk_out("NaN", 3, out, cap);
     if (v - v != 0) return shk_out(v < 0 ? "-inf" : "inf", v < 0 ? 4 : 3, out, cap);
-    for (int digits = 0; digits <= 16; digits++) {
-        snprintf(buf, sizeof buf, "%.*e", digits, v);
-        if (single ? strtof(buf, NULL) == (float)v : strtod(buf, NULL) == v) break;
-    }
+    shortest(v, single != 0, buf);
     char digits[24], *e = strchr(buf, 'e');
     int exp = atoi(e + 1), n = 0, at = 0;
     for (char *p = buf; p < e; p++) if (*p >= '0' && *p <= '9') digits[n++] = *p;
+    while (n > 1 && digits[n - 1] == '0') n--;
     if (buf[0] == '-') text[at++] = '-';
     if (exp < -5 || exp > 15) {
         text[at++] = digits[0];

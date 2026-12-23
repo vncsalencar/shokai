@@ -97,6 +97,20 @@ pub struct Row {
 
 pub fn Row.len(r: Row) -> u64 { r.ends.len() }
 
+/// A row whose values already stand one after another, `ends` marked as `Row` keeps them.
+pub fn Row.packed(text: [u8], ends: Vec<u32>) -> Row {
+    if std.bytes.is_valid_utf8(text) { return Row { text: std.text.from_utf8_lossy(text), ends: ends.clone() } }
+    let b = RowBuilder.new(WHOLE)
+    let from: u64 = 0
+    for end in ends {
+        let to = (end & OFFSET_MASK).to_u64()
+        let value = std.text.from_utf8_lossy(text[from..to])
+        if end & NULL_FLAG != 0 { b.push_null() } else if end & CUT_FLAG != 0 { b.push_partial(value) } else { b.push(value) }
+        from = to
+    }
+    b.finish()
+}
+
 /// Roughly what the row takes in memory.
 pub fn Row.byte_len(r: Row) -> u64 { r.text.len() + r.ends.len() * 4 }
 

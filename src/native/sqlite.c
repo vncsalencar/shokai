@@ -63,14 +63,34 @@ int64_t shk_sqlite_name(uint64_t id, int32_t col, uint8_t *out, size_t cap) {
     const char *name = sqlite3_column_name(shk_get(SHK_SQLITE_STMT, id), col);
     return name ? shk_out(name, strlen(name), out, cap) : 0;
 }
-// 1 integer, 2 real, 3 text, 4 blob, 5 NULL.
-int32_t shk_sqlite_type(uint64_t id, int32_t col) { return sqlite3_column_type(shk_get(SHK_SQLITE_STMT, id), col); }
-double shk_sqlite_real(uint64_t id, int32_t col) { return sqlite3_column_double(shk_get(SHK_SQLITE_STMT, id), col); }
-int64_t shk_sqlite_bytes(uint64_t id, int32_t col) { return sqlite3_column_bytes(shk_get(SHK_SQLITE_STMT, id), col); }
-int64_t shk_sqlite_text(uint64_t id, int32_t col, uint8_t *out, size_t cap) {
+// Every value of the row a statement is on, one after another, with where each ends. The top bits of
+// an end say NULL, and that a value was cut to the limit. Says how many bytes the row takes; when
+// that is more than there is room for, the caller asks again with more.
+int64_t shk_sqlite_row(uint64_t id, int64_t limit, uint8_t *out, size_t cap, uint32_t *ends, size_t width) {
     sqlite3_stmt *stmt = shk_get(SHK_SQLITE_STMT, id);
-    const char *text = (const char *)sqlite3_column_text(stmt, col);
-    return shk_out(text ? text : "", text ? (size_t)sqlite3_column_bytes(stmt, col) : 0, out, cap);
+    const size_t most = 0x3fffffff;
+    size_t at = 0;
+    for (size_t i = 0; i < width; i++) {
+        int col = (int)i, kind = sqlite3_column_type(stmt, col);
+        uint32_t flag = 0;
+        char made[400];
+        const char *text = made;
+        size_t n = 0;
+        if (kind == SQLITE_NULL) flag = 0x80000000u;
+        else if (kind == SQLITE_FLOAT) n = (size_t)shk_fmt_f64(sqlite3_column_double(stmt, col), (uint8_t *)made, sizeof made);
+        else if (kind == SQLITE_BLOB) n = (size_t)snprintf(made, sizeof made, "BLOB (%d bytes)", sqlite3_column_bytes(stmt, col));
+        else if ((text = (const char *)sqlite3_column_text(stmt, col))) n = (size_t)sqlite3_column_bytes(stmt, col);
+        size_t room = (size_t)limit < most - at ? (size_t)limit : most - at;
+        if (n > room) {
+            n = room;
+            while (n && ((uint8_t)text[n] & 0xc0) == 0x80) n--;
+            flag = 0x40000000u;
+        }
+        if (n && at + n <= cap) memcpy(out + at, text, n);
+        at += n;
+        ends[i] = (uint32_t)at | flag;
+    }
+    return (int64_t)at;
 }
 int64_t shk_sqlite_changes(uint64_t id) {
     sqlite3 *db = shk_get(SHK_SQLITE, id);

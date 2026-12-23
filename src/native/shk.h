@@ -22,6 +22,7 @@ char *shk_cstr(const uint8_t *p, size_t len);
 int64_t shk_out(const char *text, size_t len, uint8_t *out, size_t cap);
 
 // A number as JSON and Arrow write one: the shortest digits, always with a point or an exponent.
+int64_t shk_fmt_f64(double v, uint8_t *out, size_t cap);
 int64_t shk_fmt_short(double v, int32_t single, uint8_t *out, size_t cap);
 
 // A table of live objects. `kind` keeps one type's id from being used as

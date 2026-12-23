@@ -35,29 +35,18 @@ pub fn Sqlite.describe(d: Sqlite) -> str { d.name.clone() }
 pub fn Sqlite.canceller(d: Sqlite) -> Canceller { Canceller { kind: .Sqlite, id: d.id } }
 pub fn cancel_sqlite(c: Canceller) needs { base.C } { let _ = base.C.sqlite_interrupt(c.id) }
 
-priv const REAL: i32 = 2
-priv const BLOB: i32 = 4
-priv const NULL: i32 = 5
-
 priv fn sqlite_name(stmt: u64, i: i32) -> str needs { base.C } {
     base.c_text { mut out => base.C.sqlite_name(stmt, i, mut out) }
 }
 
-/// The row a statement is on.
-priv fn sqlite_row(stmt: u64, width: i32, mut b: RowBuilder) -> Row needs { base.C } {
-    for i in 0..width {
-        let kind = base.C.sqlite_type(stmt, i)
-        if kind == NULL {
-            b.push_null()
-        } else if kind == BLOB {
-            b.push("BLOB (${base.C.sqlite_bytes(stmt, i)} bytes)")
-        } else if kind == REAL {
-            b.push(base.show_f64(base.C.sqlite_real(stmt, i)))
-        } else {
-            b.push(base.c_text { mut out => base.C.sqlite_text(stmt, i, mut out) })
-        }
+/// The row a statement is on, with values cut to `limit`. `buf` and `ends` are only room to work in.
+priv fn sqlite_row(stmt: u64, limit: u64, mut buf: Vec<u8>, mut ends: Vec<u32>) -> Row needs { base.C } {
+    let n = base.C.sqlite_row(stmt, limit.to_i64(), mut buf.slice_mut(0, buf.len()), mut ends.slice_mut(0, ends.len())).to_u64()
+    if n > buf.len() {
+        buf = Vec.zeroed_u8(n * 2)
+        let _ = base.C.sqlite_row(stmt, limit.to_i64(), mut buf.slice_mut(0, buf.len()), mut ends.slice_mut(0, ends.len()))
     }
-    b.finish()
+    Row.packed(buf.view_range(0, n), ends)
 }
 
 /// Runs one statement with its parameters bound, handing over its columns, if it has any, and each
@@ -80,12 +69,13 @@ priv fn sqlite_run(id: u64, sql: str, binds: Vec<Option<str>>, cell: u64, emit: 
         for i in 0..width { names.push(sqlite_name(stmt, i)) }
         let _ = emit(.Columns(move names))
     }
-    let b = RowBuilder.new(cell)
+    let buf: Vec<u8> = Vec.zeroed_u8(4096)
+    let ends: Vec<u32> = [0u32 for _ in 0..width]
     loop {
         let got = base.C.sqlite_step(stmt)
         if got < 0 { fail base.c_fault() }
         if got == 0 { return width > 0 }
-        if width > 0 && !emit(.Row(sqlite_row(stmt, width, mut b))) { return true }
+        if width > 0 && !emit(.Row(sqlite_row(stmt, if cell < WHOLE { cell } else { WHOLE }, mut buf, mut ends))) { return true }
     }
 }
 
